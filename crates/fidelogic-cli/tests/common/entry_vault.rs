@@ -14,7 +14,7 @@ use fidelogic_cli::recovery_code::RecoveryCode;
 use fidelogic_cli::sys::random::fill_random;
 use fidelogic_core::{
     Argon2Params, CipherSuiteId, Credential, EntrySource, SecretVec, Vault, VaultCipher,
-    deserialize, open_entries, seal_vault, serialize,
+    deserialize, open_entries, seal_vault,
 };
 
 use super::fixture::{
@@ -99,17 +99,8 @@ impl EntryVault {
     /// 保存後も、Slot と未知のレコードが残り、全エントリを認証して復号でき、権限が `0600` であること。
     pub fn assert_preserved(&self, slots_before: &Vault) -> TestResult {
         let vault = read_vault(&self.vault)?;
-        // スロットの型は比較を持たないため、スロットだけの Vault を直列化して比べる。
-        let slot_bytes = |source: &Vault| {
-            serialize(&Vault::new(
-                slots_before.header,
-                source.slots.clone(),
-                Vec::new(),
-            ))
-            .map_err(|error| format!("{error}"))
-        };
         assert!(
-            slot_bytes(&vault)? == slot_bytes(slots_before)?,
+            vault.slots == slots_before.slots,
             "スロットを変えないことの確認に失敗。"
         );
         assert_unknown_records_kept(&vault)?;
