@@ -40,9 +40,9 @@
 use core::fmt;
 
 use fidelogic_core::{
-    EntrySource, KEK_SLOT_HEADER_LEN, KekSlotEntry, SystemError, TLV_HEADER_LEN, TlvParseError,
-    TlvRecord, VAULT_HEADER_LEN, Vault, VaultCipher, VaultError, VaultHeader, deserialize,
-    deserialize_header, seal_entries, serialize,
+    EntrySource, KEK_SLOT_HEADER_LEN, KekSlotEntry, SystemError, TLV_HEADER_LEN, TlvRecord,
+    VAULT_HEADER_LEN, Vault, VaultCipher, VaultError, VaultHeader, deserialize_header, load_vault,
+    seal_entries, serialize,
 };
 
 use crate::sys::storage::{
@@ -130,7 +130,7 @@ impl LoadedVault {
     /// # Errors
     ///
     /// - 読み込みに失敗した場合と、[`MAX_VAULT_FILE_LEN`] を超える場合は [`VaultFileError::Storage`]。
-    /// - 解析に失敗した場合 (末尾に余分なバイトがある場合を含む) は [`VaultFileError::Vault`] (`VaultError::Parse`)。
+    /// - 解析に失敗した場合 (対応していないフォーマットバージョンの場合と、末尾に余分なバイトがある場合を含む) は [`VaultFileError::Vault`] (`VaultError::Parse`)。
     pub fn read(lock: &VaultLock) -> Result<Option<Self>, VaultFileError> {
         let Some(contents) = read_vault_file(lock, MAX_VAULT_FILE_LEN)? else {
             return Ok(None);
@@ -256,14 +256,9 @@ where
     })
 }
 
-/// Vault ファイルの全体を解析する。末尾に余分なバイトがあれば拒否する。
+/// Vault ファイルの全体を解析する。対応していないフォーマットバージョンと、末尾の余分なバイトは拒否する。
 fn parse_vault(contents: &[u8]) -> Result<Vault, VaultError> {
-    let (vault, rest) = deserialize(contents)?;
-    if rest.is_empty() {
-        Ok(vault)
-    } else {
-        Err(VaultError::Parse(TlvParseError::InvalidFormat))
-    }
+    Ok(load_vault(contents)?)
 }
 
 /// ディスク上の Vault が読み込み時から変わっていないことを確かめ、次の世代のヘッダーを返す。

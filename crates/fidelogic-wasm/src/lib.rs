@@ -656,7 +656,8 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_decrypt(
 #[cfg(feature = "profile-vault")]
 /// Vault 全体のゼロコピー TLV デシリアライズ検証を行う外部 C ABI エクスポート関数。
 ///
-/// 与えられたバイト列が完全で整合性のある Vault TLV バイナリであるかを検証する。
+/// 与えられたバイト列が、対応するフォーマットバージョンの完全で整合性のある Vault TLV バイナリであるかを検証する。
+/// 判定は [`fidelogic_core::load_vault`] による。
 ///
 /// # Safety
 ///
@@ -672,16 +673,16 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_decrypt(
 ///
 /// - `0` ([`WasmStatusCode::Success`]): 完全な Vault として正常にデシリアライズ完了。
 /// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタが NULL または長さ 0。
-/// - `3` ([`WasmStatusCode::ExecutionFailed`]): TLV 形式不正、マジック番号不一致、または余剰バイト存在。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): TLV 形式不正、マジック番号不一致、非対応のフォーマットバージョン、または余剰バイト存在。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fidelogic_wasm_vault_deserialize(bytes_ptr: *const u8, len: usize) -> u32 {
     let bytes = match unsafe { slice_from_raw_parts_checked(bytes_ptr, len) } {
         Ok(b) if !b.is_empty() => b,
         _ => return WasmStatusCode::InvalidPointer.as_u32(),
     };
-    match fidelogic_core::tlv::deserialize(bytes) {
-        Ok((_vault, [])) => WasmStatusCode::Success.as_u32(),
-        _ => WasmStatusCode::ExecutionFailed.as_u32(),
+    match fidelogic_core::load_vault(bytes) {
+        Ok(_vault) => WasmStatusCode::Success.as_u32(),
+        Err(_) => WasmStatusCode::ExecutionFailed.as_u32(),
     }
 }
 
@@ -1399,6 +1400,24 @@ mod tests {
                 empty_aad_buf.as_slice(),
                 original_data,
                 "空AAD往復後の平文復元に成功。"
+            );
+        }
+    }
+
+    #[cfg(feature = "profile-vault")]
+    #[test]
+    fn test_vault_deserialize_rejects_unsupported_version() {
+        let mut vault = [
+            b'F', b'V', b'A', b'U', 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+        ];
+        for version in (u8::MIN..=u8::MAX).filter(|&version| version != 1) {
+            vault[4] = version;
+            // SAFETY: ポインタと長さは、生存している配列の全体を指す。
+            let res = unsafe { fidelogic_wasm_vault_deserialize(vault.as_ptr(), vault.len()) };
+            assert_eq!(
+                res,
+                WasmStatusCode::ExecutionFailed.as_u32(),
+                "バージョン {version} の拒否に失敗。"
             );
         }
     }

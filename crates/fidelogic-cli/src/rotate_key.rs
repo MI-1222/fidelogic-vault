@@ -78,6 +78,7 @@ pub struct RotateKeyRequest<'a> {
 /// - `--vault` の指定が無い場合は [`CliError::VaultPathRequired`]。
 /// - 制御端末を開けない場合は [`CliError::TerminalRequired`]。入力元の指定があっても、端末は必要である。
 /// - Vault が無い場合は [`CliError::VaultNotFound`]。
+/// - Vault のフォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`]。
 /// - 誤ったパスワード、Slot 0 が無い場合、改ざんされた Vault は [`CliError::AuthenticationFailed`]。
 /// - Slot 1 がある Vault の `--full-dek` で、入力元を指定して `--drop-prf-slot` が無い場合は [`CliError::PrfSlotRequiresDrop`]、同意しなかった場合は [`CliError::PrfSlotDropDeclined`]。
 /// - 端末から入力した 2 回の新しいパスワードが異なる場合は [`CliError::PasswordMismatch`]。

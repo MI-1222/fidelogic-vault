@@ -54,6 +54,7 @@ pub struct GetRequest<'a> {
 ///
 /// - `--vault` の指定が無い場合は [`CliError::VaultPathRequired`]。
 /// - Vault が無い場合は [`CliError::VaultNotFound`]。
+/// - Vault のフォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`]。
 /// - 誤ったパスワードと改ざんされた Vault は [`CliError::AuthenticationFailed`]。
 /// - タイトルが一致するエントリが無い場合は [`CliError::EntryNotFound`]、複数ある場合は [`CliError::EntryAmbiguous`]。
 /// - 指定した項目に値が無い場合は [`CliError::FieldNotSet`]。

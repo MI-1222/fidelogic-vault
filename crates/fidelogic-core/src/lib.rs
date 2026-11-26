@@ -60,6 +60,8 @@ pub mod precis;
 #[cfg(feature = "profile-vault")]
 pub mod slots;
 pub mod tlv;
+#[cfg(feature = "profile-vault")]
+pub mod vault_load;
 pub mod zeroize;
 
 #[cfg(feature = "profile-vault")]
@@ -114,6 +116,7 @@ pub use memlock::LockedBuffer;
 ///         }
 ///         state "profile-vault （完全機能Vault）" as Vault {
 ///             tlv
+///             vault_load
 ///             cipher
 ///             kdf
 ///             entry

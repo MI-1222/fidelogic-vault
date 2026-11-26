@@ -30,7 +30,8 @@ const PASSWORD_PROMPT: &str = "マスターパスワード: ";
 /// # Errors
 ///
 /// - Vault が無い場合は [`CliError::VaultNotFound`]。
-/// - 解析できない場合は [`CliError::AuthenticationFailed`]。
+/// - フォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`]、
+///   その他の理由で解析できない場合は [`CliError::AuthenticationFailed`]。
 /// - ロックの取得と読み込みの失敗は、対応する [`CliError`]。
 pub(crate) fn load_locked(path: VaultPath) -> Result<(VaultLock, LoadedVault), CliError> {
     let lock = VaultLock::try_acquire(path)?;

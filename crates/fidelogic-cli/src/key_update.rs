@@ -69,7 +69,8 @@ impl UpdateTarget {
     /// - `vault` が `None` の場合は [`CliError::VaultPathRequired`]。
     /// - 制御端末を開けない場合は [`CliError::TerminalRequired`]。
     /// - Vault が無い場合は [`CliError::VaultNotFound`]。
-    /// - 解析できない場合は [`CliError::AuthenticationFailed`]。
+    /// - フォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`]、
+    ///   その他の理由で解析できない場合は [`CliError::AuthenticationFailed`]。
     /// - HTML の出力先にファイルがある場合は [`CliError::KitAlreadyExists`]。
     /// - ロックの取得と読み込みの失敗は、対応する [`CliError`]。
     pub(crate) fn open(

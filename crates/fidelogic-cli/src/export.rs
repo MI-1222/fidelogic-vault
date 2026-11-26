@@ -88,6 +88,7 @@ pub struct ExportRequest<'a> {
 /// - 同意を求める場合に制御端末を開けないと [`CliError::TerminalRequired`]。
 /// - 出力先のファイルがすでに存在する場合は [`CliError::ExportDestinationExists`]。
 /// - Vault が無い場合は [`CliError::VaultNotFound`]。
+/// - Vault のフォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`]。
 /// - 誤ったパスワードと改ざんされた Vault は [`CliError::AuthenticationFailed`]。
 /// - 同意しなかった場合は [`CliError::ExportDeclined`]。
 /// - 中断のシグナルを受けた場合は、[`CliError::Interrupted`] または中断を示す入力のエラー。

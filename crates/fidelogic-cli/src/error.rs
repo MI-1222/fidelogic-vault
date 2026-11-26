@@ -11,10 +11,16 @@
 //! すべて [`CliError::AuthenticationFailed`] になり、同じメッセージと同じ終了コードを返す。
 //! 出力の違いから、どのスロットが設定されているかを推測させないためである。
 //! ファイルのどこを改ざんすれば検知されるかも、同じ理由で推測させない。コアの [`VaultError::mask_auth_error`] と同じ規則に従う。
+//!
+//! ## 対応していないフォーマットバージョン
+//!
+//! 読み込みで、対応していないフォーマットバージョンを検出した場合だけは、
+//! [`CliError::from_load_error`] が [`CliError::UnsupportedVersion`] にする。改ざんでバージョンが変わったファイルも、この扱いになる。
+//! バージョンは平文で、秘密を読むより前に検査するため、秘密やスロットの有無は出力に現れない。
 
 use core::fmt;
 
-use fidelogic_core::{SystemError, VaultError};
+use fidelogic_core::{SystemError, TlvParseError, VaultError};
 
 use crate::entry_ops::EntryField;
 use crate::exit::ExitCategory;
@@ -44,6 +50,8 @@ pub enum CliError {
     AuthenticationFailed,
     /// Vault の世代 (`epoch_id`) が、以前に読み込んだものより古い。
     RollbackDetected,
+    /// Vault のフォーマットバージョンに対応していない。
+    UnsupportedVersion,
     /// エンジンの状態遷移が不正である (内部の誤り)。
     InvalidState,
     /// パスワードなどの秘密や、確認の応答の入力に失敗した。中断を含む。
@@ -175,12 +183,16 @@ impl CliError {
     ///
     /// # Returns
     ///
-    /// ファイルの操作の失敗は [`CliError::Storage`]、解析の失敗は [`CliError::from_unlock_error`] の値、
-    /// それ以外は [`CliError::VaultFile`]。
+    /// ファイルの操作の失敗は [`CliError::Storage`]、
+    /// 対応していないフォーマットバージョンは [`CliError::UnsupportedVersion`]、
+    /// その他の解析の失敗は [`CliError::from_unlock_error`] の値、それ以外は [`CliError::VaultFile`]。
     #[must_use]
     pub const fn from_load_error(error: VaultFileError) -> Self {
         match error {
             VaultFileError::Storage(error) => Self::Storage(error),
+            VaultFileError::Vault(VaultError::Parse(TlvParseError::UnsupportedVersion)) => {
+                Self::UnsupportedVersion
+            }
             VaultFileError::Vault(error) => Self::from_unlock_error(error),
             VaultFileError::ModifiedExternally
             | VaultFileError::PathMismatch
@@ -229,6 +241,7 @@ impl CliError {
             Self::SecretInput(_)
             | Self::Hardening(_)
             | Self::RollbackDetected
+            | Self::UnsupportedVersion
             | Self::InvalidState
             | Self::OutputFailed
             | Self::Clipboard(_)
@@ -323,6 +336,9 @@ impl fmt::Display for CliError {
             Self::AuthenticationFailed => formatter.write_str(AUTHENTICATION_FAILED_MESSAGE),
             Self::RollbackDetected => formatter
                 .write_str("Vault の世代が以前に読み込んだものより古いため、処理を中止しました。"),
+            Self::UnsupportedVersion => formatter.write_str(
+                "この Vault のフォーマットバージョンには対応していないため、処理を中止しました。",
+            ),
             Self::InvalidState => formatter.write_str("内部状態が不正なため、処理を中止しました。"),
             Self::SecretInput(error) => write!(formatter, "{error}"),
             Self::OutputFailed => formatter.write_str("標準出力への書き込みに失敗しました。"),
@@ -540,6 +556,7 @@ mod tests {
             CliError::ExportDestinationExists,
             CliError::AuthenticationFailed,
             CliError::RollbackDetected,
+            CliError::UnsupportedVersion,
             CliError::InvalidState,
             CliError::SecretInput(SecretInputError::Interrupted),
             CliError::OutputFailed,
@@ -639,10 +656,14 @@ mod tests {
         VaultFileError::EpochExhausted,
     ];
 
-    /// 読み込みの解析の失敗は、解錠の失敗と同じ出力にすること。
+    /// 読み込みの解析の失敗は、対応していないバージョンを除き、解錠の失敗と同じ出力にすること。
     #[test]
     fn test_load_errors_are_masked_like_unlock_errors() {
-        for error in errors_masked_as_authentication_failure() {
+        let unsupported = VaultError::Parse(TlvParseError::UnsupportedVersion);
+        for error in errors_masked_as_authentication_failure()
+            .into_iter()
+            .filter(|&error| error != unsupported)
+        {
             assert_eq!(
                 CliError::from_load_error(VaultFileError::Vault(error)),
                 CliError::AuthenticationFailed,
@@ -660,6 +681,20 @@ mod tests {
                 "{error:?} の変換に失敗。"
             );
         }
+    }
+
+    /// 読み込みで検出した、対応していないバージョンは、認証の失敗にまとめないこと。
+    #[test]
+    fn test_load_reports_unsupported_version() {
+        let error = CliError::from_load_error(VaultFileError::Vault(VaultError::Parse(
+            TlvParseError::UnsupportedVersion,
+        )));
+        assert_eq!(error, CliError::UnsupportedVersion);
+        assert_eq!(error.exit_category(), ExitCategory::Failure);
+        assert_eq!(
+            error.to_string(),
+            "この Vault のフォーマットバージョンには対応していないため、処理を中止しました。"
+        );
     }
 
     /// 保存の失敗は、解錠の失敗のメッセージにまとめないこと。

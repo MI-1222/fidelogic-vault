@@ -5,6 +5,9 @@
 //! 比較するのは、終了コード、標準出力、標準エラー出力である。
 //! 画面の入力の案内は比較しない。ファイル形式として解析できない Vault は、秘密を尋ねる前に拒否するためである。
 //! 形式は公開されており、解析できるかどうかは秘密を使わずに調べられる。
+//!
+//! 対応していないフォーマットバージョンの Vault だけは、専用のメッセージと終了コードで拒否する。
+//! バージョンは平文で、秘密を尋ねる前に調べるため、秘密やスロットの有無は出力に現れない。
 
 mod common;
 
@@ -27,6 +30,7 @@ use fidelogic_core::{
 const AUTHENTICATION_FAILED_LINE: &str = "fidelogic-cli: Vault の解錠に失敗しました。\n";
 const ROLLBACK_LINE: &str =
     "fidelogic-cli: Vault の世代が以前に読み込んだものより古いため、処理を中止しました。\n";
+const UNSUPPORTED_VERSION_LINE: &str = "fidelogic-cli: この Vault のフォーマットバージョンには対応していないため、処理を中止しました。\n";
 
 const UNLOCKED: &str = "解錠しました。";
 const PASSWORD_PROMPT: &str = "マスターパスワード: ";
@@ -118,6 +122,14 @@ impl Observation {
             status: Some(3),
             stdout: String::new(),
             stderr: AUTHENTICATION_FAILED_LINE.to_owned(),
+        }
+    }
+
+    fn unsupported_version() -> Self {
+        Self {
+            status: Some(1),
+            stdout: String::new(),
+            stderr: UNSUPPORTED_VERSION_LINE.to_owned(),
         }
     }
 }
@@ -707,6 +719,126 @@ fn test_tampering_during_a_session_ends_it_alike() -> TestResult {
             );
             target.assert_untouched(case.name, &case.contents)?;
         }
+    }
+    Ok(())
+}
+
+/// 対応していないバージョンの Vault は、全サブコマンドが秘密を読む前に、同じ出力で中止すること。
+///
+/// 存在しないパスワードファイルを指定し、読み込みの失敗より先に中止することで、順序を確かめる。
+#[test]
+fn test_unsupported_version_is_rejected_before_reading_secrets() -> TestResult {
+    let target = Target::new()?;
+    let missing = target.files.directory.path("missing");
+    let missing = text(&missing)?;
+    let contents = target.rewrite(|vault| vault.header.version = 2)?;
+    target.write(&contents)?;
+    let expected = Observation::unsupported_version();
+
+    for (command, _) in WITHOUT_TERMINAL {
+        let observed = target.without_terminal(command, missing)?;
+        assert_eq!(observed, expected, "{command:?} の出力の確認に失敗。");
+    }
+    for (command, _) in WITH_TERMINAL {
+        let observed = target.with_terminal(command, missing)?;
+        assert_eq!(observed, expected, "{command:?} の出力の確認に失敗。");
+    }
+    let typed = WITH_TYPED_PASSWORD
+        .iter()
+        .map(|(command, _)| *command)
+        .chain([&["recover"][..]]);
+    for command in typed {
+        let outcome = target.spawn_interactive(command)?.finish()?;
+        for prompt in [
+            PASSWORD_PROMPT,
+            CODE_PROMPT,
+            NEW_PASSWORD_PROMPT,
+            USERNAME_PROMPT,
+            CONSENT_PROMPT,
+        ] {
+            assert!(
+                !outcome.screen.contains(prompt),
+                "{command:?} が入力を求めないことの確認に失敗: {}",
+                outcome.screen
+            );
+        }
+        let observed = Observation {
+            status: Some(outcome.status),
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        };
+        assert_eq!(
+            observed, expected,
+            "端末から入力する {command:?} の出力の確認に失敗。"
+        );
+    }
+    target.assert_untouched("バージョン 2", &contents)
+}
+
+/// 1 以外のバージョンは、値によらず同じ出力で中止すること。
+#[test]
+fn test_every_other_version_is_reported_alike() -> TestResult {
+    let target = Target::new()?;
+    let password = target.files.password_file_text()?;
+    for version in [0, 2, u8::MAX] {
+        let contents = target.rewrite(|vault| vault.header.version = version)?;
+        target.write(&contents)?;
+        assert_eq!(
+            target.without_terminal(&["list"], password)?,
+            Observation::unsupported_version(),
+            "バージョン {version} の出力の確認に失敗。"
+        );
+    }
+    Ok(())
+}
+
+/// 対応していないバージョンの Vault は、本体を解析できない場合も、同じ出力で中止すること。
+#[test]
+fn test_unsupported_version_is_reported_before_parsing_the_body() -> TestResult {
+    let target = Target::new()?;
+    let password = target.files.password_file_text()?;
+    let versioned = target.rewrite(|vault| vault.header.version = 2)?;
+    let (header, body) = versioned
+        .split_at_checked(VAULT_HEADER_LEN)
+        .ok_or("ヘッダーがありません。")?;
+    let (_, truncated) = body.split_last().ok_or("本体がありません。")?;
+    let cases = [
+        ("本体が無い", header.to_vec()),
+        ("本体の構造が異なる", [header, &[0xFF; 32]].concat()),
+        ("本体が途中で切れている", [header, truncated].concat()),
+        ("末尾に余分なバイトがある", [header, body, &[0]].concat()),
+    ];
+    for (name, contents) in cases {
+        assert!(
+            parse(&contents).is_err(),
+            "{name}場合に解析できないことの確認に失敗。"
+        );
+        target.write(&contents)?;
+        assert_eq!(
+            target.without_terminal(&["list"], password)?,
+            Observation::unsupported_version(),
+            "{name}場合の出力の確認に失敗。"
+        );
+        target.assert_untouched(name, &contents)?;
+    }
+    Ok(())
+}
+
+/// 対話モードで解錠した後に、対応していないバージョンへ置き換わった場合は、中止すること。
+#[test]
+fn test_unsupported_version_during_a_session_ends_it() -> TestResult {
+    let target = Target::new()?;
+    let password = target.files.password_file_text()?;
+    let contents = target.rewrite(|vault| vault.header.version = 2)?;
+    for command in SESSION_COMMANDS {
+        target.write(&target.original)?;
+        let observed = observe_session(&target, password, &contents, command)?;
+        assert_eq!(
+            observed,
+            Observation::unsupported_version(),
+            "{command} の出力の確認に失敗。"
+        );
+        target.assert_untouched(command, &contents)?;
     }
     Ok(())
 }

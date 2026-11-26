@@ -45,8 +45,8 @@ use std::io::Write;
 use std::path::Path;
 
 use fidelogic_core::{
-    Argon2Params, CipherSuiteId, DEK_LEN, SecretBytes, SystemError, Vault, VaultCipher, VaultError,
-    VaultHeader, seal_entries, serialize,
+    Argon2Params, CipherSuiteId, DEK_LEN, SUPPORTED_VAULT_VERSION, SecretBytes, SystemError, Vault,
+    VaultCipher, VaultError, VaultHeader, seal_entries, serialize,
 };
 
 use crate::error::CliError;
@@ -64,8 +64,8 @@ use crate::sys::storage::{
 };
 use crate::sys::tty::Terminal;
 
-/// 作成する Vault のフォーマットバージョン。
-pub const VAULT_FORMAT_VERSION: u8 = 1;
+/// 作成する Vault のフォーマットバージョン。コアが読み込めるバージョンにそろえる。
+pub const VAULT_FORMAT_VERSION: u8 = SUPPORTED_VAULT_VERSION;
 
 /// 作成する Vault の最初の世代 (`epoch_id`)。
 pub const INITIAL_EPOCH_ID: u64 = 1;

@@ -104,6 +104,7 @@ pub(crate) enum SetOutcome {
 /// - タイトルが空であるか、制御文字を含む場合は [`CliError::InvalidEntryName`]。
 /// - 制御端末を開けない場合は [`CliError::TerminalRequired`]。
 /// - Vault が無い場合は [`CliError::VaultNotFound`]。
+/// - Vault のフォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`]。
 /// - 誤ったパスワードと改ざんされた Vault は [`CliError::AuthenticationFailed`]。
 /// - タイトルが一致するエントリが複数ある場合は [`CliError::EntryAmbiguous`]。
 /// - メモを読み込めない場合は [`CliError::Terminal`]、

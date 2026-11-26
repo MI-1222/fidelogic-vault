@@ -20,6 +20,7 @@ pub use crate::kdf::*;
 pub use crate::profile_lite::*;
 pub use crate::slots::*;
 pub use crate::tlv::*;
+pub use crate::vault_load::*;
 
 /// `profile-vault` の運用状態およびエンジンコンテキストを表現する構造体。
 ///
