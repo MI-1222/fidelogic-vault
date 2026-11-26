@@ -387,6 +387,43 @@ fn test_reissued_code_recovers_vault() -> TestResult {
     Ok(())
 }
 
+/// 鍵を更新した後に、更新前のスロットの一覧へ差し戻した内容は、以前のパスワードでも解錠に失敗すること。
+///
+/// KEK だけの更新は DEK を変えないため、更新前の Slot 0 は同じ DEK を包んでいる。
+/// 差し戻した内容は、スロットの認証だけが拒否できる。
+#[test]
+fn test_restored_old_slots_are_rejected() -> TestResult {
+    let setup = Setup::new(false)?;
+    let mut session = setup.spawn(&[], &Options::default())?;
+    session.answer(CURRENT_PASSWORD_PROMPT, PASSWORD)?;
+    enter_new_password(&mut session)?;
+    assert_success(&session.finish()?);
+
+    let dek = setup.dek()?;
+    let mut restored = assert_updated(&setup.vault, &dek)?;
+    restored.slots = setup.before.slots.clone();
+    assert_eq!(
+        dek_by_password(&restored, PASSWORD),
+        Some(dek),
+        "差し戻したスロットから DEK を取り出せることの確認に失敗。"
+    );
+    write_vault(&setup.vault, &restored)?;
+
+    let mut session = setup.spawn(&[], &Options::default())?;
+    session.answer(CURRENT_PASSWORD_PROMPT, PASSWORD)?;
+    let outcome = session.finish()?;
+    assert_failure(&outcome, 3, AUTHENTICATION_FAILED);
+    assert!(
+        !outcome.screen.contains(NEW_PASSWORD_PROMPT),
+        "拒否の時期の確認に失敗。"
+    );
+    assert!(
+        read_vault(&setup.vault)? == restored,
+        "Vault を変えないことの確認に失敗。"
+    );
+    Ok(())
+}
+
 /// 解錠に失敗する場合は、新しいパスワードを求めず、Vault を変えないこと。
 #[test]
 fn test_unlock_failures_share_output() -> TestResult {

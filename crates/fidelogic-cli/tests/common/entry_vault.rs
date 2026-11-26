@@ -1,6 +1,7 @@
 //! エントリを扱うサブコマンドのテストで使う Vault の作成と読み取り、制御端末の無い実行。
 //!
-//! Vault は Slot 0 (高速な鍵導出パラメータ) と Slot 2 を持つ。エントリは、コアの型で直接書き込む。
+//! Vault は、Slot 0 (高速な鍵導出パラメータ)、Slot 2、解釈できないスロット、未知のレコードを持つ。
+//! エントリは、コアの型で直接書き込む。
 
 use std::error::Error;
 use std::io::Write;
@@ -12,11 +13,14 @@ use fidelogic_cli::init::build_new_vault;
 use fidelogic_cli::recovery_code::RecoveryCode;
 use fidelogic_cli::sys::random::fill_random;
 use fidelogic_core::{
-    Argon2Params, CipherSuiteId, Credential, EntrySource, SecretVec, TlvRecord, Vault, VaultCipher,
+    Argon2Params, CipherSuiteId, Credential, EntrySource, SecretVec, Vault, VaultCipher,
     deserialize, open_entries, seal_vault, serialize,
 };
 
-use super::fixture::{OLD_CODE, UNKNOWN_TAG, dek_by_password, write_vault};
+use super::fixture::{
+    OLD_CODE, UNKNOWN_SLOT_ID, assert_unknown_records_kept, dek_by_password, unknown_records,
+    unknown_slot, write_vault,
+};
 use super::{PASSWORD, TempDir, TestResult, read_vault, spawn_lock};
 
 /// Vault と、権限 `0600` のパスワードファイルを持つ一時ディレクトリ。
@@ -42,10 +46,8 @@ impl EntryVault {
         )
         .map_err(|error| format!("{error}"))?;
         let (mut parsed, _) = deserialize(&contents).map_err(|error| format!("{error}"))?;
-        parsed.records.push(
-            TlvRecord::new_unknown(UNKNOWN_TAG, b"future record".to_vec())
-                .map_err(|error| format!("{error}"))?,
-        );
+        parsed.slots.push(unknown_slot(UNKNOWN_SLOT_ID, 0xC3)?);
+        parsed.records.extend(unknown_records()?);
         replace_entries(&mut parsed, credentials)?;
         write_vault(&vault, &parsed)?;
         Ok(Self {
@@ -73,13 +75,7 @@ impl EntryVault {
 
     /// 保存されているエントリを、記録順に返す。
     pub fn credentials(&self) -> Result<Vec<Credential>, Box<dyn Error>> {
-        let vault = read_vault(&self.vault)?;
-        let cipher = cipher_of(&vault)?;
-        open_entries(&cipher, &vault)
-            .map_err(|error| format!("エントリの復号に失敗: {error}"))?
-            .iter()
-            .map(|entry| Ok(Credential::decode_opened(entry).map_err(|error| error.to_string())?))
-            .collect()
+        credentials_of(&read_vault(&self.vault)?)
     }
 
     /// 指定したタイトルのエントリを返す。
@@ -100,7 +96,7 @@ impl EntryVault {
         write_vault(&self.vault, &vault)
     }
 
-    /// 保存後も、Slot と未知のレコードが残り、権限が `0600` であること。
+    /// 保存後も、Slot と未知のレコードが残り、全エントリを認証して復号でき、権限が `0600` であること。
     pub fn assert_preserved(&self, slots_before: &Vault) -> TestResult {
         let vault = read_vault(&self.vault)?;
         // スロットの型は比較を持たないため、スロットだけの Vault を直列化して比べる。
@@ -116,17 +112,33 @@ impl EntryVault {
             slot_bytes(&vault)? == slot_bytes(slots_before)?,
             "スロットを変えないことの確認に失敗。"
         );
-        assert!(
-            matches!(
-                vault.records.last(),
-                Some(TlvRecord::Unknown { tag: UNKNOWN_TAG, raw_bytes })
-                    if raw_bytes.as_slice() == b"future record"
-            ),
-            "未知のレコードの保持の確認に失敗。"
-        );
+        assert_unknown_records_kept(&vault)?;
+        // 復号は、保存し直したスロットと未知のレコードの認証を含む。
+        self.credentials()?;
         assert_eq!(super::mode_of(&self.vault)?, 0o600);
         Ok(())
     }
+}
+
+/// `vault` のスロットや未知のレコードを `change` で変え、同じエントリと鍵で暗号化し直して返す。
+///
+/// マニフェストの認証も作り直すため、結果は改ざんではなく正規の内容になる。
+pub fn reseal(mut vault: Vault, change: impl FnOnce(&mut Vault)) -> Result<Vault, Box<dyn Error>> {
+    let credentials = credentials_of(&vault)?;
+    let cipher = cipher_of(&vault)?;
+    change(&mut vault);
+    seal_into(&mut vault, &cipher, &credentials)?;
+    Ok(vault)
+}
+
+/// `vault` の全エントリを認証して復号し、記録順に返す。
+fn credentials_of(vault: &Vault) -> Result<Vec<Credential>, Box<dyn Error>> {
+    let cipher = cipher_of(vault)?;
+    open_entries(&cipher, vault)
+        .map_err(|error| format!("エントリの復号に失敗: {error}"))?
+        .iter()
+        .map(|entry| Ok(Credential::decode_opened(entry).map_err(|error| error.to_string())?))
+        .collect()
 }
 
 fn cipher_of(vault: &Vault) -> Result<VaultCipher, Box<dyn Error>> {
