@@ -20,6 +20,7 @@ on:
       - "scripts/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "_RocqProject"
       - "Dockerfile.docs"
       - ".github/pages/**"
@@ -33,6 +34,7 @@ on:
       - "scripts/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "_RocqProject"
       - "Dockerfile.docs"
       - ".github/pages/**"
@@ -60,7 +62,7 @@ jobs:
       # 1. Rust API ドキュメント (Rustdoc) の生成
       # ------------------------------------------------------------------------
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.0
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2

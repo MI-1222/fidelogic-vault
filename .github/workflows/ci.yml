@@ -31,7 +31,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
@@ -67,17 +67,20 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: wasm32-unknown-unknown
 
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install system dependencies (wabt, brotli, binaryen)
+      - name: Install system dependencies (brotli)
         run: |
           sudo apt-get update
-          sudo apt-get install -y wabt brotli binaryen
+          sudo apt-get install -y brotli
+
+      - name: Install pinned Wasm tools (binaryen, wabt, wasm-tools)
+        run: ./scripts/ci/install_wasm_tools.sh
 
       - name: Install cargo-bloat
         uses: taiki-e/install-action@v2
@@ -86,6 +89,9 @@ jobs:
 
       - name: Check Wasm size gates
         run: ./scripts/ci/check_wasm_size.sh
+
+      - name: Verify allowed Wasm features (wasm-tools validate)
+        run: ./scripts/ci/check_wasm_features.sh
 
       - name: Verify zeroize volatile store preservation (DSE audit)
         run: ./scripts/ci/check_zeroize_dse.sh
