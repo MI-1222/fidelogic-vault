@@ -56,6 +56,7 @@ pub mod envelope;
 pub mod error;
 #[cfg(feature = "profile-vault")]
 pub mod kdf;
+pub mod nfc;
 pub mod precis;
 #[cfg(feature = "profile-vault")]
 pub mod slots;
@@ -112,6 +113,7 @@ pub use memlock::LockedBuffer;
 ///         }
 ///         state "profile-lite （極小フットプリント）" as Lite {
 ///             precis
+///             nfc
 ///             curve25519
 ///         }
 ///         state "profile-vault （完全機能Vault）" as Vault {
