@@ -192,7 +192,7 @@ mod tests {
 
     use fidelogic_core::{
         Argon2Params, Argon2idSlotPayload, CipherSuiteId, DEK_LEN, EntrySource, KekSlotEntry,
-        SecretBytes, SystemError, VaultCipher, VaultError, VaultHeader, open_entries, seal_entries,
+        SecretBytes, SystemError, VaultCipher, VaultError, VaultHeader, open_entries, seal_vault,
         unwrap_dek_slot0_for_header, unwrap_dek_slot2_for_header,
     };
 
@@ -271,13 +271,20 @@ mod tests {
             entry_id: [1; 16],
             data: b"data",
         };
-        let records = seal_entries(cipher, &header(), &[entry], |nonce: &mut [u8]| {
-            nonce.fill(0x42);
-            Ok(())
-        })
+        let vault = seal_vault(
+            cipher,
+            header(),
+            Vec::new(),
+            &[],
+            &[entry],
+            |nonce: &mut [u8]| {
+                nonce.fill(0x42);
+                Ok(())
+            },
+        )
         .map_err(|error| format!("{error}"))?;
         let expected = VaultCipher::new(CipherSuiteId::XChaCha20Poly1305, dek);
-        let opened = open_entries(&expected, &header(), &records)
+        let opened = open_entries(&expected, &vault)
             .map_err(|error| format!("暗号器の鍵の確認に失敗: {error}"))?;
         assert_eq!(opened.len(), 1);
         Ok(())

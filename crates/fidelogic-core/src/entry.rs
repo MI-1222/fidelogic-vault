@@ -2,6 +2,7 @@
 //!
 //! Vault に格納するエントリ (資格情報など) を、固定長の `TAG_ENTRY` レコード列へ変換し、
 //! 検証しながら復元する。保存のたびに全レコードを再暗号化する前提である。
+//! 暗号化の対象ではない KEK スロットと未知のタグのレコードも、マニフェストに記録するダイジェストで認証する。
 //!
 //! ## レコードの構造 (ペイロード 255 バイト、ディスク上は 257 バイト)
 //!
@@ -16,11 +17,32 @@
 //!
 //! ## レコード列の並び
 //!
-//! 「マニフェストのチャンク、各エントリのチャンク (マニフェストの記載順)」に固定する。
-//! マニフェストは予約 `entry_id` (全ゼロ) のエントリで、有効な全エントリの
-//! `entry_id 16B | total_chunks u16` を順に並べたものである。
-//! 復号側は、入れ替え・欠損・重複・余分なレコードをすべて拒否する。
+//! 「マニフェストのチャンク、各エントリのチャンク (マニフェストの記載順)、未知のタグのレコード」に固定する。
+//! マニフェストは予約 `entry_id` (全ゼロ) のエントリで、結合ダイジェスト 32B の後ろに、
+//! 有効な全エントリの `entry_id 16B | total_chunks u16` を順に並べたものである。
+//! 復号側は、入れ替え・欠損・重複・余分なレコードと、エントリのレコードより前や間にある未知のレコードを拒否する。
 //! エントリを構成するチャンクを丸ごと削除しても、マニフェストの記載と食い違うため検知できる。
+//!
+//! ## 結合ダイジェスト
+//!
+//! KEK スロットの一覧と未知のレコード列を、次の入力の SHA-256 で認証する。
+//!
+//! ```text
+//! "fidelogic-manifest-binding-v1"
+//! slot_count u8    | [slot_id u8 | kdf_kind u8 | len u16 | wrapped_dek] * slot_count
+//! record_count u16 | [tag u8 | len u8 | payload] * record_count
+//! ```
+//!
+//! 整数はビッグエンディアンで、各要素は Vault ファイル上と同じバイト列を、ファイル上の順に並べる。
+//! 個数と長さを前置するため、異なる一覧は異なる入力になる。
+//! 追加・削除・書き換え・並べ替えは、復号の失敗になる。
+//! 要素の中身は解釈しないため、後の版が追加するスロットの種別やレコードのタグも、同じ方法で認証して引き継げる。
+//!
+//! 認証の限界は次のとおりである。
+//!
+//! - 検証には DEK が要るため、解錠の前には検知できない。
+//! - DEK を持つ者は、ダイジェストを含めて作り直せる。
+//! - 使わないスロットや未知のレコードが壊れた場合も、エントリを復号できなくなる。
 //!
 //! ## 関連データと巻き戻し検知
 //!
@@ -46,9 +68,15 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
+use sha2::{Digest, Sha256};
+
 use crate::cipher::{CipherSuiteId, TAG_LEN, VaultCipher};
-use crate::error::{CryptoError, SystemError, VaultError};
-use crate::tlv::{EntryPayload, TlvRecord, VaultHeader};
+use crate::constant_time::ct_eq_32;
+use crate::error::{CryptoError, SystemError, TlvParseError, VaultError};
+use crate::tlv::{
+    EntryPayload, KekSlotEntry, TlvRecord, Vault, VaultHeader, serialize_record_into,
+    serialize_slot_entry_into,
+};
 use crate::zeroize::{SecretBytes, SecretVec};
 
 /// エントリ識別子のバイト長。
@@ -74,6 +102,12 @@ const MAX_INNER_LEN: usize = 227;
 
 /// ノンスの最大長 (XChaCha20-Poly1305 の 24 バイト)。
 const MAX_NONCE_LEN: usize = 24;
+
+/// マニフェストの先頭に置く結合ダイジェスト (SHA-256) のバイト長。
+pub const BINDING_DIGEST_LEN: usize = 32;
+
+/// 結合ダイジェストの入力の先頭に置く、用途を区別する固定の文字列。
+const BINDING_DOMAIN: &[u8] = b"fidelogic-manifest-binding-v1";
 
 /// 暗号化前のエントリ 1 件。
 #[derive(Clone, Copy)]
@@ -111,23 +145,41 @@ pub const fn chunk_data_capacity(suite_id: CipherSuiteId) -> usize {
     ENTRY_RECORD_PAYLOAD_LEN - suite_id.nonce_len() - TAG_LEN - CHUNK_HEADER_LEN
 }
 
-/// エントリ列とマニフェストを暗号化し、固定長の `TAG_ENTRY` レコード列を返す。
+/// エントリ列とマニフェストを暗号化し、保存する [`Vault`] を組み立てる。
 ///
-/// 並びは「マニフェストのチャンク、各エントリのチャンク (`entries` の順)」である。
+/// レコードは「マニフェストのチャンク、各エントリのチャンク (`entries` の順)、引き継ぐ未知のレコード」の順に並ぶ。
+/// マニフェストには、`slots` と引き継ぐ未知のレコードの結合ダイジェストを記録する。
 /// ノンスは `fill_random` でレコードごとに生成する。
+///
+/// # Args
+///
+/// - `header`: 保存する Vault のヘッダー。エントリの関連データになる。
+/// - `slots`: 保存する KEK スロットの一覧。
+/// - `preserved`: 引き継ぐレコード。[`TlvRecord::Unknown`] だけを順序を保って引き継ぎ、[`TlvRecord::Entry`] は無視する。
+///   新しい Vault では空にする。
+/// - `entries`: 保存後の全エントリ。
+///
+/// # Notes
+///
+/// 読み込んだ Vault を保存し直す場合は、先に [`open_entries`] で検証し、同じ Vault のスロットとレコードを渡す。
+/// 検証していない一覧を渡すと、改ざんされた内容を認証し直すことになる。
 ///
 /// # Errors
 /// - `header.suite_id` が `cipher` の暗号スイートと一致しない場合、
 ///   予約 `entry_id` の使用、`entry_id` の重複、チャンク数が `u16` を超える大きさのエントリの場合は
 ///   [`CryptoError::InvalidParameter`] を [`VaultError::Crypto`] に包んで返す。
+/// - スロットが 255 個を、引き継ぐ未知のレコードが 65,535 件を超える場合と、
+///   未知のレコードを直列化できない場合は [`VaultError::Parse`]。
 /// - 乱数源が失敗した場合は [`VaultError::System`]。
 /// - 暗号化に失敗した場合は [`VaultError::Crypto`]。
-pub fn seal_entries<R>(
+pub fn seal_vault<R>(
     cipher: &VaultCipher,
-    header: &VaultHeader,
+    header: VaultHeader,
+    slots: Vec<KekSlotEntry>,
+    preserved: &[TlvRecord],
     entries: &[EntrySource<'_>],
     mut fill_random: R,
-) -> Result<Vec<TlvRecord>, VaultError>
+) -> Result<Vault, VaultError>
 where
     R: FnMut(&mut [u8]) -> Result<(), SystemError>,
 {
@@ -136,9 +188,17 @@ where
     }
     let capacity = chunk_data_capacity(cipher.suite_id());
     let aad = header.associated_data();
+    let unknown: Vec<TlvRecord> = preserved
+        .iter()
+        .filter(|record| matches!(record, TlvRecord::Unknown { .. }))
+        .cloned()
+        .collect();
 
     let mut seen = BTreeSet::new();
-    let mut manifest = Vec::with_capacity(entries.len().saturating_mul(MANIFEST_ITEM_LEN));
+    let mut manifest = Vec::with_capacity(
+        BINDING_DIGEST_LEN.saturating_add(entries.len().saturating_mul(MANIFEST_ITEM_LEN)),
+    );
+    manifest.extend_from_slice(&binding_digest(&slots, &unknown)?);
     for entry in entries {
         if entry.entry_id == MANIFEST_ENTRY_ID || !seen.insert(entry.entry_id) {
             return Err(invalid_parameter());
@@ -167,7 +227,39 @@ where
             &mut fill_random,
         )?;
     }
-    Ok(records)
+    records.extend(unknown);
+    Ok(Vault::new(header, slots, records))
+}
+
+/// KEK スロットの一覧と未知のレコード列の結合ダイジェストを返す。入力の形式はモジュール doc のとおりである。
+///
+/// # Errors
+/// - `slots` が `u8`、`unknown` が `u16` の個数を超える場合は [`TlvParseError::InvalidLength`]。
+/// - 要素を直列化できない場合は、その [`TlvParseError`]。
+fn binding_digest(
+    slots: &[KekSlotEntry],
+    unknown: &[TlvRecord],
+) -> Result<[u8; BINDING_DIGEST_LEN], TlvParseError> {
+    let slot_count = u8::try_from(slots.len()).map_err(|_| TlvParseError::InvalidLength)?;
+    let record_count = u16::try_from(unknown.len()).map_err(|_| TlvParseError::InvalidLength)?;
+
+    let mut hasher = Sha256::new();
+    // 要素ごとに使い回す直列化の作業領域。対象は Vault ファイル上の平文だけである。
+    let mut encoded = Vec::new();
+    hasher.update(BINDING_DOMAIN);
+    hasher.update([slot_count]);
+    for slot in slots {
+        encoded.clear();
+        serialize_slot_entry_into(slot, &mut encoded)?;
+        hasher.update(&encoded);
+    }
+    hasher.update(record_count.to_be_bytes());
+    for record in unknown {
+        encoded.clear();
+        serialize_record_into(record, &mut encoded)?;
+        hasher.update(&encoded);
+    }
+    Ok(hasher.finalize().into())
 }
 
 /// 不正な引数を表すエラーを返す。
@@ -266,19 +358,17 @@ fn write_at(dst: &mut [u8], offset: usize, src: &[u8]) -> Result<(), VaultError>
     Ok(())
 }
 
-/// [`seal_entries`] が作ったレコード列を検証しながら復号する。
+/// [`seal_vault`] が作った Vault を検証しながら復号し、エントリを記録順に返す。
 ///
-/// `TlvRecord::Unknown` は無視する。それ以外のレコードは、マニフェストの記載と過不足なく一致しなければならない。
+/// エントリのレコードは、マニフェストの記載と過不足なく一致しなければならない。
+/// KEK スロットと未知のレコードは中身を解釈せず、マニフェストの結合ダイジェストと照合する。
 ///
 /// # Errors
-/// 認証失敗、順序の入れ替え、欠損、重複、余分なレコード、世代の不一致、形式の不正はすべて
+/// 認証失敗、順序の入れ替え、欠損、重複、余分なレコード、未知のレコードの位置の誤り、
+/// スロットと未知のレコードの改ざん、世代の不一致、形式の不正はすべて、
 /// [`VaultError::AuthenticationFailed`] を返す。
-pub fn open_entries(
-    cipher: &VaultCipher,
-    header: &VaultHeader,
-    records: &[TlvRecord],
-) -> Result<Vec<OpenedEntry>, VaultError> {
-    open_entries_inner(cipher, header, records).map_err(|_| VaultError::AuthenticationFailed)
+pub fn open_entries(cipher: &VaultCipher, vault: &Vault) -> Result<Vec<OpenedEntry>, VaultError> {
+    open_entries_inner(cipher, vault).map_err(|_| VaultError::AuthenticationFailed)
 }
 
 /// 復号したチャンクの内側ヘッダー。データ本体は作業領域の `CHUNK_HEADER_LEN` 以降にある。
@@ -290,16 +380,26 @@ struct ChunkMeta {
 }
 
 /// [`open_entries`] の本体。失敗の種類は呼び出し側で一様化する。
-fn open_entries_inner(
-    cipher: &VaultCipher,
-    header: &VaultHeader,
-    records: &[TlvRecord],
-) -> Result<Vec<OpenedEntry>, VaultError> {
+fn open_entries_inner(cipher: &VaultCipher, vault: &Vault) -> Result<Vec<OpenedEntry>, VaultError> {
+    let header = &vault.header;
+    let records = &vault.records;
     if header.suite_id != cipher.suite_id().as_u8() {
         return Err(invalid_parameter());
     }
     let aad = header.associated_data();
-    let mut payloads = records.iter().filter_map(|record| match record {
+    // エントリのレコードの後ろには、未知のレコードだけが続く。
+    let entry_record_count = records
+        .iter()
+        .position(|record| matches!(record, TlvRecord::Unknown { .. }))
+        .unwrap_or(records.len());
+    let (entry_records, unknown) = records.split_at(entry_record_count);
+    if unknown
+        .iter()
+        .any(|record| matches!(record, TlvRecord::Entry(_)))
+    {
+        return Err(invalid_parameter());
+    }
+    let mut payloads = entry_records.iter().filter_map(|record| match record {
         TlvRecord::Entry(payload) => Some(payload),
         TlvRecord::Unknown { .. } => None,
     });
@@ -313,13 +413,21 @@ fn open_entries_inner(
         &mut payloads,
         &mut work,
     )?;
-    if manifest.len() % MANIFEST_ITEM_LEN != 0 {
+    let (digest, items) = manifest
+        .as_slice()
+        .split_first_chunk::<BINDING_DIGEST_LEN>()
+        .ok_or_else(invalid_parameter)?;
+    if !bool::from(ct_eq_32(digest, &binding_digest(&vault.slots, unknown)?)) {
+        return Err(invalid_parameter());
+    }
+    let (items, rest) = items.as_chunks::<MANIFEST_ITEM_LEN>();
+    if !rest.is_empty() {
         return Err(invalid_parameter());
     }
 
     let mut seen = BTreeSet::new();
-    let mut opened = Vec::with_capacity(manifest.len() / MANIFEST_ITEM_LEN);
-    for item in manifest.as_slice().as_chunks::<MANIFEST_ITEM_LEN>().0 {
+    let mut opened = Vec::with_capacity(items.len());
+    for item in items {
         let (id_bytes, total_bytes) = item.split_at(ENTRY_ID_LEN);
         let entry_id: EntryId = id_bytes.try_into().map_err(|_| invalid_parameter())?;
         let total = u16::from_be_bytes(total_bytes.try_into().map_err(|_| invalid_parameter())?);
@@ -452,13 +560,26 @@ fn read_u16(src: &[u8], offset: usize) -> Result<u16, VaultError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tlv::{AUTH_TAG_LEN, record_serialized_len, serialize_record};
+    use crate::tlv::{AUTH_TAG_LEN, record_serialized_len, serialize, serialize_record};
+    use crate::vault_load::load_vault;
     use alloc::format;
     use alloc::vec;
 
     const SUITES: [CipherSuiteId; 2] = [
         CipherSuiteId::XChaCha20Poly1305,
         CipherSuiteId::Aes256GcmSiv,
+    ];
+
+    const DIGEST_OF_EMPTY_LISTS: [u8; BINDING_DIGEST_LEN] = [
+        0x59, 0xf4, 0xa5, 0xb0, 0x90, 0x0e, 0x30, 0x44, 0x1c, 0xdc, 0xfc, 0xf5, 0x4d, 0xb3, 0x2a,
+        0xc5, 0x2e, 0x44, 0x58, 0x91, 0x05, 0xe4, 0xc8, 0x6e, 0x03, 0xfb, 0xee, 0xa9, 0xa6, 0xf9,
+        0xf1, 0x96,
+    ];
+
+    const DIGEST_OF_SAMPLE_LISTS: [u8; BINDING_DIGEST_LEN] = [
+        0x42, 0xe2, 0xb2, 0xdb, 0x7a, 0xa0, 0xa0, 0x9b, 0x1b, 0x7b, 0x25, 0xec, 0xe1, 0x25, 0x07,
+        0x56, 0x31, 0xc6, 0x46, 0x4f, 0xb4, 0x1b, 0xd6, 0x30, 0x36, 0x8b, 0xdd, 0x13, 0xe7, 0x0d,
+        0x75, 0x4b,
     ];
 
     fn make_cipher(suite: CipherSuiteId) -> VaultCipher {
@@ -503,14 +624,28 @@ mod tests {
                 data: d,
             })
             .collect();
-        let records = seal_entries(
+        let vault = seal_vault(
             &make_cipher(suite),
-            &make_header(suite, epoch),
+            make_header(suite, epoch),
+            sample_slots(),
+            &[],
             &sources,
             counter_rng(),
         )
         .expect("テスト用エントリの暗号化に失敗しました。");
-        (records, datas)
+        (vault.records, datas)
+    }
+
+    /// テストで使う KEK スロットの一覧。中身は解釈されないため、固定値である。
+    fn sample_slots() -> Vec<KekSlotEntry> {
+        vec![
+            KekSlotEntry::new(0, 1, vec![0xA0; 100]).expect("スロットの生成に失敗しました。"),
+            KekSlotEntry::new(2, 3, vec![0xC2; 104]).expect("スロットの生成に失敗しました。"),
+        ]
+    }
+
+    fn unknown(tag: u8, raw_bytes: &[u8]) -> TlvRecord {
+        TlvRecord::new_unknown(tag, raw_bytes.to_vec()).expect("未知タグの生成に失敗しました。")
     }
 
     fn open(
@@ -518,7 +653,8 @@ mod tests {
         epoch: u64,
         records: &[TlvRecord],
     ) -> Result<Vec<OpenedEntry>, VaultError> {
-        open_entries(&make_cipher(suite), &make_header(suite, epoch), records)
+        let vault = Vault::new(make_header(suite, epoch), sample_slots(), records.to_vec());
+        open_entries(&make_cipher(suite), &vault)
     }
 
     // ---- 正常系 ----
@@ -598,22 +734,25 @@ mod tests {
     }
 
     #[test]
-    fn test_manifest_spans_multiple_chunks() {
-        let suite = CipherSuiteId::XChaCha20Poly1305;
-        // 193 / 18 = 10 項目で 1 チャンクに収まるため、11 件で 2 チャンクになる。
-        let lens = [0usize; 11];
-        let (records, datas) = seal(suite, 1, &lens);
-        assert_eq!(
-            records.len(),
-            2 + 11,
-            "マニフェスト 2 チャンクの生成に成功。"
-        );
-        let opened = open(suite, 1, &records).expect("復号に失敗しました。");
-        assert_eq!(
-            opened.len(),
-            datas.len(),
-            "多チャンクのマニフェストの復元に成功。"
-        );
+    fn test_manifest_chunk_boundary() {
+        // 先頭の 32 バイトを除いて、XChaCha20-Poly1305 は 8 項目、AES-256-GCM-SIV は 9 項目が 1 チャンクに収まる。
+        for (suite, fits) in SUITES.into_iter().zip([8usize, 9]) {
+            for (count, manifest_chunks) in [(fits, 1), (fits + 1, 2)] {
+                let lens = vec![0usize; count];
+                let (records, _) = seal(suite, 1, &lens);
+                assert_eq!(
+                    records.len(),
+                    manifest_chunks + count,
+                    "マニフェストのチャンク数の確認に失敗 ({suite:?}, {count} 件)。"
+                );
+                let opened = open(suite, 1, &records).expect("復号に失敗しました。");
+                assert_eq!(
+                    opened.len(),
+                    count,
+                    "マニフェストの復元に失敗 ({suite:?}, {count} 件)。"
+                );
+            }
+        }
     }
 
     #[test]
@@ -645,21 +784,6 @@ mod tests {
                 assert_ne!(a, b, "レコードごとに異なるノンスの使用に成功。");
             }
         }
-    }
-
-    #[test]
-    fn test_unknown_records_are_ignored_on_open() {
-        let suite = CipherSuiteId::XChaCha20Poly1305;
-        let (mut records, datas) = seal(suite, 1, &[10, 300]);
-        records.insert(
-            2,
-            TlvRecord::new_unknown(0x7f, vec![1, 2, 3]).expect("未知タグの生成に失敗しました。"),
-        );
-        records.push(
-            TlvRecord::new_unknown(0x80, Vec::new()).expect("未知タグの生成に失敗しました。"),
-        );
-        let opened = open(suite, 1, &records).expect("未知レコードを無視して復号できること。");
-        assert_eq!(opened.len(), datas.len(), "未知レコードの無視に成功。");
     }
 
     #[test]
@@ -778,10 +902,8 @@ mod tests {
         let suite = CipherSuiteId::XChaCha20Poly1305;
         let (records, _) = seal(suite, 1, &[10]);
         let other = VaultCipher::new(suite, &[0x43u8; 32]);
-        assert_rejected(
-            open_entries(&other, &make_header(suite, 1), &records),
-            "別の鍵での復号",
-        );
+        let vault = Vault::new(make_header(suite, 1), sample_slots(), records);
+        assert_rejected(open_entries(&other, &vault), "別の鍵での復号");
     }
 
     #[test]
@@ -879,9 +1001,18 @@ mod tests {
         TlvRecord::Entry(EntryPayload::new(ciphertext, tag))
     }
 
+    /// [`sample_slots`] と、未知のレコードが無いことに対応する、正しいマニフェストの内容。
+    fn manifest_body(items: &[u8]) -> Vec<u8> {
+        let mut body = binding_digest(&sample_slots(), &[])
+            .expect("ダイジェストの計算に失敗しました。")
+            .to_vec();
+        body.extend_from_slice(items);
+        body
+    }
+
     /// 空のマニフェストの正規レコード。
     fn empty_manifest(suite: CipherSuiteId) -> TlvRecord {
-        forge_record(suite, 1, MANIFEST_ENTRY_ID, 0, 1, &[], 0)
+        forge_record(suite, 1, MANIFEST_ENTRY_ID, 0, 1, &manifest_body(&[]), 0)
     }
 
     #[test]
@@ -898,7 +1029,7 @@ mod tests {
     #[test]
     fn test_open_rejects_nonzero_padding() {
         let suite = CipherSuiteId::XChaCha20Poly1305;
-        let bad = forge_record(suite, 1, MANIFEST_ENTRY_ID, 0, 1, &[], 0x55);
+        let bad = forge_record(suite, 1, MANIFEST_ENTRY_ID, 0, 1, &manifest_body(&[]), 0x55);
         assert_rejected(open(suite, 1, &[bad]), "非ゼロのパディング");
     }
 
@@ -906,16 +1037,21 @@ mod tests {
     fn test_open_rejects_non_canonical_chunking() {
         let suite = CipherSuiteId::XChaCha20Poly1305;
         let cap = chunk_data_capacity(suite);
-        // マニフェストが 2 チャンクで、先頭チャンクが満杯でない。
+        // 連結すると正しい空のマニフェストになるが、先頭チャンクが満杯でない。
+        let body = manifest_body(&[]);
+        let (head, tail) = body.split_at(18);
         let short_first = [
-            forge_record(suite, 1, MANIFEST_ENTRY_ID, 0, 2, &[0u8; 18], 0),
-            forge_record(suite, 1, MANIFEST_ENTRY_ID, 1, 2, &[0u8; 18], 0),
+            forge_record(suite, 1, MANIFEST_ENTRY_ID, 0, 2, head, 0),
+            forge_record(suite, 1, MANIFEST_ENTRY_ID, 1, 2, tail, 0),
         ];
         assert_rejected(open(suite, 1, &short_first), "満杯でない先頭チャンク");
-        // マニフェストが 2 チャンクで、最後のチャンクが空。
+        // 連結すると正しいエントリになるが、最後のチャンクが空。
+        let mut item = id(1).to_vec();
+        item.extend_from_slice(&2u16.to_be_bytes());
         let empty_last = [
-            forge_record(suite, 1, MANIFEST_ENTRY_ID, 0, 2, &vec![0u8; cap], 0),
-            forge_record(suite, 1, MANIFEST_ENTRY_ID, 1, 2, &[], 0),
+            forge_record(suite, 1, MANIFEST_ENTRY_ID, 0, 1, &manifest_body(&item), 0),
+            forge_record(suite, 1, id(1), 0, 2, &vec![0u8; cap], 0),
+            forge_record(suite, 1, id(1), 1, 2, &[], 0),
         ];
         assert_rejected(open(suite, 1, &empty_last), "空の最終チャンク");
     }
@@ -923,14 +1059,15 @@ mod tests {
     #[test]
     fn test_open_rejects_header_inconsistencies() {
         let suite = CipherSuiteId::XChaCha20Poly1305;
-        let bad_index = forge_record(suite, 1, MANIFEST_ENTRY_ID, 1, 1, &[], 0);
+        let body = manifest_body(&[]);
+        let bad_index = forge_record(suite, 1, MANIFEST_ENTRY_ID, 1, 1, &body, 0);
         assert_rejected(open(suite, 1, &[bad_index]), "total 以上の chunk_index");
-        let wrong_id = forge_record(suite, 1, id(1), 0, 1, &[], 0);
+        let wrong_id = forge_record(suite, 1, id(1), 0, 1, &body, 0);
         assert_rejected(
             open(suite, 1, &[wrong_id]),
             "マニフェストでない先頭レコード",
         );
-        let mut tampered = forge_record(suite, 1, MANIFEST_ENTRY_ID, 0, 1, &[0u8; 10], 0);
+        let mut tampered = forge_record(suite, 1, MANIFEST_ENTRY_ID, 0, 1, &body, 0);
         if let TlvRecord::Entry(p) = &mut tampered {
             p.auth_tag[0] ^= 1;
         }
@@ -941,17 +1078,35 @@ mod tests {
     fn test_open_rejects_declared_length_over_capacity() {
         let suite = CipherSuiteId::XChaCha20Poly1305;
         let cap = chunk_data_capacity(suite) as u16;
-        let bad = forge_record_with_len(suite, 1, MANIFEST_ENTRY_ID, 0, 1, &[], cap + 1, 0);
+        let bad = forge_record_with_len(
+            suite,
+            1,
+            MANIFEST_ENTRY_ID,
+            0,
+            1,
+            &manifest_body(&[]),
+            cap + 1,
+            0,
+        );
         assert_rejected(open(suite, 1, &[bad]), "容量を超える data_len");
     }
 
-    /// 偽造したマニフェスト 1 チャンクと、その後ろのレコード列を開く。
+    /// 正しいダイジェストに `items` を続けた偽造マニフェスト 1 チャンクと、その後ろのレコード列を開く。
     fn open_forged_manifest(
-        manifest: &[u8],
+        items: &[u8],
         tail: &[TlvRecord],
     ) -> Result<Vec<OpenedEntry>, VaultError> {
         let suite = CipherSuiteId::XChaCha20Poly1305;
-        let mut records = vec![forge_record(suite, 1, MANIFEST_ENTRY_ID, 0, 1, manifest, 0)];
+        let manifest = manifest_body(items);
+        let mut records = vec![forge_record(
+            suite,
+            1,
+            MANIFEST_ENTRY_ID,
+            0,
+            1,
+            &manifest,
+            0,
+        )];
         records.extend_from_slice(tail);
         open(suite, 1, &records)
     }
@@ -1031,10 +1186,12 @@ mod tests {
         entries: &[EntrySource<'_>],
         suite: CipherSuiteId,
         header_suite: CipherSuiteId,
-    ) -> Result<Vec<TlvRecord>, VaultError> {
-        seal_entries(
+    ) -> Result<Vault, VaultError> {
+        seal_vault(
             &make_cipher(suite),
-            &make_header(header_suite, 1),
+            make_header(header_suite, 1),
+            sample_slots(),
+            &[],
             entries,
             counter_rng(),
         )
@@ -1114,9 +1271,11 @@ mod tests {
             entry_id: id(1),
             data: b"a",
         }];
-        let result = seal_entries(
+        let result = seal_vault(
             &make_cipher(suite),
-            &make_header(suite, 1),
+            make_header(suite, 1),
+            sample_slots(),
+            &[],
             &entries,
             |_: &mut [u8]| Err(SystemError::EntropySourceFailed),
         );
@@ -1125,5 +1284,351 @@ mod tests {
             Some(VaultError::System(SystemError::EntropySourceFailed)),
             "乱数源の失敗の伝播に失敗。"
         );
+    }
+
+    // ---- 正常系: スロットと未知のレコードの認証 ----
+
+    /// 指定したスロットと未知のレコードを持つ、エントリ 2 件 (3 チャンクと 1 チャンク) の Vault。
+    fn bound_vault(suite: CipherSuiteId, slots: Vec<KekSlotEntry>, kept: &[TlvRecord]) -> Vault {
+        let long = data_of(500, 1);
+        let entries = [
+            EntrySource {
+                entry_id: id(1),
+                data: &long,
+            },
+            EntrySource {
+                entry_id: id(2),
+                data: b"short",
+            },
+        ];
+        seal_vault(
+            &make_cipher(suite),
+            make_header(suite, 1),
+            slots,
+            kept,
+            &entries,
+            counter_rng(),
+        )
+        .expect("テスト用 Vault の暗号化に失敗しました。")
+    }
+
+    /// KEK スロットの一覧と、引き継ぐ未知のレコード列の組。
+    type Lists = (Vec<KekSlotEntry>, Vec<TlvRecord>);
+
+    fn two_unknown_records() -> [TlvRecord; 2] {
+        [unknown(0x7e, b"first"), unknown(0x80, b"")]
+    }
+
+    /// `change` で改ざんした Vault が拒否されること。改ざん前の内容は開けることも確かめる。
+    fn assert_change_rejected(original: &Vault, what: &str, change: impl FnOnce(&mut Vault)) {
+        let cipher = make_cipher(CipherSuiteId::XChaCha20Poly1305);
+        assert!(
+            open_entries(&cipher, original).is_ok(),
+            "改ざん前の復号に失敗 ({what})。"
+        );
+        let mut changed = original.clone();
+        change(&mut changed);
+        assert!(changed != *original, "{what}の適用に失敗。");
+        assert_rejected(open_entries(&cipher, &changed), what);
+    }
+
+    #[test]
+    fn test_seal_vault_keeps_header_slots_and_places_unknown_records_last() {
+        let suite = CipherSuiteId::XChaCha20Poly1305;
+        let [first, second] = two_unknown_records();
+        // エントリのレコードは引き継がず、未知のレコードだけを順序を保って後ろに置く。
+        let stale = forge_record(suite, 1, id(9), 0, 1, b"stale", 0);
+        let kept = [stale.clone(), first.clone(), stale, second.clone()];
+        let vault = bound_vault(suite, sample_slots(), &kept);
+        assert!(
+            vault.header == make_header(suite, 1),
+            "ヘッダーの保持に失敗。"
+        );
+        assert!(vault.slots == sample_slots(), "スロットの保持に失敗。");
+        // マニフェスト 1 + エントリ 3 + 1 + 未知 2
+        assert_eq!(vault.records.len(), 7, "レコード数の確認に失敗。");
+        assert!(
+            vault.records[..5]
+                .iter()
+                .all(|record| matches!(record, TlvRecord::Entry(_))),
+            "エントリのレコードの位置の確認に失敗。"
+        );
+        assert!(
+            vault.records[5..] == [first, second],
+            "未知のレコードの順序の確認に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_open_accepts_vault_roundtripped_through_bytes() {
+        for suite in SUITES {
+            let vault = bound_vault(suite, sample_slots(), &two_unknown_records());
+            let bytes = serialize(&vault).expect("直列化に失敗しました。");
+            let loaded = load_vault(&bytes).expect("読み込みに失敗しました。");
+            let opened = open_entries(&make_cipher(suite), &loaded).expect("復号に失敗しました。");
+            assert_eq!(opened.len(), 2, "直列化の往復後の復号に失敗 ({suite:?})。");
+        }
+    }
+
+    /// ダイジェストの期待値は、Python の `hashlib` で入力のバイト列を直接組み立てて計算した値である。
+    #[test]
+    fn test_manifest_starts_with_binding_digest() {
+        let suite = CipherSuiteId::XChaCha20Poly1305;
+        let sample: Lists = (
+            vec![
+                KekSlotEntry::new(0, 1, vec![0xAA; 3]).expect("スロットの生成に失敗しました。"),
+                KekSlotEntry::new(2, 3, Vec::new()).expect("スロットの生成に失敗しました。"),
+            ],
+            vec![unknown(0x7e, b"abc"), unknown(0x80, b"")],
+        );
+        let cases: [(&str, Lists, [u8; 32]); 2] = [
+            ("一覧が空", (Vec::new(), Vec::new()), DIGEST_OF_EMPTY_LISTS),
+            ("要素がある", sample, DIGEST_OF_SAMPLE_LISTS),
+        ];
+        for (name, (slots, kept), expected) in cases {
+            let vault = seal_vault(
+                &make_cipher(suite),
+                make_header(suite, 1),
+                slots,
+                &kept,
+                &[],
+                counter_rng(),
+            )
+            .expect("暗号化に失敗しました。");
+            let Some(TlvRecord::Entry(payload)) = vault.records.first() else {
+                panic!("先頭がマニフェストのレコードであること ({name})。");
+            };
+            let mut work = SecretBytes::<MAX_INNER_LEN>::zero();
+            let meta = open_chunk(
+                &make_cipher(suite),
+                &make_header(suite, 1).associated_data(),
+                payload,
+                &mut work,
+            )
+            .expect("マニフェストの復号に失敗しました。");
+            assert_eq!(
+                meta.data_len, BINDING_DIGEST_LEN,
+                "マニフェストの長さの確認に失敗 ({name})。"
+            );
+            assert_eq!(
+                &work.as_slice()[CHUNK_HEADER_LEN..CHUNK_HEADER_LEN + BINDING_DIGEST_LEN],
+                &expected,
+                "ダイジェストの値の確認に失敗 ({name})。"
+            );
+        }
+    }
+
+    // ---- 異常系: スロットと未知のレコードの改ざん ----
+
+    #[test]
+    fn test_open_rejects_changed_unknown_records() {
+        let suite = CipherSuiteId::XChaCha20Poly1305;
+        let vault = bound_vault(suite, sample_slots(), &two_unknown_records());
+        let first = vault.records.len() - 2;
+        let second = first + 1;
+        assert_change_rejected(&vault, "先頭の未知レコードの削除", |v| {
+            v.records.remove(first);
+        });
+        assert_change_rejected(&vault, "末尾の未知レコードの削除", |v| {
+            v.records.pop();
+        });
+        assert_change_rejected(&vault, "全未知レコードの削除", |v| {
+            v.records.truncate(first);
+        });
+        assert_change_rejected(&vault, "未知レコードの追加", |v| {
+            v.records.push(unknown(0x81, b"injected"));
+        });
+        assert_change_rejected(&vault, "未知レコードの重複", |v| {
+            let duplicated = v.records[second].clone();
+            v.records.push(duplicated);
+        });
+        assert_change_rejected(&vault, "未知レコードの並べ替え", |v| {
+            v.records.swap(first, second);
+        });
+        assert_change_rejected(&vault, "タグの書き換え", |v| {
+            v.records[first] = unknown(0x7f, b"first");
+        });
+        assert_change_rejected(&vault, "本体の書き換え", |v| {
+            v.records[first] = unknown(0x7e, b"firsu");
+        });
+        assert_change_rejected(&vault, "本体の切り詰め", |v| {
+            v.records[first] = unknown(0x7e, b"firs");
+        });
+        // 2 件の境界をずらして、本体を連結すると同じバイト列にする。
+        assert_change_rejected(&vault, "レコードの境界の移動", |v| {
+            v.records[first] = unknown(0x7e, b"firs");
+            v.records[second] = unknown(0x80, b"t");
+        });
+    }
+
+    #[test]
+    fn test_open_rejects_unknown_record_added_to_vault_without_any() {
+        let suite = CipherSuiteId::XChaCha20Poly1305;
+        let vault = bound_vault(suite, sample_slots(), &[]);
+        assert_change_rejected(&vault, "未知レコードの注入", |v| {
+            v.records.push(unknown(0x7e, b""));
+        });
+    }
+
+    /// 未知のレコードの並びが同じでも、エントリのレコードより前や間にあれば拒否する。
+    #[test]
+    fn test_open_rejects_unknown_record_before_entry_records() {
+        let suite = CipherSuiteId::XChaCha20Poly1305;
+        let vault = bound_vault(suite, sample_slots(), &[unknown(0x7e, b"x")]);
+        let last_entry = vault.records.len() - 2;
+        for position in 0..=last_entry {
+            assert_change_rejected(&vault, "未知レコードの位置の移動", |v| {
+                let moved = v.records.pop().expect("レコードがあること。");
+                v.records.insert(position, moved);
+            });
+        }
+    }
+
+    #[test]
+    fn test_open_rejects_changed_slots() {
+        let suite = CipherSuiteId::XChaCha20Poly1305;
+        let vault = bound_vault(suite, sample_slots(), &two_unknown_records());
+        let slot = |slot_id, kdf_kind, wrapped: Vec<u8>| {
+            KekSlotEntry::new(slot_id, kdf_kind, wrapped).expect("スロットの生成に失敗しました。")
+        };
+        let mut flipped = vec![0xA0; 100];
+        flipped[99] ^= 1;
+        assert_change_rejected(&vault, "先頭のスロットの削除", |v| {
+            v.slots.remove(0);
+        });
+        assert_change_rejected(&vault, "末尾のスロットの削除", |v| {
+            v.slots.pop();
+        });
+        assert_change_rejected(&vault, "全スロットの削除", |v| v.slots.clear());
+        assert_change_rejected(&vault, "スロットの追加", |v| {
+            v.slots.push(slot(7, 9, vec![0x77; 40]));
+        });
+        assert_change_rejected(&vault, "スロットの重複", |v| {
+            let duplicated = v.slots[0].clone();
+            v.slots.push(duplicated);
+        });
+        assert_change_rejected(&vault, "スロットの並べ替え", |v| {
+            v.slots.swap(0, 1)
+        });
+        assert_change_rejected(&vault, "スロット識別子の書き換え", |v| {
+            v.slots[0] = slot(1, 1, vec![0xA0; 100]);
+        });
+        assert_change_rejected(&vault, "KDF 種別の書き換え", |v| {
+            v.slots[0] = slot(0, 2, vec![0xA0; 100]);
+        });
+        assert_change_rejected(&vault, "ラップ済み DEK の書き換え", |v| {
+            v.slots[0] = slot(0, 1, flipped);
+        });
+        assert_change_rejected(&vault, "ラップ済み DEK の切り詰め", |v| {
+            v.slots[0] = slot(0, 1, vec![0xA0; 99]);
+        });
+    }
+
+    #[test]
+    fn test_open_rejects_slot_added_to_vault_without_any() {
+        let suite = CipherSuiteId::XChaCha20Poly1305;
+        let vault = bound_vault(suite, Vec::new(), &[]);
+        assert_change_rejected(&vault, "スロットの注入", |v| {
+            v.slots = sample_slots();
+        });
+    }
+
+    /// ダイジェストを持たないマニフェスト (項目だけの列) は拒否する。
+    #[test]
+    fn test_open_rejects_manifest_without_digest() {
+        let suite = CipherSuiteId::XChaCha20Poly1305;
+        for count in [0u8, 1, 2, 10] {
+            let mut items = Vec::new();
+            let mut records = Vec::new();
+            for n in 1..=count {
+                items.extend(manifest_item(id(n), 1));
+                records.push(forge_record(suite, 1, id(n), 0, 1, b"x", 0));
+            }
+            records.insert(
+                0,
+                forge_record(suite, 1, MANIFEST_ENTRY_ID, 0, 1, &items, 0),
+            );
+            assert_rejected(
+                open(suite, 1, &records),
+                &format!("ダイジェストの無いマニフェスト ({count} 件)"),
+            );
+        }
+    }
+
+    // ---- 異常系: 直列化できない一覧の暗号化 ----
+
+    fn seal_lists(slots: Vec<KekSlotEntry>, kept: &[TlvRecord]) -> Result<Vault, VaultError> {
+        let suite = CipherSuiteId::XChaCha20Poly1305;
+        seal_vault(
+            &make_cipher(suite),
+            make_header(suite, 1),
+            slots,
+            kept,
+            &[],
+            counter_rng(),
+        )
+    }
+
+    #[test]
+    fn test_seal_accepts_largest_representable_lists() {
+        let slots = vec![sample_slots()[0].clone(); 255];
+        assert!(
+            seal_lists(slots, &[unknown(0x7e, &[0; 255])]).is_ok(),
+            "上限の一覧の暗号化に失敗。"
+        );
+    }
+
+    /// 未知のレコードの件数の上限は、結合ダイジェストの入力で決まる。
+    /// マニフェストを含むレコード数の上限は、直列化が検査する。
+    #[test]
+    fn test_record_count_limits_of_seal_and_serialize() {
+        // マニフェストの 1 レコードを加えると、65,534 件が直列化できる上限になる。
+        let cases = [(65_534, None), (65_535, Some(TlvParseError::InvalidLength))];
+        for (count, expected) in cases {
+            let kept = vec![unknown(0x7e, b""); count];
+            let vault = seal_lists(Vec::new(), &kept).expect("上限以内の暗号化に失敗しました。");
+            assert_eq!(
+                serialize(&vault).err(),
+                expected,
+                "未知レコード {count} 件の直列化の結果の確認に失敗。"
+            );
+        }
+    }
+
+    #[test]
+    fn test_seal_rejects_unrepresentable_lists() {
+        let tag_entry = TlvRecord::Unknown {
+            tag: crate::tlv::TAG_ENTRY,
+            raw_bytes: Vec::new(),
+        };
+        let cases: [(&str, Lists, TlvParseError); 4] = [
+            (
+                "256 個のスロット",
+                (vec![sample_slots()[0].clone(); 256], Vec::new()),
+                TlvParseError::InvalidLength,
+            ),
+            (
+                "65536 件の未知レコード",
+                (Vec::new(), vec![unknown(0x7e, b""); 65_536]),
+                TlvParseError::InvalidLength,
+            ),
+            (
+                "256 バイトの未知レコード",
+                (Vec::new(), vec![unknown(0x7e, &[0; 256])]),
+                TlvParseError::InvalidLength,
+            ),
+            (
+                "エントリのタグを持つ未知レコード",
+                (Vec::new(), vec![tag_entry]),
+                TlvParseError::InvalidFormat,
+            ),
+        ];
+        for (name, (slots, kept), expected) in cases {
+            assert_eq!(
+                seal_lists(slots, &kept).err(),
+                Some(VaultError::Parse(expected)),
+                "{name}の拒否に失敗。"
+            );
+        }
     }
 }

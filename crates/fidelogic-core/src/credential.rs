@@ -192,7 +192,7 @@ impl Credential {
     /// - `username`, `password`, `totp`, `notes` が UTF-8 でない場合は [`TlvParseError::InvalidFormat`] (復号側が拒否するため)。
     /// - 値の長さが `u32` を超える場合は [`TlvParseError::InvalidLength`]。
     ///
-    /// 1 件のエントリが収まる大きさには、[`crate::entry::seal_entries`] のチャンク数の上限 (`u16`) による別の制約がある。この関数は `u32` までを受け付ける。
+    /// 1 件のエントリが収まる大きさには、[`crate::entry::seal_vault`] のチャンク数の上限 (`u16`) による別の制約がある。この関数は `u32` までを受け付ける。
     pub fn encode(&self) -> Result<SecretVec, VaultError> {
         if self.entry_id == MANIFEST_ENTRY_ID {
             return Err(invalid_format());
@@ -392,7 +392,7 @@ fn timestamp(value: &[u8]) -> Result<u64, VaultError> {
 mod tests {
     use super::*;
     use crate::cipher::{CipherSuiteId, VaultCipher};
-    use crate::entry::{EntrySource, open_entries, seal_entries};
+    use crate::entry::{EntrySource, open_entries, seal_vault};
     use crate::error::SystemError;
     use crate::tlv::VaultHeader;
     use alloc::format;
@@ -758,13 +758,20 @@ mod tests {
                 },
             ];
             let mut counter = 0u8;
-            let records = seal_entries(&cipher, &header, &sources, |buf: &mut [u8]| {
-                counter = counter.wrapping_add(1);
-                buf.fill(counter);
-                Ok::<(), SystemError>(())
-            })
+            let vault = seal_vault(
+                &cipher,
+                header,
+                Vec::new(),
+                &[],
+                &sources,
+                |buf: &mut [u8]| {
+                    counter = counter.wrapping_add(1);
+                    buf.fill(counter);
+                    Ok::<(), SystemError>(())
+                },
+            )
             .unwrap();
-            let opened = open_entries(&cipher, &header, &records).unwrap();
+            let opened = open_entries(&cipher, &vault).unwrap();
             assert_eq!(opened.len(), 2, "復号したエントリ数");
             let first = Credential::decode_opened(&opened[0]).unwrap();
             let second = Credential::decode_opened(&opened[1]).unwrap();
@@ -827,12 +834,19 @@ mod tests {
             entry_id: ID_A,
             data: body.as_slice(),
         }];
-        let records = seal_entries(&cipher, &header, &sources, |buf: &mut [u8]| {
-            buf.fill(7);
-            Ok::<(), SystemError>(())
-        })
+        let vault = seal_vault(
+            &cipher,
+            header,
+            Vec::new(),
+            &[],
+            &sources,
+            |buf: &mut [u8]| {
+                buf.fill(7);
+                Ok::<(), SystemError>(())
+            },
+        )
         .unwrap();
-        let opened = open_entries(&cipher, &header, &records).unwrap();
+        let opened = open_entries(&cipher, &vault).unwrap();
         assert_eq!(opened.len(), 1, "復号したエントリ数");
         let decoded = Credential::decode_opened(&opened[0]).unwrap();
         assert_same(&cred, &decoded, "0 バイトのエントリ");

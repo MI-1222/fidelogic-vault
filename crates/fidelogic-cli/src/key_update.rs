@@ -137,7 +137,7 @@ fn decrypt_entries(
     let header = loaded.header();
     let suite = CipherSuiteId::from_u8(header.suite_id)?;
     let cipher = VaultCipher::new(suite, engine.dek()?.as_bytes());
-    open_entries(&cipher, header, loaded.records())
+    open_entries(&cipher, loaded.vault())
 }
 
 /// 鍵の更新の種類。

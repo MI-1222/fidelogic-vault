@@ -45,8 +45,8 @@ use std::io::Write;
 use std::path::Path;
 
 use fidelogic_core::{
-    Argon2Params, CipherSuiteId, DEK_LEN, SUPPORTED_VAULT_VERSION, SecretBytes, SystemError, Vault,
-    VaultCipher, VaultError, VaultHeader, seal_entries, serialize,
+    Argon2Params, CipherSuiteId, DEK_LEN, SUPPORTED_VAULT_VERSION, SecretBytes, SystemError,
+    VaultCipher, VaultError, VaultHeader, seal_vault, serialize,
 };
 
 use crate::error::CliError;
@@ -191,8 +191,8 @@ where
     let recovery_slot = new_recovery_slot(&dek, &header, recovery_code, &mut fill_random)?;
 
     let cipher = VaultCipher::new(CIPHER_SUITE, dek.as_bytes());
-    let records = seal_entries(&cipher, &header, &[], fill_random)?;
-    let vault = Vault::new(header, vec![password_slot, recovery_slot], records);
+    let slots = vec![password_slot, recovery_slot];
+    let vault = seal_vault(&cipher, header, slots, &[], &[], fill_random)?;
     serialize(&vault).map_err(VaultError::Parse)
 }
 
@@ -327,8 +327,7 @@ mod tests {
         assert_eq!(from_password.as_bytes(), from_recovery.as_bytes());
 
         let cipher = VaultCipher::new(CipherSuiteId::XChaCha20Poly1305, from_password.as_bytes());
-        let entries = open_entries(&cipher, &vault.header, &vault.records)
-            .map_err(|error| format!("{error}"))?;
+        let entries = open_entries(&cipher, &vault).map_err(|error| format!("{error}"))?;
         assert!(entries.is_empty(), "空の Vault の確認に失敗。");
         Ok(())
     }

@@ -1489,7 +1489,7 @@ mod vault_memory_hygiene_tests {
 #[test]
 fn test_entry_seal_open_memory_hygiene_success_and_error() {
     use fidelogic_core::cipher::{CipherSuiteId, VaultCipher};
-    use fidelogic_core::entry::{EntrySource, open_entries, seal_entries};
+    use fidelogic_core::entry::{EntrySource, open_entries, seal_vault};
     use fidelogic_core::error::VaultError;
     use fidelogic_core::tlv::{TlvRecord, VaultHeader};
 
@@ -1514,33 +1514,35 @@ fn test_entry_seal_open_memory_hygiene_success_and_error() {
 
     // 1. 暗号化: ヒープ上の一時領域 (マニフェストなど) の解放時に、平文と DEK が残らないこと。
     //    作業領域はスタック上の SecretBytes で、このアロケータ検査では消去を確認できない。
-    let records = run_with_heap_leak_check(&[&PLAINTEXT_SENTINEL, &DEK_SENTINEL], 1, || {
-        seal_entries(&cipher, &header, &entries, rng).expect("エントリの暗号化に成功。")
+    let vault = run_with_heap_leak_check(&[&PLAINTEXT_SENTINEL, &DEK_SENTINEL], 1, || {
+        seal_vault(&cipher, header, Vec::new(), &[], &entries, rng)
+            .expect("エントリの暗号化に成功。")
     });
 
     // 2. 復号の成功: 連結用の SecretVec が破棄された後に、平文がヒープに残らないこと。
     run_with_heap_leak_check(&[&PLAINTEXT_SENTINEL, &DEK_SENTINEL], 1, || {
-        let opened = open_entries(&cipher, &header, &records).expect("エントリの復号に成功。");
+        let opened = open_entries(&cipher, &vault).expect("エントリの復号に成功。");
         assert_eq!(opened[0].data.as_slice(), plaintext.as_slice());
         drop(opened);
     });
 
     // 3. 復号の失敗 (別世代のヘッダー): 最初のチャンクで認証に失敗し、ヒープを使わずに終わること。
     //    (実測: 連結用の SecretVec は最初のチャンクを読むまで確保されず、解放は 0 回)
-    let stale_header = VaultHeader::new(1, suite.as_u8(), 2);
+    let mut stale = vault.clone();
+    stale.header = VaultHeader::new(1, suite.as_u8(), 2);
     run_with_no_heap_dealloc(|| {
-        let err = open_entries(&cipher, &stale_header, &records)
+        let err = open_entries(&cipher, &stale)
             .expect_err("別世代のヘッダーでの復号が成功してしまいました。");
         assert_eq!(err, VaultError::AuthenticationFailed);
     });
 
     // 4. 復号の失敗 (末尾レコードの改ざん): 先頭のチャンクまで連結した平文が、失敗時にヒープへ残らないこと。
-    let mut tampered = records.clone();
-    if let Some(TlvRecord::Entry(payload)) = tampered.last_mut() {
+    let mut tampered = vault.clone();
+    if let Some(TlvRecord::Entry(payload)) = tampered.records.last_mut() {
         payload.auth_tag[0] ^= 1;
     }
     run_with_heap_leak_check(&[&PLAINTEXT_SENTINEL, &DEK_SENTINEL], 1, || {
-        let err = open_entries(&cipher, &header, &tampered)
+        let err = open_entries(&cipher, &tampered)
             .expect_err("改ざんされたレコードの復号が成功してしまいました。");
         assert_eq!(err, VaultError::AuthenticationFailed);
     });

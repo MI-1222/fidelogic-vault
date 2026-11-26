@@ -100,7 +100,7 @@ impl EntryKey {
     /// - 復号したエントリをクレデンシャルとして解釈できない場合は [`CliError::MalformedEntry`]。
     pub(crate) fn credentials(&self, loaded: &LoadedVault) -> Result<Vec<Credential>, CliError> {
         let cipher = self.cipher(loaded)?;
-        open_entries(&cipher, loaded.header(), loaded.records())
+        open_entries(&cipher, loaded.vault())
             .map_err(CliError::from_unlock_error)?
             .into_iter()
             .map(|entry| Credential::decode_opened(&entry).map_err(|_| CliError::MalformedEntry))

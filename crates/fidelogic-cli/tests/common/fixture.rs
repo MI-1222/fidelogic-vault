@@ -14,7 +14,7 @@ use fidelogic_cli::rekey::{new_password_slot, new_recovery_slot};
 use fidelogic_cli::sys::random::fill_random;
 use fidelogic_core::{
     Argon2Params, CipherSuiteId, DEK_LEN, EntrySource, KekSlotEntry, SecretBytes, TlvRecord, Vault,
-    VaultCipher, VaultEngine, open_entries, seal_entries, serialize, unwrap_dek_slot0_for_header,
+    VaultCipher, VaultEngine, open_entries, seal_vault, serialize, unwrap_dek_slot0_for_header,
     wrap_dek_slot1_for_header,
 };
 
@@ -107,12 +107,17 @@ pub fn write_fixture_with_suite(
         })
         .collect();
     let cipher = VaultCipher::new(suite, dek.as_bytes());
-    vault.records = seal_entries(&cipher, &vault.header, &sources, fill_random)
+    let unknown = TlvRecord::new_unknown(UNKNOWN_TAG, b"future record".to_vec())
         .map_err(|error| format!("{error}"))?;
-    vault.records.push(
-        TlvRecord::new_unknown(UNKNOWN_TAG, b"future record".to_vec())
-            .map_err(|error| format!("{error}"))?,
-    );
+    let vault = seal_vault(
+        &cipher,
+        vault.header,
+        vault.slots,
+        &[unknown],
+        &sources,
+        fill_random,
+    )
+    .map_err(|error| format!("{error}"))?;
     write_vault(path, &vault)?;
     Ok(vault)
 }
@@ -174,7 +179,7 @@ pub fn assert_updated(path: &Path, dek: &[u8; DEK_LEN]) -> Result<Vault, Box<dyn
     let suite =
         CipherSuiteId::from_u8(vault.header.suite_id).map_err(|error| format!("{error}"))?;
     let cipher = VaultCipher::new(suite, dek);
-    let opened = open_entries(&cipher, &vault.header, &vault.records)
+    let opened = open_entries(&cipher, &vault)
         .map_err(|error| format!("更新後のエントリの復号に失敗: {error}"))?;
     let opened: Vec<([u8; 16], Vec<u8>)> = opened
         .iter()

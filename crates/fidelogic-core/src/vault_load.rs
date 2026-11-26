@@ -20,7 +20,8 @@ pub const SUPPORTED_VAULT_VERSION: u8 = 1;
 /// バージョンを本体より先に確かめるため、
 /// 本体の構造が異なるバージョンのファイルも [`TlvParseError::UnsupportedVersion`] になる。
 ///
-/// 認証は行わない。使う KEK スロットは解錠で、エントリは復号で認証する。
+/// 認証は行わない。使う KEK スロットは解錠で認証する。
+/// エントリ、スロットの一覧、未知のレコードは、エントリの復号 ([`crate::entry::open_entries`]) で認証する。
 ///
 /// # Errors
 ///

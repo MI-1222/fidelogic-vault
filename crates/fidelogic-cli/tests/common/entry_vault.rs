@@ -13,7 +13,7 @@ use fidelogic_cli::recovery_code::RecoveryCode;
 use fidelogic_cli::sys::random::fill_random;
 use fidelogic_core::{
     Argon2Params, CipherSuiteId, Credential, EntrySource, SecretVec, TlvRecord, Vault, VaultCipher,
-    deserialize, open_entries, seal_entries, serialize,
+    deserialize, open_entries, seal_vault, serialize,
 };
 
 use super::fixture::{OLD_CODE, UNKNOWN_TAG, dek_by_password, write_vault};
@@ -75,7 +75,7 @@ impl EntryVault {
     pub fn credentials(&self) -> Result<Vec<Credential>, Box<dyn Error>> {
         let vault = read_vault(&self.vault)?;
         let cipher = cipher_of(&vault)?;
-        open_entries(&cipher, &vault.header, &vault.records)
+        open_entries(&cipher, &vault)
             .map_err(|error| format!("エントリの復号に失敗: {error}"))?
             .iter()
             .map(|entry| Ok(Credential::decode_opened(entry).map_err(|error| error.to_string())?))
@@ -158,15 +158,15 @@ fn seal_into(vault: &mut Vault, cipher: &VaultCipher, credentials: &[Credential]
             data: body.as_slice(),
         })
         .collect();
-    let unknown: Vec<TlvRecord> = vault
-        .records
-        .iter()
-        .filter(|record| matches!(record, TlvRecord::Unknown { .. }))
-        .cloned()
-        .collect();
-    vault.records = seal_entries(cipher, &vault.header, &sources, fill_random)
-        .map_err(|error| format!("{error}"))?;
-    vault.records.extend(unknown);
+    *vault = seal_vault(
+        cipher,
+        vault.header,
+        vault.slots.clone(),
+        &vault.records,
+        &sources,
+        fill_random,
+    )
+    .map_err(|error| format!("{error}"))?;
     Ok(())
 }
 

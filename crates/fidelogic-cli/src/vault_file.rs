@@ -15,8 +15,9 @@
 //! 1. ディスク上の Vault を読み直し、ヘッダーが読み込み時と一致することを確かめる (1 回目の検証)。
 //! 2. 読み込み時のヘッダーから [`VaultHeader::checked_increment_epoch`] で次の世代のヘッダーを作る。
 //! 3. 次の世代が、ディスク上の世代より進んでいることを [`VaultHeader::verify_epoch_progression`] で確かめる (2 回目の検証)。
-//! 4. 全エントリを、次の世代のヘッダーを関連データとして、新しいノンスで暗号化し直す ([`seal_entries`])。
+//! 4. 全エントリを、次の世代のヘッダーを関連データとして、新しいノンスで暗号化し直す ([`seal_vault`])。
 //!    未知のタグのレコード ([`TlvRecord::Unknown`]) は、読み込み時の順で後ろに付けて保持する。
+//!    保存するスロットと未知のタグのレコードは、マニフェストのダイジェストで認証し直す。
 //! 5. 直列化し、[`write_vault_file_atomically`] でアトミックに置き換える。
 //!
 //! ## 検証で検知するもの
@@ -36,13 +37,14 @@
 //! - 外部のツールが世代とヘッダーを変えずに中身だけを書き換えた場合は、検知できず上書きする。
 //! - 読み込んだ Vault そのものが古いスナップショットに置き換えられていても、読み込みの時点では検知できない。
 //!   比較の基準となる世代を、Vault ファイルの外に保持していないためである。
+//! - [`save_vault`] は `base` を認証しない。呼び出し側が、保存の前に [`fidelogic_core::open_entries`] で検証する。
 
 use core::fmt;
 
 use fidelogic_core::{
     EntrySource, KEK_SLOT_HEADER_LEN, KekSlotEntry, SystemError, TLV_HEADER_LEN, TlvRecord,
     VAULT_HEADER_LEN, Vault, VaultCipher, VaultError, VaultHeader, deserialize_header, load_vault,
-    seal_entries, serialize,
+    seal_vault, serialize,
 };
 
 use crate::sys::storage::{
@@ -203,6 +205,7 @@ pub struct SavedVault {
 /// - `lock`: 保存する Vault のロック。`base` を読み込んだパスと同じ対象でなければならない。
 /// - `base`: 読み込み時の Vault。ヘッダーの世代を検証の基準とし、未知のタグのレコードを引き継ぐ。
 ///   エントリのレコードは引き継がず、`entries` から作り直す。
+///   [`fidelogic_core::open_entries`] で検証した Vault を渡す。検証していない内容を渡すと、改ざんされた内容を認証し直す。
 /// - `cipher`: DEK から作った暗号器。暗号スイートは `base` のヘッダーと一致しなければならない。
 /// - `slots`: 保存する KEK スロットの一覧。変更しない場合は `base.slots()` の複製を渡す。
 /// - `entries`: 保存後の全エントリ。ここに無いエントリは削除される。
@@ -236,14 +239,14 @@ where
     let on_disk = read_vault_file(lock, MAX_VAULT_FILE_LEN)?;
     let next_header = next_header_after_check(base.header(), on_disk.as_deref())?;
 
-    let mut records = seal_entries(cipher, &next_header, entries, fill_random)?;
-    records.extend(
-        base.records()
-            .iter()
-            .filter(|record| matches!(record, TlvRecord::Unknown { .. }))
-            .cloned(),
-    );
-    let vault = Vault::new(next_header, slots, records);
+    let vault = seal_vault(
+        cipher,
+        next_header,
+        slots,
+        base.records(),
+        entries,
+        fill_random,
+    )?;
     let contents = serialize(&vault).map_err(VaultError::Parse)?;
 
     let directory_sync = write_vault_file_atomically(lock, &contents)?;

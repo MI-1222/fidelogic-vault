@@ -22,9 +22,9 @@ use common::{Options, PASSWORD, Session, TestResult, text};
 use fidelogic_cli::recovery_code::RecoveryCode;
 use fidelogic_cli::sys::random::fill_random;
 use fidelogic_core::{
-    CipherSuiteId, Credential, SecretVec, TlvRecord, VAULT_HEADER_LEN, Vault, chunk_data_capacity,
-    deserialize, record_serialized_len, serialize, unwrap_dek_slot0_for_header,
-    wrap_dek_slot1_for_header,
+    CipherSuiteId, Credential, EntrySource, SecretVec, TlvRecord, VAULT_HEADER_LEN, Vault,
+    VaultCipher, chunk_data_capacity, deserialize, open_entries, record_serialized_len, seal_vault,
+    serialize, unwrap_dek_slot0_for_header, wrap_dek_slot1_for_header,
 };
 
 const AUTHENTICATION_FAILED_LINE: &str = "fidelogic-cli: Vault の解錠に失敗しました。\n";
@@ -214,7 +214,31 @@ impl Target {
         let prf_slot =
             wrap_dek_slot1_for_header(&dek, &PRF_SECRET, &[3; 32], &[4; 24], &vault.header)
                 .map_err(|error| format!("{error}"))?;
-        self.rewrite(|vault| vault.slots.insert(1, prf_slot))
+
+        // スロットの一覧はマニフェストで認証するため、追加した一覧で暗号化し直す。
+        let suite =
+            CipherSuiteId::from_u8(vault.header.suite_id).map_err(|error| format!("{error}"))?;
+        let cipher = VaultCipher::new(suite, dek.as_bytes());
+        let entries = open_entries(&cipher, &vault).map_err(|error| format!("{error}"))?;
+        let sources: Vec<EntrySource<'_>> = entries
+            .iter()
+            .map(|entry| EntrySource {
+                entry_id: entry.entry_id,
+                data: entry.data.as_slice(),
+            })
+            .collect();
+        let mut slots = vault.slots.clone();
+        slots.insert(1, prf_slot);
+        let resealed = seal_vault(
+            &cipher,
+            vault.header,
+            slots,
+            &vault.records,
+            &sources,
+            fill_random,
+        )
+        .map_err(|error| format!("{error}"))?;
+        Ok(serialize(&resealed).map_err(|error| format!("{error}"))?)
     }
 
     /// チャンクの入れ替え、切り詰め、エントリ単位の削除、世代の改ざんを加えた内容を返す。

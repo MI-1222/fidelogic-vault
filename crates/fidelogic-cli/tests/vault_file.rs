@@ -19,7 +19,7 @@ use fidelogic_cli::sys::storage::{
 use fidelogic_cli::vault_file::{LoadedVault, VaultFileError, save_vault};
 use fidelogic_core::{
     CipherSuiteId, CryptoError, EntryId, EntrySource, KekSlotEntry, SystemError, TlvParseError,
-    TlvRecord, Vault, VaultCipher, VaultError, VaultHeader, open_entries, seal_entries, serialize,
+    TlvRecord, VaultCipher, VaultError, VaultHeader, open_entries, seal_vault, serialize,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -125,9 +125,16 @@ fn vault_bytes(epoch_id: u64) -> Result<Vec<u8>, Box<dyn Error>> {
         entry_id: SHORT_ID,
         data: b"old-secret",
     }];
-    let mut records = seal_entries(&cipher(), &header, &entries, counter_rng(epoch_id))?;
-    records.push(TlvRecord::new_unknown(UNKNOWN_TAG, vec![1, 2, 3])?);
-    Ok(serialize(&Vault::new(header, slots()?, records))?)
+    let unknown = TlvRecord::new_unknown(UNKNOWN_TAG, vec![1, 2, 3])?;
+    let vault = seal_vault(
+        &cipher(),
+        header,
+        slots()?,
+        &[unknown],
+        &entries,
+        counter_rng(epoch_id),
+    )?;
+    Ok(serialize(&vault)?)
 }
 
 /// 初期の Vault を書き込み、そのロックと読み込んだ Vault を返す。
@@ -217,7 +224,7 @@ fn test_save_advances_epoch_and_reencrypts_all_entries() -> TestResult {
         "戻り値と書き込んだ内容の一致に失敗。"
     );
 
-    let opened = open_entries(&cipher(), header, reread.records())?;
+    let opened = open_entries(&cipher(), reread.vault())?;
     let contents: Vec<(EntryId, &[u8])> = opened
         .iter()
         .map(|entry| (entry.entry_id, entry.data.as_slice()))
@@ -228,8 +235,10 @@ fn test_save_advances_epoch_and_reencrypts_all_entries() -> TestResult {
     );
 
     // 新しいレコードは新しい世代の関連データに結び付いている。
+    let mut stale = reread.vault().clone();
+    stale.header = *loaded.header();
     assert_eq!(
-        open_entries(&cipher(), loaded.header(), reread.records()).err(),
+        open_entries(&cipher(), &stale).err(),
         Some(VaultError::AuthenticationFailed)
     );
     // 未知のタグのレコードは、末尾にそのまま残る。
@@ -286,7 +295,7 @@ fn test_saving_same_entries_uses_new_nonces() -> TestResult {
             "レコード {index} の再暗号化に失敗。"
         );
     }
-    let opened = open_entries(&cipher(), second.vault.header(), second.vault.records())?;
+    let opened = open_entries(&cipher(), second.vault.vault())?;
     assert_eq!(opened.len(), 1);
     assert_eq!(opened[0].data.as_slice(), b"old-secret");
     Ok(())
@@ -314,7 +323,7 @@ fn test_save_writes_given_slots_and_removes_omitted_entries() -> TestResult {
         reread.slots() == new_slots.as_slice(),
         "指定したスロットの書き込みに失敗。"
     );
-    let opened = open_entries(&cipher(), reread.header(), reread.records())?;
+    let opened = open_entries(&cipher(), reread.vault())?;
     assert!(opened.is_empty(), "省いたエントリの削除に失敗。");
     // 残るのは、空のマニフェストと未知のタグのレコードである。
     assert_eq!(reread.records().len(), 2);
