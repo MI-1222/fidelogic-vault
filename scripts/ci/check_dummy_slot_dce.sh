@@ -4,6 +4,7 @@
 # `wasm2wat` を用いて逆アセンブルし、
 # `fidelogic_wasm_dummy_slot_eval_test` のコールグラフを追跡して、
 # コンパイラ最適化 (LTO/DCE) によりダミー暗号演算パイプラインが除去されていないかを機械的に検証する。
+# 本番の解錠の 2 エクスポートは、ダミー演算だけが使う定数を参照する命令への到達も検証する。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -182,6 +183,50 @@ if not dummy_zero:
     print(f"Error: [{profile}] '{target_sym}' のコールグラフ内にゼロ消去処理への到達が検出されませんでした！", file=sys.stderr)
     sys.exit(1)
 print(f"==> [{profile}] [SUCCESS] Verified dummy key zeroize reachability -> funcs {sorted(dummy_zero)}")
+
+# (E) 本番の解錠のエクスポートから、ダミー演算の定数を参照する命令への到達を検証.
+# 本物の解錠とダミー演算は同じ暗号の関数を使うため、関数への到達ではダミー演算の残存を区別できない.
+# 解錠は受け取る資格情報の種類のダミー演算だけを実行するため、エクスポートごとにその定数を確かめる.
+# 定数の値は、コアの slots.rs のダミー演算の定数と一致させる.
+slot0_password = ("Slot 0 のダミーのパスワード", b"fidelogic-dummy-password-v1")
+hkdf_salt = ("HKDF のダミーのソルト", bytes([0x55]) * 32)
+hkdf_ikm = ("HKDF のダミーの入力鍵", bytes([0x66]) * 32)
+aead_tag = ("AEAD のダミーのタグ", bytes([0xC3]) * 16)
+unlock_markers = {
+    "fidelogic_wasm_vault_unlock_password": [slot0_password, aead_tag],
+    "fidelogic_wasm_vault_unlock_recovery_code": [hkdf_salt, hkdf_ikm, aead_tag],
+}
+
+# wasm2wat のデータ区画の文字列は、表示できないバイトを逆斜線と 16 進 2 桁で表す.
+# 他の形式の表記があると int の変換に失敗し、検査は失敗で終わる.
+def decode_data(text):
+    head, *escaped = text.split(chr(92))
+    decoded = bytearray(head.encode("utf-8"))
+    for part in escaped:
+        decoded.append(int(part[:2], 16))
+        decoded += part[2:].encode("utf-8")
+    return bytes(decoded)
+
+data_re = re.compile(r'^\s*\(data\s+(?:\(;\d+;\)\s+)?\(i32\.const\s+(\d+)\)\s+"(.*)"\)', re.MULTILINE)
+segments = [(int(m.group(1)), decode_data(m.group(2))) for m in data_re.finditer(content)]
+
+for unlock_sym, dummy_markers in unlock_markers.items():
+    unlock_fid = resolve_export(unlock_sym)
+    if not unlock_fid:
+        print(f"Error: [{profile}] 本番シンボル '{unlock_sym}' が見つかりません。", file=sys.stderr)
+        sys.exit(1)
+    unlock_chain = trace_reachable(unlock_fid)
+    for label, marker in dummy_markers:
+        loads = {f"i32.const {start + data.find(marker)}" for start, data in segments if marker in data}
+        if not loads:
+            print(f"Error: [{profile}] {label}の定数がデータ区画に見つかりません。", file=sys.stderr)
+            sys.exit(1)
+        refs = sorted(fid for fid in unlock_chain if fid in funcs and any(line.strip() in loads for line in funcs[fid][1]))
+        if not refs:
+            print(f"Error: [{profile}] '{unlock_sym}' から{label}を参照する処理に到達できません！", file=sys.stderr)
+            print("ダミー演算の呼び出しが、改修またはコンパイラ最適化 (DCE) により除去された可能性があります。", file=sys.stderr)
+            sys.exit(1)
+        print(f"==> [{profile}] [SUCCESS] Verified '{unlock_sym}' reaches dummy constant ({label}) -> funcs {refs}")
 EOF
 
 # GitHub Actions Step Summary の出力
@@ -192,6 +237,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| Profile | Target Symbol | Dummy KDF / AEAD Preserved | Zeroize Stores | Result |"
     echo "| :--- | :--- | :--- | :--- | :--- |"
     echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` | Argon2id, HKDF-SHA256, XChaCha20-Poly1305 | Preserved | **PASS** |"
+    echo "| \`profile-vault\` | \`vault_unlock_password\`, \`vault_unlock_recovery_code\` | Dummy constants (Argon2id, HKDF, AEAD) referenced | - | **PASS** |"
     echo ""
     echo "WebAssembly逆アセンブル解析により、ダミー暗号演算パイプライン (Argon2id, HKDF-SHA256, AEAD復号) および鍵メモリ消去処理がコンパイラ最適化 (DCE) で除去されず残存していることを確認しました。"
   } >> "${GITHUB_STEP_SUMMARY}"

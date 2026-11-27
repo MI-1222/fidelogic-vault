@@ -4,6 +4,8 @@
 # `fidelogic_wasm_zeroize_test` 関数のブロック内部およびその呼び出し先において、
 # 揮発性ストア命令およびゼロクリア処理がコンパイラ最適化で
 # 除去されていないかを関数スコープ限定で機械的に検証する。
+# 秘密を扱う本番のエクスポートは、同関数が直接呼ぶ消去の関数を起点に、
+# 消去する長さを指定した呼び出し、または消去の関数への到達も検証する。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -183,6 +185,71 @@ for prod_sym in prod_symbols:
         print(f"Error: [{profile}] 本番関数 '{prod_sym}' (func {prod_fid}) から zeroize 処理 (zero_loop_funcs) への到達が DSE または DCE により消失しました！", file=sys.stderr)
         sys.exit(1)
     print(f"==> [{profile}] [SUCCESS] Verified production '{prod_sym}' preserves zeroize reachability -> funcs {reached}")
+
+# 5. 本番の対象ごとの消去の呼び出しの検証.
+# 上の到達の判定は、ロックの解放など消去でない命令列にも一致するため、消去の関数を特定して確かめる.
+# fidelogic_wasm_zeroize_test が直接呼ぶ唯一の関数を、volatile_zeroize とする.
+# 同関数が、ゼロ書き込みのループを持ち、他の関数を呼ばないことも確かめる.
+def direct_calls(fid):
+    return [m.group(1) for line in funcs[fid][1] for m in call_pattern.finditer(line)]
+
+anchor_calls = sorted(set(direct_calls(func_id)))
+zeroize_fid = anchor_calls[0] if len(anchor_calls) == 1 else None
+if zeroize_fid not in zero_loop_funcs or direct_calls(zeroize_fid):
+    print(f"Error: [{profile}] '{target_sym}' から消去の関数を特定できません (直接の呼び出し先: {anchor_calls})。", file=sys.stderr)
+    sys.exit(1)
+
+def resolve_target(sym):
+    fid = resolve_export(sym)
+    if not fid or fid not in funcs:
+        print(f"Error: [{profile}] 本番シンボル '{sym}' が WAT 内に見つかりません。", file=sys.stderr)
+        sys.exit(1)
+    return fid
+
+# 値は、消去の関数の第 2 引数 (消去する長さ) を積む命令である.
+# local.get はエクスポートの長さの引数を指すため、本体でその引数が書き換えられていないことも確かめる.
+direct_targets = {"fidelogic_wasm_x25519_dh": ["i32.const 32"]}  # 失敗時に消去する共有秘密の出力.
+reach_targets = []
+if profile == "profile-vault":
+    direct_targets.update({
+        "fidelogic_wasm_dealloc": ["local.get 1"],  # 解放する領域.
+        "fidelogic_wasm_vault_create": ["local.get 1"],  # 入力のパスワード.
+        "fidelogic_wasm_vault_unlock_password": ["local.get 2"],  # 入力のパスワード.
+        "fidelogic_wasm_vault_unlock_recovery_code": ["local.get 2", "i32.const 30"],  # 入力と、読み取りに失敗した場合のコード.
+        "fidelogic_wasm_vault_upsert_entry": ["local.get 4"],  # 入力のフィールド列.
+    })
+    reach_targets = [
+        "fidelogic_wasm_vault_lock",
+        "fidelogic_wasm_vault_destroy",
+        "fidelogic_wasm_vault_seal",
+    ]
+
+for sym, length_args in direct_targets.items():
+    fid = resolve_target(sym)
+    body = [line.strip() for line in funcs[fid][1]]
+    passed = set()
+    for idx in range(1, len(body)):
+        m_call = call_pattern.fullmatch(body[idx])
+        if m_call and m_call.group(1) == zeroize_fid:
+            passed.add(body[idx - 1])
+    for length_arg in length_args:
+        if length_arg not in passed:
+            print(f"Error: [{profile}] '{sym}' (func {fid}) の本体に、長さ '{length_arg}' を指定した消去の呼び出しがありません (検出した指定: {sorted(passed)})。", file=sys.stderr)
+            sys.exit(1)
+        if length_arg.startswith("local.get "):
+            local = length_arg.split()[1]
+            if any(line in (f"local.set {local}", f"local.tee {local}") for line in body):
+                print(f"Error: [{profile}] '{sym}' (func {fid}) の長さの引数 {local} が本体で書き換えられており、消去する長さを確認できません。", file=sys.stderr)
+                sys.exit(1)
+    print(f"==> [{profile}] [SUCCESS] Verified '{sym}' calls zeroize (func {zeroize_fid}) directly with lengths {length_args}")
+
+for sym in reach_targets:
+    fid = resolve_target(sym)
+    chain, _ = trace_reachable(fid)
+    if zeroize_fid not in chain:
+        print(f"Error: [{profile}] '{sym}' (func {fid}) から消去の関数 (func {zeroize_fid}) への到達が消失しました！", file=sys.stderr)
+        sys.exit(1)
+    print(f"==> [{profile}] [SUCCESS] Verified '{sym}' reaches zeroize (func {zeroize_fid})")
 EOF
 }
 
@@ -201,6 +268,9 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| :--- | :--- | :--- | :--- |"
     echo "| \`profile-lite\` | \`${TARGET_SYMBOL}\`, \`fidelogic_wasm_x25519_dh\` | Preserved | **PASS** |"
     echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\`, \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_encrypt\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_kdf_derive_key\` | Preserved | **PASS** |"
+    echo "| \`profile-lite\`, \`profile-vault\` | \`fidelogic_wasm_x25519_dh\` | Direct zeroize call with length | **PASS** |"
+    echo "| \`profile-vault\` | \`dealloc\`, \`vault_create\`, \`vault_unlock_password\`, \`vault_unlock_recovery_code\`, \`vault_upsert_entry\` | Direct zeroize call with length | **PASS** |"
+    echo "| \`profile-vault\` | \`vault_lock\`, \`vault_destroy\`, \`vault_seal\` | Zeroize reachable | **PASS** |"
     echo ""
     echo "WebAssembly逆アセンブル解析により、検証用スタブおよび本番暗号・鍵導出エクスポート関数からのゼロ消去処理到達(DSE抑止)を確認しました。"
   } >> "${GITHUB_STEP_SUMMARY}"

@@ -75,12 +75,18 @@ if not dh_func_id:
     print(f"Error: [{profile}] WAT内にエクスポートシンボル 'fidelogic_wasm_x25519_dh' が見つかりません。", file=sys.stderr)
     sys.exit(1)
 
-dec_func_id = None
+tag_check_roots = []
 if profile == "profile-vault":
-    dec_func_id = resolve_export("fidelogic_wasm_vault_decrypt")
-    if not dec_func_id:
-        print(f"Error: [{profile}] WAT内にエクスポートシンボル 'fidelogic_wasm_vault_decrypt' が見つかりません。", file=sys.stderr)
-        sys.exit(1)
+    for sym in [
+        "fidelogic_wasm_vault_decrypt",
+        "fidelogic_wasm_vault_unlock_password",
+        "fidelogic_wasm_vault_unlock_recovery_code",
+    ]:
+        root_id = resolve_export(sym)
+        if not root_id:
+            print(f"Error: [{profile}] WAT内にエクスポートシンボル '{sym}' が見つかりません。", file=sys.stderr)
+            sys.exit(1)
+        tag_check_roots.append((sym, root_id))
 
 # 2. 全関数の本体ブロックをパース.
 lines = content.splitlines()
@@ -182,12 +188,12 @@ if not (dh_chain & (ct_callees | barrier_funcs)):
     sys.exit(1)
 print(f"==> [{profile}] [SUCCESS] Verified fidelogic_wasm_x25519_dh reaches verified branch-free comparator/barrier ({sorted(dh_chain & (ct_callees | barrier_funcs))}).")
 
-# 5. 本番 Vault 復号 (fidelogic_wasm_vault_decrypt) におけるタグ定数時間検証の確認.
-if dec_func_id is not None:
-    dec_chain = collect_reachable(dec_func_id)
+# 5. 本番の復号と解錠のエクスポートにおけるタグ定数時間検証の確認.
+def verify_tag_comparison(sym, root_id):
+    dec_chain = collect_reachable(root_id)
     dec_set = set(dec_chain)
     if not (dec_set & barrier_funcs):
-        print(f"Error: [{profile}] 'fidelogic_wasm_vault_decrypt' (func {dec_func_id}) が subtle 定数時間バリアへ到達していません。", file=sys.stderr)
+        print(f"Error: [{profile}] '{sym}' (func {root_id}) が subtle 定数時間バリアへ到達していません。", file=sys.stderr)
         sys.exit(1)
 
     # バリアを呼び出すタグ照合関数のループ内部に秘密依存の早期脱出分岐がないことを検証.
@@ -235,7 +241,7 @@ if dec_func_id is not None:
                         is_single_br_if = len(branches) == 1 and branches[0][2] == "br_if"
                         is_guard_if = len(branches) == 1 and branches[0][2] == "if" and loop_info['has_loop_br']
                         if not (is_single_br_if or is_guard_if):
-                            print(f"Error: [{profile}] fidelogic_wasm_vault_decrypt 配下のタグ照合関数 func {fid} (loop L{loop_info['start']}) に不正な分岐が検出されました: {branches}", file=sys.stderr)
+                            print(f"Error: [{profile}] {sym} 配下のタグ照合関数 func {fid} (loop L{loop_info['start']}) に不正な分岐が検出されました: {branches}", file=sys.stderr)
                             sys.exit(1)
                 block_depth -= 1
             else:
@@ -258,14 +264,17 @@ if dec_func_id is not None:
                     func_branches.append((start_line + rel_idx, line.strip(), m_br.group(1)))
             non_br_if = [b for b in func_branches if b[2] != "br_if"]
             if non_br_if or len(func_branches) > 1:
-                print(f"Error: [{profile}] fidelogic_wasm_vault_decrypt 配下の非ループ展開タグ照合関数 func {fid} に秘密依存の分岐が検出されました: {func_branches}", file=sys.stderr)
+                print(f"Error: [{profile}] {sym} 配下の非ループ展開タグ照合関数 func {fid} に秘密依存の分岐が検出されました: {func_branches}", file=sys.stderr)
                 sys.exit(1)
 
     if not checked_tag_funcs:
-        print(f"Error: [{profile}] 'fidelogic_wasm_vault_decrypt' 配下に subtle バリアを直接呼び出すタグ照合関数が検出されませんでした (checked_tag_funcs is empty)。", file=sys.stderr)
+        print(f"Error: [{profile}] '{sym}' 配下に subtle バリアを直接呼び出すタグ照合関数が検出されませんでした (checked_tag_funcs is empty)。", file=sys.stderr)
         sys.exit(1)
 
-    print(f"==> [{profile}] [SUCCESS] Verified fidelogic_wasm_vault_decrypt tag comparison (funcs {checked_tag_funcs}) preserves subtle barrier without early-exit branches.")
+    print(f"==> [{profile}] [SUCCESS] Verified {sym} tag comparison (funcs {checked_tag_funcs}) preserves subtle barrier without early-exit branches.")
+
+for sym, root_id in tag_check_roots:
+    verify_tag_comparison(sym, root_id)
 EOF
 }
 
@@ -283,9 +292,9 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| Profile | Checked Targets | Result |"
     echo "| :--- | :--- | :--- |"
     echo "| \`profile-lite\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\` | **PASS** |"
-    echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_decrypt\` (tag ct_eq) | **PASS** |"
+    echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\` (tag ct_eq) | **PASS** |"
     echo ""
-    echo "WebAssembly逆アセンブル解析により、暗号照合ブロックの呼び出しチェーン全体の無分岐性および本番復号・鍵共有での定数時間比較保持を確認しました。"
+    echo "WebAssembly逆アセンブル解析により、暗号照合ブロックの呼び出しチェーン全体の無分岐性および本番復号・解錠・鍵共有での定数時間比較保持を確認しました。"
   } >> "${GITHUB_STEP_SUMMARY}"
 fi
 

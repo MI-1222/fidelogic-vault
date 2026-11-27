@@ -1223,6 +1223,9 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_open(
 
 /// 入力の領域を検証して `unlock` で解錠し、入力をゼロ消去する。
 ///
+/// `unlock` は総称の引数で受け取る。関数ポインタにすると最適化後も間接呼び出しが残り、
+/// 逆アセンブル検査が解錠の処理をたどれない。
+///
 /// # Safety
 ///
 /// `input_ptr` は `input_len` バイトの読み書き可能な領域を指していること。
@@ -1231,7 +1234,7 @@ unsafe fn unlock_session(
     handle: u32,
     input_ptr: *mut u8,
     input_len: usize,
-    unlock: fn(
+    unlock: impl FnOnce(
         &mut session::SessionTable,
         handle_table::SessionHandle,
         &[u8],
