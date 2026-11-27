@@ -1,4 +1,4 @@
-//! Vault のセッションのエクスポートを、C ABI から確かめる結合テスト。
+//! Vault のセッションとエントリの操作のエクスポートを、C ABI から確かめる結合テスト。
 //!
 //! セッションの表は静的変数で、同時に 8 件までしか開けない。
 //! そのため、このファイルのテストは [`serialize`] で直列に実行し、開いたセッションはテストの中で破棄する。
@@ -10,13 +10,17 @@ use std::sync::{Mutex, MutexGuard};
 use fidelogic_core::envelope::SLOT_ID_ARGON2ID;
 use fidelogic_core::tlv::serialize as serialize_vault;
 use fidelogic_core::{
-    Argon2Params, KekSlotEntry, RECOVERY_CODE_LEN, SystemError, create_vault, load_vault,
-    parse_recovery_code,
+    Argon2Params, CipherSuiteId, Credential, EntrySource, KekSlotEntry, RECOVERY_CODE_LEN,
+    SecretVec, SlotCredential, SystemError, VaultCipher, VaultEngine, create_vault, load_vault,
+    parse_recovery_code, seal_vault,
 };
 use fidelogic_wasm::{
-    HostBuffer, WasmStatusCode, fidelogic_wasm_vault_create, fidelogic_wasm_vault_destroy,
-    fidelogic_wasm_vault_lock, fidelogic_wasm_vault_open, fidelogic_wasm_vault_unlock_password,
-    fidelogic_wasm_vault_unlock_recovery_code,
+    HostBuffer, WasmStatusCode, fidelogic_wasm_dealloc, fidelogic_wasm_vault_create,
+    fidelogic_wasm_vault_delete_entry, fidelogic_wasm_vault_destroy,
+    fidelogic_wasm_vault_get_secret_field, fidelogic_wasm_vault_list_entries,
+    fidelogic_wasm_vault_lock, fidelogic_wasm_vault_open, fidelogic_wasm_vault_seal,
+    fidelogic_wasm_vault_unlock_password, fidelogic_wasm_vault_unlock_recovery_code,
+    fidelogic_wasm_vault_upsert_entry,
 };
 
 /// テストを直列にするためのロック。
@@ -37,6 +41,8 @@ const INVALID_PARAMETER: u32 = WasmStatusCode::InvalidParameter as u32;
 const EXECUTION_FAILED: u32 = WasmStatusCode::ExecutionFailed as u32;
 const AUTHENTICATION_FAILED: u32 = WasmStatusCode::AuthenticationFailed as u32;
 const INVALID_STATE: u32 = WasmStatusCode::InvalidState as u32;
+const ROLLBACK_DETECTED: u32 = WasmStatusCode::RollbackDetected as u32;
+const SYSTEM_ERROR: u32 = WasmStatusCode::SystemError as u32;
 const UNSUPPORTED_VERSION: u32 = WasmStatusCode::UnsupportedVersion as u32;
 
 /// 他のテストの終了を待ってロックを取る。失敗したテストの後も続ける。
@@ -437,4 +443,389 @@ fn test_invalid_handles_are_rejected() {
             "{handle}: 解錠の拒否に失敗。"
         );
     }
+}
+
+/// [`sample_vault_with_entry`] のエントリの識別子。
+const ENTRY_ID: [u8; 16] = [0x42; 16];
+
+/// パスワードと空のメモを持つエントリ 1 件を、[`sample_vault`] に封入した Vault。
+fn sample_vault_with_entry() -> Vec<u8> {
+    let Ok(vault) = load_vault(&sample_vault()) else {
+        panic!("Vault の解析に失敗。");
+    };
+    let mut engine = VaultEngine::from_slot_entries(&vault.slots);
+    if engine
+        .unlock_vault_with_credential(&vault, SlotCredential::password(PASSWORD))
+        .is_err()
+    {
+        panic!("Vault の解錠に失敗。");
+    }
+    let (Ok(suite), Ok(dek)) = (CipherSuiteId::from_u8(vault.header.suite_id), engine.dek()) else {
+        panic!("暗号器の作成に失敗。");
+    };
+    let mut credential = Credential::new(ENTRY_ID);
+    credential.title = Some("mail".to_owned());
+    credential.password = Some(SecretVec::from_slice(b"entry secret"));
+    credential.notes = Some(SecretVec::new());
+    let Ok(body) = credential.encode() else {
+        panic!("エントリの符号化に失敗。");
+    };
+    let entry = EntrySource {
+        entry_id: ENTRY_ID,
+        data: body.as_slice(),
+    };
+    let mut counter = 100u8;
+    let sealed = seal_vault(
+        &VaultCipher::new(suite, dek.as_bytes()),
+        vault.header,
+        vault.slots.clone(),
+        &vault.records,
+        &[entry],
+        |destination: &mut [u8]| -> Result<(), SystemError> {
+            counter = counter.wrapping_add(1);
+            destination.fill(counter);
+            Ok(())
+        },
+    );
+    match sealed.map(|vault| serialize_vault(&vault)) {
+        Ok(Ok(bytes)) => bytes,
+        _ => panic!("エントリの封入に失敗。"),
+    }
+}
+
+/// 呼び出しの前の出力先に置く目印。
+fn marker() -> HostBuffer {
+    HostBuffer {
+        ptr: core::ptr::dangling_mut(),
+        len: usize::MAX,
+    }
+}
+
+/// 出力を複写して解放する。出力が無い場合は空を返す。
+fn take(buffer: HostBuffer) -> Vec<u8> {
+    if buffer == HostBuffer::EMPTY {
+        return Vec::new();
+    }
+    // SAFETY: 成功した呼び出しが `fidelogic_wasm_alloc` で確保し、`len` バイトを書いた領域である。
+    let copy = unsafe { core::slice::from_raw_parts(buffer.ptr, buffer.len) }.to_vec();
+    // SAFETY: `buffer` は確保と同じポインタと長さで、以後は使わない。
+    let status = unsafe { fidelogic_wasm_dealloc(buffer.ptr, buffer.len) };
+    assert_eq!(status, SUCCESS, "出力の解放に失敗。");
+    copy
+}
+
+fn list(handle: u32) -> (u32, HostBuffer) {
+    let mut out = marker();
+    // SAFETY: `out` は有効な `HostBuffer` の領域である。
+    let status = unsafe { fidelogic_wasm_vault_list_entries(handle, &mut out) };
+    (status, out)
+}
+
+fn secret_field(handle: u32, entry_id: &[u8], field: u32) -> (u32, HostBuffer) {
+    let mut out = marker();
+    // SAFETY: `entry_id` と `out` は有効な領域で、重ならない。
+    let status = unsafe {
+        fidelogic_wasm_vault_get_secret_field(
+            handle,
+            entry_id.as_ptr(),
+            entry_id.len(),
+            field,
+            &mut out,
+        )
+    };
+    (status, out)
+}
+
+/// 入力を複写して追加または更新し、状態コード、呼び出し後の入力、出力された識別子を返す。
+fn upsert(handle: u32, entry_id: &[u8], fields: &[u8]) -> (u32, Vec<u8>, [u8; 16]) {
+    let mut buffer = fields.to_vec();
+    let mut out = [0xEE; 16];
+    // SAFETY: すべての領域は有効で、互いに重ならない。
+    let status = unsafe {
+        fidelogic_wasm_vault_upsert_entry(
+            handle,
+            entry_id.as_ptr(),
+            entry_id.len(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            1,
+            &mut out,
+        )
+    };
+    (status, buffer, out)
+}
+
+fn delete(handle: u32, entry_id: &[u8]) -> u32 {
+    // SAFETY: `entry_id` は有効な領域である。
+    unsafe { fidelogic_wasm_vault_delete_entry(handle, entry_id.as_ptr(), entry_id.len()) }
+}
+
+fn seal(handle: u32, expected_epoch: u64) -> (u32, HostBuffer) {
+    let mut out = marker();
+    // SAFETY: `out` は有効な `HostBuffer` の領域である。
+    let status = unsafe { fidelogic_wasm_vault_seal(handle, expected_epoch, &mut out) };
+    (status, out)
+}
+
+#[test]
+fn test_entry_exports_read_unlocked_session() {
+    let _serial = serialize();
+    let handle = open_ok(&sample_vault_with_entry());
+    assert_eq!(unlock_password(handle, PASSWORD).0, SUCCESS, "解錠に失敗。");
+
+    let (status, out) = list(handle);
+    assert_eq!(status, SUCCESS, "一覧の取得に失敗。");
+    let mut expected = vec![0, 0, 0, 1];
+    expected.extend_from_slice(&ENTRY_ID);
+    // パスワードとメモがあり、本体はタイトルだけを持つ。
+    expected.extend_from_slice(&[1 | 4, 0, 0, 0, 6, 1, 4, b'm', b'a', b'i', b'l']);
+    assert_eq!(take(out), expected, "一覧の内容の確認に失敗。");
+
+    let (status, out) = secret_field(handle, &ENTRY_ID, 3);
+    assert_eq!(status, SUCCESS, "パスワードの取得に失敗。");
+    assert_eq!(take(out), b"entry secret", "パスワードの確認に失敗。");
+
+    assert_eq!(
+        secret_field(handle, &ENTRY_ID, 6),
+        (SUCCESS, HostBuffer::EMPTY),
+        "空のメモの取得に失敗。"
+    );
+    for (name, entry_id, field) in [
+        ("値の無いフィールド", ENTRY_ID.as_slice(), 5),
+        ("秘密でないフィールド", &ENTRY_ID, 1),
+        ("存在しないエントリ", &[0u8; 16], 3),
+        ("長さの誤った識別子", &[0x42; 15], 3),
+        ("空の識別子", &[], 3),
+    ] {
+        assert_eq!(
+            secret_field(handle, entry_id, field),
+            (INVALID_PARAMETER, HostBuffer::EMPTY),
+            "{name}の拒否に失敗。"
+        );
+    }
+    assert_eq!(
+        fidelogic_wasm_vault_destroy(handle),
+        SUCCESS,
+        "破棄に失敗。"
+    );
+}
+
+#[test]
+fn test_entry_exports_require_unlocked_session() {
+    let _serial = serialize();
+    let handle = open_ok(&sample_vault_with_entry());
+    let check = |state: &str| {
+        assert_eq!(
+            list(handle),
+            (INVALID_STATE, HostBuffer::EMPTY),
+            "{state}の一覧の拒否に失敗。"
+        );
+        assert_eq!(
+            secret_field(handle, &ENTRY_ID, 3),
+            (INVALID_STATE, HostBuffer::EMPTY),
+            "{state}の秘密の取得の拒否に失敗。"
+        );
+        let (status, after, out) = upsert(handle, &ENTRY_ID, &[3, 1, b'x']);
+        assert_eq!(status, INVALID_STATE, "{state}の更新の拒否に失敗。");
+        assert!(is_cleared(&after), "{state}の更新の入力の消去に失敗。");
+        assert_eq!(out, [0; 16], "{state}の更新の出力の初期化に失敗。");
+        assert_eq!(
+            delete(handle, &ENTRY_ID),
+            INVALID_STATE,
+            "{state}の削除の拒否に失敗。"
+        );
+        assert_eq!(
+            seal(handle, 1),
+            (INVALID_STATE, HostBuffer::EMPTY),
+            "{state}の保存の拒否に失敗。"
+        );
+    };
+    check("施錠状態");
+    assert_eq!(
+        fidelogic_wasm_vault_destroy(handle),
+        SUCCESS,
+        "破棄に失敗。"
+    );
+    check("破棄の後");
+}
+
+#[test]
+fn test_mutating_exports_without_host_random_report_system_error() {
+    // ネイティブのビルドには乱数源が無く、暗号化し直す操作は失敗して内容を変えない。
+    let _serial = serialize();
+    let handle = open_ok(&sample_vault_with_entry());
+    assert_eq!(unlock_password(handle, PASSWORD).0, SUCCESS, "解錠に失敗。");
+    let before = take(list(handle).1);
+
+    for (name, entry_id) in [("追加", [].as_slice()), ("更新", &ENTRY_ID)] {
+        let (status, after, out) = upsert(handle, entry_id, &[1, 1, b'x']);
+        assert_eq!(status, SYSTEM_ERROR, "{name}の乱数の欠如の報告に失敗。");
+        assert!(is_cleared(&after), "{name}の入力の消去に失敗。");
+        assert_eq!(out, [0; 16], "{name}の出力の初期化に失敗。");
+    }
+    assert_eq!(
+        delete(handle, &ENTRY_ID),
+        SYSTEM_ERROR,
+        "削除の乱数の欠如の報告に失敗。"
+    );
+    assert_eq!(
+        seal(handle, 1),
+        (SYSTEM_ERROR, HostBuffer::EMPTY),
+        "保存の乱数の欠如の報告に失敗。"
+    );
+    // 世代の照合は、乱数を読む前に行う。
+    assert_eq!(
+        seal(handle, 2),
+        (ROLLBACK_DETECTED, HostBuffer::EMPTY),
+        "異なる世代の拒否に失敗。"
+    );
+    assert_eq!(take(list(handle).1), before, "内容の保持に失敗。");
+    assert_eq!(
+        fidelogic_wasm_vault_destroy(handle),
+        SUCCESS,
+        "破棄に失敗。"
+    );
+}
+
+#[test]
+fn test_entry_exports_validate_pointers() {
+    let _serial = serialize();
+    let handle = open_ok(&sample_vault_with_entry());
+    assert_eq!(unlock_password(handle, PASSWORD).0, SUCCESS, "解錠に失敗。");
+
+    let mut storage = [HostBuffer::EMPTY; 2];
+    let misaligned = storage
+        .as_mut_ptr()
+        .cast::<u8>()
+        .wrapping_add(1)
+        .cast::<HostBuffer>();
+    for (name, out) in [
+        ("NULL", core::ptr::null_mut()),
+        ("整列していない", misaligned),
+    ] {
+        // SAFETY: 検証に失敗する出力先には書き込まない。入力は有効な領域である。
+        let statuses = unsafe {
+            [
+                fidelogic_wasm_vault_list_entries(handle, out),
+                fidelogic_wasm_vault_get_secret_field(
+                    handle,
+                    ENTRY_ID.as_ptr(),
+                    ENTRY_ID.len(),
+                    3,
+                    out,
+                ),
+                fidelogic_wasm_vault_seal(handle, 1, out),
+            ]
+        };
+        assert_eq!(statuses, [INVALID_POINTER; 3], "{name}出力先の拒否に失敗。");
+    }
+
+    let mut out = marker();
+    // SAFETY: 長さが 0 でない NULL は、領域を読まずに拒否される。出力先は有効な領域である。
+    let null_id = unsafe {
+        fidelogic_wasm_vault_get_secret_field(handle, core::ptr::null(), 16, 3, &mut out)
+    };
+    assert_eq!(
+        (null_id, out),
+        (INVALID_POINTER, HostBuffer::EMPTY),
+        "NULL の識別子の拒否に失敗。"
+    );
+    // SAFETY: 同上。
+    let null_delete = unsafe { fidelogic_wasm_vault_delete_entry(handle, core::ptr::null(), 16) };
+    assert_eq!(
+        null_delete, INVALID_POINTER,
+        "NULL の識別子の削除の拒否に失敗。"
+    );
+
+    let mut overlapping = marker();
+    let overlapping_ptr: *mut HostBuffer = &mut overlapping;
+    // SAFETY: 入力と出力先が重なる呼び出しは、書き込まずに拒否される。
+    let overlap = unsafe {
+        fidelogic_wasm_vault_get_secret_field(
+            handle,
+            overlapping_ptr.cast::<u8>(),
+            core::mem::size_of::<HostBuffer>(),
+            3,
+            overlapping_ptr,
+        )
+    };
+    assert_eq!(overlap, INVALID_POINTER, "入力と重なる出力先の拒否に失敗。");
+    assert_eq!(overlapping, marker(), "拒否した出力先の保持に失敗。");
+
+    let mut fields = [1u8, 1, b'x'];
+    // SAFETY: 長さが 0 でない NULL は、領域を読まずに拒否される。入力は有効な領域である。
+    let null_out = unsafe {
+        fidelogic_wasm_vault_upsert_entry(
+            handle,
+            ENTRY_ID.as_ptr(),
+            ENTRY_ID.len(),
+            fields.as_mut_ptr(),
+            fields.len(),
+            1,
+            core::ptr::null_mut(),
+        )
+    };
+    assert_eq!(null_out, INVALID_POINTER, "NULL の出力先の拒否に失敗。");
+    assert!(is_cleared(&fields), "拒否した更新の入力の消去に失敗。");
+
+    let mut id_out = [0xEE; 16];
+    // SAFETY: 長さが 0 でない NULL は、領域を読まずに拒否される。出力先は有効な領域である。
+    let null_fields = unsafe {
+        fidelogic_wasm_vault_upsert_entry(
+            handle,
+            ENTRY_ID.as_ptr(),
+            ENTRY_ID.len(),
+            core::ptr::null_mut(),
+            3,
+            1,
+            &mut id_out,
+        )
+    };
+    assert_eq!(null_fields, INVALID_POINTER, "NULL の入力の拒否に失敗。");
+    assert_eq!(
+        id_out, [0xEE; 16],
+        "入力を拒否した更新の出力先の保持に失敗。"
+    );
+
+    // SAFETY: 長さ 0 の入力は領域を読まない。出力先は有効な領域である。
+    let empty_fields = unsafe {
+        fidelogic_wasm_vault_upsert_entry(
+            handle,
+            ENTRY_ID.as_ptr(),
+            ENTRY_ID.len(),
+            core::ptr::null_mut(),
+            0,
+            1,
+            &mut id_out,
+        )
+    };
+    // 入力は受け付けられ、ネイティブには乱数源が無いため、暗号化し直す段階で失敗する。
+    assert_eq!(
+        empty_fields, SYSTEM_ERROR,
+        "NULL と長さ 0 の入力の受け付けに失敗。"
+    );
+
+    let mut byte = 0xAAu8;
+    // SAFETY: 終端がアドレス空間の上限を超える入力は、領域を読み書きせずに拒否される。
+    let huge_fields = unsafe {
+        fidelogic_wasm_vault_upsert_entry(
+            handle,
+            ENTRY_ID.as_ptr(),
+            ENTRY_ID.len(),
+            &mut byte,
+            isize::MAX as usize,
+            1,
+            &mut id_out,
+        )
+    };
+    assert_eq!(
+        huge_fields, INVALID_POINTER,
+        "長さが上限を超える入力の拒否に失敗。"
+    );
+    assert_eq!(byte, 0xAA, "拒否した入力の保持に失敗。");
+    assert_eq!(
+        fidelogic_wasm_vault_destroy(handle),
+        SUCCESS,
+        "破棄に失敗。"
+    );
 }

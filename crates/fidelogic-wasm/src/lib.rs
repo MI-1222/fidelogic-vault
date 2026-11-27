@@ -28,6 +28,9 @@
 //!   ホストが `env.fidelogic_host_random` として提供する関数から取得する。
 //! - **セッション**: 読み込んだ Vault と解錠の状態はモジュールの中の表に置き、
 //!   ホストには世代付きの `u32` のハンドルだけを渡す。セッションの DEK はホストへ出さない。
+//! - **エントリ**: 解錠状態のセッションは、秘密を含まない一覧と、要求された秘密のフィールド 1 つを返す。
+//!   追加、更新、削除はセッションの中の Vault に反映し、保存するバイト列は世代を進めて取り出す。
+//!   セッションは、復号したエントリを呼び出しをまたいで保持しない。
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -53,6 +56,8 @@ static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 #[cfg(feature = "profile-vault")]
 mod alloc_table;
 #[cfg(feature = "profile-vault")]
+mod entries;
+#[cfg(feature = "profile-vault")]
 mod exclusive;
 #[cfg(feature = "profile-vault")]
 mod handle_table;
@@ -60,6 +65,8 @@ mod handle_table;
 mod session;
 
 use fidelogic_core::active_profile;
+#[cfg(feature = "profile-vault")]
+use fidelogic_core::entry::ENTRY_ID_LEN;
 
 #[cfg_attr(doc, aquamarine::aquamarine)]
 /// Wasm C ABI 関数の処理結果を表すステータスコード。
@@ -98,7 +105,7 @@ pub enum WasmStatusCode {
     AuthenticationFailed = 4,
     /// 現在の状態では許されない操作を表す。
     InvalidState = 5,
-    /// 世代カウンターの巻き戻しの検知を表す。
+    /// 世代カウンターの巻き戻しの検知を表す。保存の前提とする世代が、セッションの世代と異なる場合を含む。
     RollbackDetected = 6,
     /// 乱数の取得失敗など、実行環境に起因する失敗を表す。
     SystemError = 7,
@@ -952,7 +959,20 @@ static SESSIONS: exclusive::TryLock<session::SessionTable> =
 fn with_sessions<R>(
     operation: impl FnOnce(&mut session::SessionTable) -> Result<R, WasmStatusCode>,
 ) -> Result<R, WasmStatusCode> {
-    let mut sessions = SESSIONS.try_lock().ok_or(WasmStatusCode::InvalidState)?;
+    with_table(&SESSIONS, operation)
+}
+
+/// `table` を排他的に借りて `operation` を実行する。
+///
+/// # Errors
+///
+/// [`with_sessions`] と同じ。
+#[cfg(feature = "profile-vault")]
+fn with_table<R>(
+    table: &exclusive::TryLock<session::SessionTable>,
+    operation: impl FnOnce(&mut session::SessionTable) -> Result<R, WasmStatusCode>,
+) -> Result<R, WasmStatusCode> {
+    let mut sessions = table.try_lock().ok_or(WasmStatusCode::InvalidState)?;
     operation(&mut sessions)
 }
 
@@ -1343,6 +1363,416 @@ pub extern "C" fn fidelogic_wasm_vault_lock(handle: u32) -> u32 {
 pub extern "C" fn fidelogic_wasm_vault_destroy(handle: u32) -> u32 {
     let handle = handle_table::SessionHandle::from_raw(handle);
     status_of(with_sessions(|sessions| sessions.destroy(handle)))
+}
+
+/// `HostBuffer` の出力先を検証して空にする。
+///
+/// # Args
+///
+/// - `out`: 出力先。
+/// - `input`: 同じ呼び出しで読む入力の領域。重なる出力先は拒否する。入力が無い場合は NULL と 0 の組。
+///
+/// # Errors
+///
+/// 出力先の検証の失敗と、入力との重なりは [`WasmStatusCode::InvalidPointer`]。出力先には書き込まない。
+///
+/// # Safety
+///
+/// `out` は、検証に通る場合は書き込み可能な領域を指していること。
+#[cfg(feature = "profile-vault")]
+unsafe fn cleared_buffer_out(
+    out: *mut HostBuffer,
+    input: (*const u8, usize),
+) -> Result<*mut HostBuffer, WasmStatusCode> {
+    let out = checked_out_param(out)?;
+    let size = core::mem::size_of::<HostBuffer>();
+    if ranges_overlap(out.cast::<u8>(), size, input.0, input.1) {
+        return Err(WasmStatusCode::InvalidPointer);
+    }
+    // SAFETY: 出力先は検証済みで、入力とは重ならない。書き込める領域であることは呼び出し元が保証する。
+    unsafe { out.write(HostBuffer::EMPTY) };
+    Ok(out)
+}
+
+/// 出力先を検証して空にし、エントリを追加または更新して、識別子を書く。
+///
+/// # Safety
+///
+/// [`vault_upsert_with`] と同じ。
+#[cfg(feature = "profile-vault")]
+unsafe fn upsert_into<R>(
+    table: &exclusive::TryLock<session::SessionTable>,
+    handle: u32,
+    entry_id: (*const u8, usize),
+    fields: &[u8],
+    now: u64,
+    entry_id_out: *mut [u8; ENTRY_ID_LEN],
+    fill_random: R,
+) -> Result<(), WasmStatusCode>
+where
+    R: FnMut(&mut [u8]) -> Result<(), fidelogic_core::error::SystemError>,
+{
+    let out = checked_out_param(entry_id_out)?;
+    let (id_ptr, id_len) = entry_id;
+    let out_bytes = out.cast::<u8>();
+    if ranges_overlap(out_bytes, ENTRY_ID_LEN, fields.as_ptr(), fields.len())
+        || ranges_overlap(out_bytes, ENTRY_ID_LEN, id_ptr, id_len)
+        || ranges_overlap(id_ptr, id_len, fields.as_ptr(), fields.len())
+    {
+        return Err(WasmStatusCode::InvalidPointer);
+    }
+    // SAFETY: 出力先は検証済みで、入力とは重ならない。書き込める領域であることは呼び出し元が保証する。
+    unsafe { out.write([0; ENTRY_ID_LEN]) };
+    // SAFETY: 領域の条件は呼び出し元が保証する。出力先と `fields` のどちらとも重ならない。
+    let entry_id = unsafe { slice_from_raw_parts_checked(id_ptr, id_len) }?;
+    let handle = handle_table::SessionHandle::from_raw(handle);
+    let target = with_table(table, |sessions| {
+        entries::upsert(sessions, handle, entry_id, fields, now, fill_random)
+    })?;
+    // SAFETY: 同上。
+    unsafe { out.write(target) };
+    Ok(())
+}
+
+/// [`fidelogic_wasm_vault_upsert_entry`] の本体。表と乱数源を受け取る。
+///
+/// `fields` は、結果によらず戻る前にゼロ消去する。
+///
+/// # Safety
+///
+/// - `entry_id` は、検証に通る場合は読み取り可能な領域を指していること。
+/// - `entry_id_out` は、検証に通る場合は書き込み可能な領域を指していること。
+#[cfg(feature = "profile-vault")]
+unsafe fn vault_upsert_with<R>(
+    table: &exclusive::TryLock<session::SessionTable>,
+    handle: u32,
+    entry_id: (*const u8, usize),
+    fields: &mut [u8],
+    now: u64,
+    entry_id_out: *mut [u8; ENTRY_ID_LEN],
+    fill_random: R,
+) -> u32
+where
+    R: FnMut(&mut [u8]) -> Result<(), fidelogic_core::error::SystemError>,
+{
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    let result = unsafe {
+        upsert_into(
+            table,
+            handle,
+            entry_id,
+            fields,
+            now,
+            entry_id_out,
+            fill_random,
+        )
+    };
+    fidelogic_core::zeroize::volatile_zeroize(fields);
+    status_of(result)
+}
+
+/// [`fidelogic_wasm_vault_delete_entry`] の本体。表と乱数源を受け取る。
+///
+/// # Safety
+///
+/// `entry_id` は、検証に通る場合は読み取り可能な領域を指していること。
+#[cfg(feature = "profile-vault")]
+unsafe fn vault_delete_with<R>(
+    table: &exclusive::TryLock<session::SessionTable>,
+    handle: u32,
+    entry_id: (*const u8, usize),
+    fill_random: R,
+) -> u32
+where
+    R: FnMut(&mut [u8]) -> Result<(), fidelogic_core::error::SystemError>,
+{
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    let result = unsafe { slice_from_raw_parts_checked(entry_id.0, entry_id.1) };
+    let handle = handle_table::SessionHandle::from_raw(handle);
+    status_of(result.and_then(|entry_id| {
+        with_table(table, |sessions| {
+            entries::delete(sessions, handle, entry_id, fill_random)
+        })
+    }))
+}
+
+/// [`fidelogic_wasm_vault_seal`] の本体。表と乱数源を受け取る。
+///
+/// # Safety
+///
+/// `out` は、検証に通る場合は書き込み可能な領域を指していること。
+#[cfg(feature = "profile-vault")]
+unsafe fn vault_seal_with<R>(
+    table: &exclusive::TryLock<session::SessionTable>,
+    handle: u32,
+    expected_epoch: u64,
+    out: *mut HostBuffer,
+    fill_random: R,
+) -> u32
+where
+    R: FnMut(&mut [u8]) -> Result<(), fidelogic_core::error::SystemError>,
+{
+    // SAFETY: 出力先の条件は呼び出し元が保証する。この呼び出しは入力の領域を持たない。
+    let result = unsafe { cleared_buffer_out(out, (core::ptr::null(), 0)) };
+    let handle = handle_table::SessionHandle::from_raw(handle);
+    status_of(result.and_then(|out| {
+        with_table(table, |sessions| {
+            let buffer =
+                entries::seal(sessions, handle, expected_epoch, fill_random, copy_to_host)?;
+            // SAFETY: 出力先は検証済みで、書き込める領域であることは呼び出し元が保証する。
+            unsafe { out.write(buffer) };
+            Ok(())
+        })
+    }))
+}
+
+#[cfg(feature = "profile-vault")]
+/// 解錠状態のセッションの、全エントリの要約を返す外部 C ABI エクスポート関数。
+///
+/// 出力は次の形である。整数はビッグエンディアンで、エントリは Vault の記録順に並ぶ。
+///
+/// ```text
+/// count u32 | (entry_id (16) | flags u8 | body_len u32 | body) × count
+/// ```
+///
+/// - `flags`: 秘密のフィールドの有無。`1` がパスワード、`2` が TOTP、`4` がメモ。
+/// - `body`: `(tag u8 | len (符号なし LEB128) | value)` の列。含めるのは `title` (1)、`username` (2)、
+///   `url` (4)、`updated_at` (8、`u64` のビッグエンディアン) だけで、値の無いフィールドは省く。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `out` は [`HostBuffer`] を書き込める領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `out`: 一覧の出力先。失敗した場合は [`HostBuffer::EMPTY`] を書く (検証に通った場合)。
+///   ホストは読み終えたら [`fidelogic_wasm_dealloc`] で解放する。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 取得に成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタの検証の失敗。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): エントリの解釈の失敗。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、解錠状態でない、表が使用中。
+/// - `7` ([`WasmStatusCode::SystemError`]): 出力のバッファを確保できない。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_list_entries(
+    handle: u32,
+    out: *mut HostBuffer,
+) -> u32 {
+    // SAFETY: 出力先の条件は呼び出し元が保証する。この呼び出しは入力の領域を持たない。
+    let result = unsafe { cleared_buffer_out(out, (core::ptr::null(), 0)) };
+    let handle = handle_table::SessionHandle::from_raw(handle);
+    status_of(result.and_then(|out| {
+        with_sessions(|sessions| {
+            let list = entries::list(sessions, handle)?;
+            let buffer = copy_to_host(list.as_slice())?;
+            // SAFETY: 出力先は検証済みで、書き込める領域であることは呼び出し元が保証する。
+            unsafe { out.write(buffer) };
+            Ok(())
+        })
+    }))
+}
+
+#[cfg(feature = "profile-vault")]
+/// 解錠状態のセッションから、1 件のエントリの秘密のフィールド 1 つを返す外部 C ABI エクスポート関数。
+///
+/// 値は保存されているバイト列そのもの (UTF-8) である。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `entry_id_ptr` は `entry_id_len` バイトの読み取り可能な領域を指していること。
+/// - `out` は [`HostBuffer`] を書き込める領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `entry_id_ptr`, `entry_id_len`: 対象のエントリの識別子 (16 バイト)。
+/// - `field`: `3` がパスワード、`5` が TOTP、`6` がメモ。
+/// - `out`: 値の出力先。失敗した場合と、保存されている値が空の場合は [`HostBuffer::EMPTY`] を書く。
+///   値は秘密である。ホストは使った後、すぐに [`fidelogic_wasm_dealloc`] で解放する。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 取得に成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタの検証の失敗、出力先と入力の重複。
+/// - `2` ([`WasmStatusCode::InvalidParameter`]): 識別子の長さの誤り、対象でないフィールド、
+///   存在しないエントリ、値の無いフィールド。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): エントリの解釈の失敗。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、解錠状態でない、表が使用中。
+/// - `7` ([`WasmStatusCode::SystemError`]): 出力のバッファを確保できない。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_get_secret_field(
+    handle: u32,
+    entry_id_ptr: *const u8,
+    entry_id_len: usize,
+    field: u32,
+    out: *mut HostBuffer,
+) -> u32 {
+    // SAFETY: 出力先の条件は呼び出し元が保証する。
+    let result = unsafe { cleared_buffer_out(out, (entry_id_ptr, entry_id_len)) };
+    let handle = handle_table::SessionHandle::from_raw(handle);
+    status_of(result.and_then(|out| {
+        // SAFETY: 領域の条件は呼び出し元が保証する。出力先とは重ならない。
+        let entry_id = unsafe { slice_from_raw_parts_checked(entry_id_ptr, entry_id_len) }?;
+        with_sessions(|sessions| {
+            let value = entries::secret_field(sessions, handle, entry_id, field)?;
+            // 空の値は確保できないため、出力は空のままにする。
+            if !value.is_empty() {
+                let buffer = copy_to_host(value.as_slice())?;
+                // SAFETY: 出力先は検証済みで、入力とは重ならない。書き込める領域であることは呼び出し元が保証する。
+                unsafe { out.write(buffer) };
+            }
+            Ok(())
+        })
+    }))
+}
+
+#[cfg(feature = "profile-vault")]
+/// 解錠状態のセッションに、エントリを追加または更新する外部 C ABI エクスポート関数。
+///
+/// 入力は `(tag u8 | len (符号なし LEB128、最短の表現) | value)` を、タグの昇順に並べた列である。
+/// タグは `1` (title)、`2` (username)、`3` (password)、`4` (url)、`5` (totp)、`6` (notes) で、
+/// 値は UTF-8 である。無いフィールドは現在の値を保ち、長さ 0 の値はフィールドを削除する。
+/// ユーザー名は PRECIS の `UsernameCaseMapped`、パスワードは `OpaqueString` で正準化する。
+///
+/// 変更はセッションの中の Vault にだけ反映する。保存するバイト列は [`fidelogic_wasm_vault_seal`] で取り出す。
+/// 乱数はホストの `env.fidelogic_host_random` から読む。ネイティブのビルドには乱数源が無く、
+/// 状態と入力の検査を通った呼び出しは `7` を返す。
+///
+/// `fields_ptr` の領域は、結果によらず戻る前にゼロ消去する (`fields_ptr` 自体の検証に失敗した場合を除く)。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `entry_id_ptr` は `entry_id_len` バイトの読み取り可能な領域を指していること。
+/// - `fields_ptr` は `fields_len` バイトの読み書き可能な領域を指していること。
+/// - `entry_id_out` は 16 バイトを書き込める領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `entry_id_ptr`, `entry_id_len`: 更新するエントリの識別子 (16 バイト)。長さ 0 の場合は追加する。
+/// - `fields_ptr`, `fields_len`: 変更するフィールド。
+/// - `now`: 現在時刻 (Unix 秒)。更新日時と、追加する場合の作成日時にする。
+/// - `entry_id_out`: 対象のエントリの識別子の出力先。失敗した場合は 16 バイトの `0` を書く
+///   (出力先の検証に通った場合。`fields_ptr` の検証に失敗した場合は書かない)。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 追加または更新に成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタの検証の失敗、出力先や入力どうしの重複。
+/// - `2` ([`WasmStatusCode::InvalidParameter`]): 識別子の長さの誤り、存在しないエントリ、入力の形式の誤り、
+///   正準化での拒否、Vault の容量 (65,535 レコード) の超過。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): エントリの解釈と暗号化の失敗。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、解錠状態でない、表が使用中。
+/// - `7` ([`WasmStatusCode::SystemError`]): 乱数の取得の失敗。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_upsert_entry(
+    handle: u32,
+    entry_id_ptr: *const u8,
+    entry_id_len: usize,
+    fields_ptr: *mut u8,
+    fields_len: usize,
+    now: u64,
+    entry_id_out: *mut [u8; ENTRY_ID_LEN],
+) -> u32 {
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    let fields = match unsafe { slice_from_raw_parts_mut_checked(fields_ptr, fields_len) } {
+        Ok(fields) => fields,
+        Err(code) => return code.as_u32(),
+    };
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    unsafe {
+        vault_upsert_with(
+            &SESSIONS,
+            handle,
+            (entry_id_ptr, entry_id_len),
+            fields,
+            now,
+            entry_id_out,
+            fill_random,
+        )
+    }
+}
+
+#[cfg(feature = "profile-vault")]
+/// 解錠状態のセッションから、エントリを 1 件削除する外部 C ABI エクスポート関数。
+///
+/// 変更はセッションの中の Vault にだけ反映する。保存するバイト列は [`fidelogic_wasm_vault_seal`] で取り出す。
+/// 乱数はホストの `env.fidelogic_host_random` から読む。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `entry_id_ptr` は `entry_id_len` バイトの読み取り可能な領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `entry_id_ptr`, `entry_id_len`: 削除するエントリの識別子 (16 バイト)。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 削除に成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタの検証の失敗。
+/// - `2` ([`WasmStatusCode::InvalidParameter`]): 識別子の長さの誤り、存在しないエントリ。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): 暗号化の失敗。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、解錠状態でない、表が使用中。
+/// - `7` ([`WasmStatusCode::SystemError`]): 乱数の取得の失敗。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_delete_entry(
+    handle: u32,
+    entry_id_ptr: *const u8,
+    entry_id_len: usize,
+) -> u32 {
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    unsafe { vault_delete_with(&SESSIONS, handle, (entry_id_ptr, entry_id_len), fill_random) }
+}
+
+#[cfg(feature = "profile-vault")]
+/// 世代を 1 つ進めた Vault のバイト列を返す外部 C ABI エクスポート関数。
+///
+/// 全エントリを新しい世代で暗号化し直し、スロットと未知のレコードを引き継ぐ。
+/// 成功した場合は、セッションの Vault も同じ内容になる。以後の保存では、進めた後の世代を指定する。
+/// ホストが出力の保管に失敗した場合は、返されたバイト列を保管し直すか、セッションを開き直す。
+///
+/// `expected_epoch` には、ホストの保管先にある Vault の世代を指定する。
+/// セッションの Vault の世代と異なる場合は、保管先が別の内容になっているとみなして拒否する。
+/// 世代が同じで内容が異なる場合は検知できないため、読み込みから保管までの排他はホストが行う。
+/// 乱数はホストの `env.fidelogic_host_random` から読む。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `out` は [`HostBuffer`] を書き込める領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `expected_epoch`: ホストの保管先にある Vault の世代。
+/// - `out`: 直列化した Vault の出力先。失敗した場合は [`HostBuffer::EMPTY`] を書く (検証に通った場合)。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 保存するバイト列の作成に成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタの検証の失敗。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): 世代の上限への到達、暗号化と直列化の失敗。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、解錠状態でない、表が使用中。
+/// - `6` ([`WasmStatusCode::RollbackDetected`]): `expected_epoch` がセッションの世代と異なる。
+/// - `7` ([`WasmStatusCode::SystemError`]): 乱数の取得の失敗、出力のバッファを確保できない。
+///   セッションの Vault は変わらない。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_seal(
+    handle: u32,
+    expected_epoch: u64,
+    out: *mut HostBuffer,
+) -> u32 {
+    // SAFETY: 出力先の条件は呼び出し元が保証する。
+    unsafe { vault_seal_with(&SESSIONS, handle, expected_epoch, out, fill_random) }
 }
 
 #[cfg(all(feature = "profile-vault", any(test, feature = "ci-inspection")))]
@@ -2490,6 +2920,416 @@ mod tests {
     }
 }
 
+/// エントリの操作のエクスポートの本体を、テスト専用の表と乱数源で確かめる単体テスト。
+#[cfg(all(test, feature = "profile-vault"))]
+mod entry_export_tests {
+    use super::*;
+    use alloc::vec::Vec;
+    use fidelogic_core::error::SystemError;
+    use fidelogic_core::{Argon2Params, load_vault};
+
+    type Table = exclusive::TryLock<session::SessionTable>;
+
+    const PASSWORD: &[u8] = b"password";
+    /// 乱数が全ビット 0 のリカバリーコードの正準形。
+    const CODE: &[u8; 30] = b"FL0000000000000000000000000014";
+    /// タイトルを `new` にする入力。
+    const FIELDS: [u8; 5] = [1, 3, b'n', b'e', b'w'];
+
+    const SUCCESS: u32 = WasmStatusCode::Success as u32;
+    const INVALID_POINTER: u32 = WasmStatusCode::InvalidPointer as u32;
+    const INVALID_PARAMETER: u32 = WasmStatusCode::InvalidParameter as u32;
+    const INVALID_STATE: u32 = WasmStatusCode::InvalidState as u32;
+    const ROLLBACK: u32 = WasmStatusCode::RollbackDetected as u32;
+    const SYSTEM_ERROR: u32 = WasmStatusCode::SystemError as u32;
+
+    /// 呼び出しのたびに異なる値で埋める乱数源。呼び出しの回数を `calls` に数える。
+    fn source(calls: &mut u8) -> impl FnMut(&mut [u8]) -> Result<(), SystemError> + '_ {
+        move |destination| {
+            *calls = calls.wrapping_add(1);
+            destination.fill(*calls);
+            Ok(())
+        }
+    }
+
+    fn failing(_: &mut [u8]) -> Result<(), SystemError> {
+        Err(SystemError::EntropySourceFailed)
+    }
+
+    /// 空の Vault (世代 1) を開いて解錠した、テスト専用の表とハンドル。
+    fn unlocked_table() -> (Table, u32) {
+        let mut calls = 0;
+        let Ok(vault) = fidelogic_core::create_vault(
+            PASSWORD,
+            CODE,
+            &Argon2Params::fast_test(),
+            source(&mut calls),
+        ) else {
+            panic!("Vault の作成に失敗。");
+        };
+        let table = Table::new(session::SessionTable::new());
+        let handle = with_table(&table, |sessions| {
+            let handle = session::open(sessions, &vault)?;
+            session::unlock_with_password(sessions, handle, PASSWORD)?;
+            Ok(handle.as_raw())
+        });
+        match handle {
+            Ok(handle) => (table, handle),
+            Err(code) => panic!("解錠に失敗: {code:?}"),
+        }
+    }
+
+    /// 表が保持するエントリの一覧のバイト列。
+    fn listed(table: &Table, handle: u32) -> Vec<u8> {
+        let handle = handle_table::SessionHandle::from_raw(handle);
+        match with_table(table, |sessions| entries::list(sessions, handle)) {
+            Ok(list) => list.as_slice().to_vec(),
+            Err(code) => panic!("一覧の取得に失敗: {code:?}"),
+        }
+    }
+
+    /// 追加または更新を呼び、状態コードと、出力された識別子を返す。出力先は目印の値で初期化する。
+    fn upsert(
+        table: &Table,
+        handle: u32,
+        entry_id: &[u8],
+        fields: &mut [u8],
+        fill: impl FnMut(&mut [u8]) -> Result<(), SystemError>,
+    ) -> (u32, [u8; ENTRY_ID_LEN]) {
+        let mut out = [0xEE; ENTRY_ID_LEN];
+        // SAFETY: `entry_id` と `out` は有効な領域で、`fields` とも重ならない。
+        let status = unsafe {
+            vault_upsert_with(
+                table,
+                handle,
+                (entry_id.as_ptr(), entry_id.len()),
+                fields,
+                7,
+                &mut out,
+                fill,
+            )
+        };
+        (status, out)
+    }
+
+    fn delete(
+        table: &Table,
+        handle: u32,
+        entry_id: &[u8],
+        fill: impl FnMut(&mut [u8]) -> Result<(), SystemError>,
+    ) -> u32 {
+        // SAFETY: `entry_id` は有効な領域である。
+        unsafe { vault_delete_with(table, handle, (entry_id.as_ptr(), entry_id.len()), fill) }
+    }
+
+    /// 保存を呼び、状態コードと出力を返す。出力先は目印の値で初期化する。
+    fn seal(
+        table: &Table,
+        handle: u32,
+        expected_epoch: u64,
+        fill: impl FnMut(&mut [u8]) -> Result<(), SystemError>,
+    ) -> (u32, HostBuffer) {
+        let mut out = HostBuffer {
+            ptr: core::ptr::dangling_mut(),
+            len: usize::MAX,
+        };
+        // SAFETY: `out` は有効な `HostBuffer` の領域である。
+        let status = unsafe { vault_seal_with(table, handle, expected_epoch, &mut out, fill) };
+        (status, out)
+    }
+
+    fn is_cleared(buffer: &[u8]) -> bool {
+        buffer.iter().all(|&byte| byte == 0)
+    }
+
+    #[test]
+    fn test_upsert_export_adds_then_updates_entry() {
+        let (table, handle) = unlocked_table();
+        let mut calls = 100;
+        let mut fields = FIELDS;
+        let (status, added) = upsert(&table, handle, &[], &mut fields, source(&mut calls));
+        assert_eq!(status, SUCCESS, "追加に失敗。");
+        assert!(is_cleared(&fields), "追加の入力の消去に失敗。");
+        // 識別子は、最初に読んだ乱数である。
+        assert_eq!(added, [101; ENTRY_ID_LEN], "識別子の出力に失敗。");
+
+        let mut fields = [1, 2, b'u', b'p'];
+        let (status, updated) = upsert(&table, handle, &added, &mut fields, source(&mut calls));
+        assert_eq!((status, updated), (SUCCESS, added), "更新に失敗。");
+        assert!(is_cleared(&fields), "更新の入力の消去に失敗。");
+        let list = listed(&table, handle);
+        assert_eq!(&list[..4], &[0, 0, 0, 1], "件数の確認に失敗。");
+        assert!(
+            list.windows(4).any(|window| window == [1, 2, b'u', b'p']),
+            "更新したタイトルの確認に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_upsert_export_clears_fields_and_output_on_failure() {
+        let (table, handle) = unlocked_table();
+        let unknown = [0xDD; ENTRY_ID_LEN];
+        let before = listed(&table, handle);
+        let check = |name: &str, (status, out): (u32, [u8; ENTRY_ID_LEN]), expected: u32| {
+            assert_eq!(status, expected, "{name}: 状態コードの検証に失敗。");
+            assert_eq!(out, [0; ENTRY_ID_LEN], "{name}: 出力の初期化に失敗。");
+        };
+        let mut calls = 0;
+
+        let mut fields = [9, 1, b'x'];
+        check(
+            "受け付けないタグ",
+            upsert(&table, handle, &[], &mut fields, source(&mut calls)),
+            INVALID_PARAMETER,
+        );
+        assert!(
+            is_cleared(&fields),
+            "受け付けないタグでの入力の消去に失敗。"
+        );
+
+        let mut fields = FIELDS;
+        check(
+            "存在しないエントリ",
+            upsert(&table, handle, &unknown, &mut fields, source(&mut calls)),
+            INVALID_PARAMETER,
+        );
+        assert!(
+            is_cleared(&fields),
+            "存在しないエントリでの入力の消去に失敗。"
+        );
+
+        let mut fields = FIELDS;
+        check(
+            "乱数の失敗",
+            upsert(&table, handle, &[], &mut fields, failing),
+            SYSTEM_ERROR,
+        );
+        assert!(is_cleared(&fields), "乱数の失敗での入力の消去に失敗。");
+
+        let mut fields = FIELDS;
+        {
+            let _busy = table.try_lock();
+            check(
+                "使用中の表",
+                upsert(&table, handle, &[], &mut fields, source(&mut calls)),
+                INVALID_STATE,
+            );
+        }
+        assert!(is_cleared(&fields), "使用中の表での入力の消去に失敗。");
+
+        let mut fields = FIELDS;
+        let mut out = [0xEE; ENTRY_ID_LEN];
+        // SAFETY: 長さが 0 でない NULL は、領域を読まずに拒否される。
+        let status = unsafe {
+            vault_upsert_with(
+                &table,
+                handle,
+                (core::ptr::null(), ENTRY_ID_LEN),
+                &mut fields,
+                7,
+                &mut out,
+                source(&mut calls),
+            )
+        };
+        check("NULL の識別子", (status, out), INVALID_POINTER);
+        assert!(is_cleared(&fields), "NULL の識別子での入力の消去に失敗。");
+
+        assert_eq!(
+            listed(&table, handle),
+            before,
+            "失敗の後の内容の保持に失敗。"
+        );
+        assert_eq!(
+            with_table(&table, |sessions| sessions
+                .lock(handle_table::SessionHandle::from_raw(handle))),
+            Ok(()),
+            "施錠に失敗。"
+        );
+        let mut fields = FIELDS;
+        check(
+            "施錠状態",
+            upsert(&table, handle, &[], &mut fields, source(&mut calls)),
+            INVALID_STATE,
+        );
+        assert!(is_cleared(&fields), "施錠状態での入力の消去に失敗。");
+        assert_eq!(
+            calls, 0,
+            "失敗した呼び出しで乱数を読まないことの確認に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_upsert_export_rejects_invalid_and_overlapping_regions() {
+        let (table, handle) = unlocked_table();
+        let before = listed(&table, handle);
+        // 1 つの領域に、入力 (先頭 16 バイト)、識別子、出力先を重ねて置く。
+        let mut storage = [0u8; 64];
+        let base = storage.as_mut_ptr();
+        let fields_len = 16;
+        let outside = [0u8; ENTRY_ID_LEN];
+        let mut separate = [0xEE; ENTRY_ID_LEN];
+        let separate_ptr: *mut [u8; ENTRY_ID_LEN] = &mut separate;
+        let at = |offset: usize| base.wrapping_add(offset);
+        let cases: [(&str, (*const u8, usize), *mut [u8; ENTRY_ID_LEN]); 4] = [
+            (
+                "NULL の出力先",
+                (outside.as_ptr(), 0),
+                core::ptr::null_mut(),
+            ),
+            ("入力と重なる出力先", (outside.as_ptr(), 0), at(8).cast()),
+            (
+                "識別子と重なる出力先",
+                (at(32).cast_const(), ENTRY_ID_LEN),
+                at(40).cast(),
+            ),
+            (
+                "入力と重なる識別子",
+                (at(8).cast_const(), ENTRY_ID_LEN),
+                separate_ptr,
+            ),
+        ];
+        for (name, entry_id, out) in cases {
+            // SAFETY: `at(0)` からの `fields_len` バイトは `storage` の内側にあり、他の参照は無い。
+            let fields = unsafe { core::slice::from_raw_parts_mut(at(0), fields_len) };
+            fields.fill(0xAA);
+            let mut calls = 0;
+            // SAFETY: 検証に通る領域は、どれも有効な配列を指す。
+            let status = unsafe {
+                vault_upsert_with(&table, handle, entry_id, fields, 7, out, source(&mut calls))
+            };
+            assert_eq!(status, INVALID_POINTER, "{name}: 拒否に失敗。");
+            assert!(is_cleared(fields), "{name}: 入力の消去に失敗。");
+            assert_eq!(calls, 0, "{name}: 乱数を読まないことの確認に失敗。");
+        }
+        assert_eq!(
+            separate, [0xEE; ENTRY_ID_LEN],
+            "拒否した出力先の保持に失敗。"
+        );
+        assert_eq!(
+            listed(&table, handle),
+            before,
+            "拒否の後の内容の保持に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_delete_export_reports_status() {
+        let (table, handle) = unlocked_table();
+        let mut calls = 0;
+        let mut fields = FIELDS;
+        let (_, added) = upsert(&table, handle, &[], &mut fields, source(&mut calls));
+        assert_eq!(
+            delete(&table, handle, &added, failing),
+            SYSTEM_ERROR,
+            "乱数の失敗の報告に失敗。"
+        );
+        // SAFETY: 長さが 0 でない NULL は、領域を読まずに拒否される。
+        let null = unsafe {
+            vault_delete_with(
+                &table,
+                handle,
+                (core::ptr::null(), ENTRY_ID_LEN),
+                source(&mut calls),
+            )
+        };
+        assert_eq!(null, INVALID_POINTER, "NULL の識別子の拒否に失敗。");
+        {
+            let _busy = table.try_lock();
+            assert_eq!(
+                delete(&table, handle, &added, source(&mut calls)),
+                INVALID_STATE,
+                "使用中の表の拒否に失敗。"
+            );
+        }
+        assert_eq!(
+            delete(&table, handle, &added, source(&mut calls)),
+            SUCCESS,
+            "削除に失敗。"
+        );
+        assert_eq!(
+            listed(&table, handle),
+            [0, 0, 0, 0],
+            "削除の結果の確認に失敗。"
+        );
+        assert_eq!(
+            delete(&table, handle, &added, source(&mut calls)),
+            INVALID_PARAMETER,
+            "削除したエントリの拒否に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_seal_export_returns_next_epoch() {
+        let (table, handle) = unlocked_table();
+        let mut calls = 0;
+        let (status, out) = seal(&table, handle, 1, source(&mut calls));
+        assert_eq!(status, SUCCESS, "保存に失敗。");
+        // SAFETY: 成功した保存が `fidelogic_wasm_alloc` で確保し、`len` バイトを書いた領域である。
+        let bytes = unsafe { core::slice::from_raw_parts(out.ptr, out.len) }.to_vec();
+        // SAFETY: `out` は確保と同じポインタと長さで、以後は使わない。
+        let released = unsafe { fidelogic_wasm_dealloc(out.ptr, out.len) };
+        assert_eq!(released, SUCCESS, "出力の解放に失敗。");
+        let Ok(vault) = load_vault(&bytes) else {
+            panic!("出力の解析に失敗。");
+        };
+        assert_eq!(vault.header.epoch_id, 2, "世代の確認に失敗。");
+
+        for (name, expected_epoch, expected) in
+            [("古い世代", 1, ROLLBACK), ("先の世代", 3, ROLLBACK)]
+        {
+            let (status, out) = seal(&table, handle, expected_epoch, source(&mut calls));
+            assert_eq!(status, expected, "{name}の拒否に失敗。");
+            assert_eq!(out, HostBuffer::EMPTY, "{name}の出力の初期化に失敗。");
+        }
+        let (status, out) = seal(&table, handle, 2, failing);
+        assert_eq!(
+            (status, out),
+            (SYSTEM_ERROR, HostBuffer::EMPTY),
+            "乱数の失敗の報告に失敗。"
+        );
+        let _busy = table.try_lock();
+        let (status, out) = seal(&table, handle, 2, source(&mut calls));
+        assert_eq!(
+            (status, out),
+            (INVALID_STATE, HostBuffer::EMPTY),
+            "使用中の表の拒否に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_seal_export_validates_output_pointer() {
+        let (table, handle) = unlocked_table();
+        let before = listed(&table, handle);
+        let mut outputs = [HostBuffer::EMPTY; 2];
+        let misaligned = outputs
+            .as_mut_ptr()
+            .cast::<u8>()
+            .wrapping_add(1)
+            .cast::<HostBuffer>();
+        for (name, out) in [
+            ("NULL", core::ptr::null_mut()),
+            ("整列していない", misaligned),
+        ] {
+            let mut calls = 0;
+            // SAFETY: 検証に失敗する出力先には書き込まない。
+            let status = unsafe { vault_seal_with(&table, handle, 1, out, source(&mut calls)) };
+            assert_eq!(status, INVALID_POINTER, "{name}出力先の拒否に失敗。");
+            assert_eq!(calls, 0, "{name}出力先で乱数を読まないことの確認に失敗。");
+        }
+        assert_eq!(
+            listed(&table, handle),
+            before,
+            "拒否の後の内容の保持に失敗。"
+        );
+        let mut calls = 0;
+        let (status, out) = seal(&table, handle, 1, source(&mut calls));
+        assert_eq!(status, SUCCESS, "拒否の後の同じ世代での保存に失敗。");
+        // SAFETY: `out` は確保と同じポインタと長さで、以後は使わない。
+        let released = unsafe { fidelogic_wasm_dealloc(out.ptr, out.len) };
+        assert_eq!(released, SUCCESS, "出力の解放に失敗。");
+    }
+}
+
 /// Vault の作成とセッションの表の排他を、乱数源を差し替えて確かめる単体テスト。
 ///
 /// セッションの表を使うエクスポートは静的な表を共有するため、`tests/vault_session.rs` で直列に確かめる。
@@ -2803,6 +3643,53 @@ mod session_export_tests {
         assert!(
             password.iter().chain(code.iter()).all(|&byte| byte == 0),
             "使用中の拒否での入力の消去に失敗。"
+        );
+        let entry_id = [1u8; ENTRY_ID_LEN];
+        let mut fields = [1u8, 1, b'x'];
+        let mut entry_id_out = [0xEE; ENTRY_ID_LEN];
+        let mut list = HostBuffer {
+            ptr: core::ptr::dangling_mut(),
+            len: usize::MAX,
+        };
+        let mut secret = list;
+        let mut sealed = list;
+        // SAFETY: すべてのポインタは有効な領域を指し、出力先は入力と重ならない。
+        let statuses = unsafe {
+            [
+                fidelogic_wasm_vault_list_entries(1, &mut list),
+                fidelogic_wasm_vault_get_secret_field(
+                    1,
+                    entry_id.as_ptr(),
+                    entry_id.len(),
+                    3,
+                    &mut secret,
+                ),
+                fidelogic_wasm_vault_upsert_entry(
+                    1,
+                    entry_id.as_ptr(),
+                    entry_id.len(),
+                    fields.as_mut_ptr(),
+                    fields.len(),
+                    0,
+                    &mut entry_id_out,
+                ),
+                fidelogic_wasm_vault_delete_entry(1, entry_id.as_ptr(), entry_id.len()),
+                fidelogic_wasm_vault_seal(1, 1, &mut sealed),
+            ]
+        };
+        assert_eq!(
+            statuses, [busy; 5],
+            "使用中の表に対するエントリの操作の拒否に失敗。"
+        );
+        assert_eq!(
+            (list, secret, sealed),
+            (HostBuffer::EMPTY, HostBuffer::EMPTY, HostBuffer::EMPTY),
+            "使用中の拒否での出力の初期化に失敗。"
+        );
+        assert_eq!(
+            (fields, entry_id_out),
+            ([0; 3], [0; ENTRY_ID_LEN]),
+            "使用中の拒否での入力の消去と出力の初期化に失敗。"
         );
         // 読み込みは解析の後に表を借りるため、解析に通る入力で確かめる。
         let Ok(vault) = fidelogic_core::create_vault(

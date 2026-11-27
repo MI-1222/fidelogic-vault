@@ -173,7 +173,7 @@ impl<T, const N: usize> HandleTable<T, N> {
     /// # Errors
     ///
     /// `handle` が無効な場合は [`WasmStatusCode::InvalidState`]。
-    // 状態の照会とエントリの操作のエクスポートは無く、テストからだけ呼ぶ。
+    // 状態を照会するエクスポートは無く、テストからだけ呼ぶ。
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn state(&self, handle: SessionHandle) -> Result<VaultState, WasmStatusCode> {
         self.rows
@@ -239,8 +239,6 @@ impl<T, const N: usize> HandleTable<T, N> {
     ///
     /// `handle` が無効な場合と、`Unlocked` でない場合は [`WasmStatusCode::InvalidState`]。
     /// `operation` は呼ばない。
-    // 状態の照会とエントリの操作のエクスポートは無く、テストからだけ呼ぶ。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_unlocked<R>(
         &mut self,
         handle: SessionHandle,
