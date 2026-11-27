@@ -17,11 +17,23 @@
 //! - **二重プロファイル構成**:
 //!   - `profile-lite`: PRECIS ユーザー名・パスワード正準化および X25519 鍵交換に特化した極小バイナリ。
 //!   - `profile-vault`: Argon2id、多重スロットエンベロープ暗号、AEAD 暗号スイートを統括するフル機能バイナリ。
+//!
+//! ## Host Boundary
+//!
+//! `profile-vault` では、ホストとの間のバッファと乱数を次のように扱う。
+//!
+//! - **バッファ**: ホストは `fidelogic_wasm_alloc` で領域を確保し、
+//!   `fidelogic_wasm_dealloc` で返す。解放は常にゼロ消去してから行う。
+//! - **乱数**: モジュールは乱数源を持たない。乱数を使うエクスポートは、
+//!   ホストが `env.fidelogic_host_random` として提供する関数から取得する。
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
 #[cfg(feature = "std")]
 extern crate std;
+
+#[cfg(feature = "profile-vault")]
+extern crate alloc;
 
 #[cfg(all(target_arch = "wasm32", not(feature = "std")))]
 #[panic_handler]
@@ -35,6 +47,9 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 #[cfg(all(target_arch = "wasm32", not(feature = "std")))]
 #[global_allocator]
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
+
+#[cfg(feature = "profile-vault")]
+mod alloc_table;
 
 use fidelogic_core::active_profile;
 
@@ -51,7 +66,15 @@ use fidelogic_core::active_profile;
 ///   Core -->|成功| Ok["Success （0）"]
 ///   Core -->|パラメータ不正| ErrParam["InvalidParameter （2）"]
 ///   Core -->|演算・復号失敗| ErrExec["ExecutionFailed （3）"]
+///   Core -->|解錠の認証失敗| ErrAuth["AuthenticationFailed （4）"]
+///   Core -->|状態に合わない操作| ErrState["InvalidState （5）"]
+///   Core -->|巻き戻し検知| ErrRollback["RollbackDetected （6）"]
+///   Core -->|乱数の取得失敗| ErrSystem["SystemError （7）"]
+///   Core -->|非対応の版| ErrVersion["UnsupportedVersion （8）"]
 /// ```
+///
+/// 値はホスト環境が直接依存する ABI であり、割り当て済みの値は変えない。
+/// 各エクスポートが返しうる値は、その関数の `Returns` の節に記す。
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WasmStatusCode {
@@ -63,6 +86,16 @@ pub enum WasmStatusCode {
     InvalidParameter = 2,
     /// 認証タグ不一致、暗号演算エラー、鍵導出失敗、またはデシリアライズ失敗を表す。
     ExecutionFailed = 3,
+    /// 解錠の認証に失敗したことを表す。失敗の原因は区別しない。
+    AuthenticationFailed = 4,
+    /// 現在の状態では許されない操作を表す。
+    InvalidState = 5,
+    /// 世代カウンターの巻き戻しの検知を表す。
+    RollbackDetected = 6,
+    /// 乱数の取得失敗など、実行環境に起因する失敗を表す。
+    SystemError = 7,
+    /// 非対応のフォーマットバージョンを表す。
+    UnsupportedVersion = 8,
 }
 
 impl WasmStatusCode {
@@ -79,6 +112,178 @@ impl From<WasmStatusCode> for u32 {
     fn from(code: WasmStatusCode) -> Self {
         code as u32
     }
+}
+
+impl From<fidelogic_core::error::SystemError> for WasmStatusCode {
+    /// 実行環境に起因する例外は、種類によらず [`WasmStatusCode::SystemError`] にする。
+    #[inline]
+    fn from(_error: fidelogic_core::error::SystemError) -> Self {
+        Self::SystemError
+    }
+}
+
+#[cfg(all(feature = "profile-vault", target_arch = "wasm32"))]
+#[link(wasm_import_module = "env")]
+unsafe extern "C" {
+    /// ホスト環境が提供する暗号論的乱数源。
+    ///
+    /// ホストは `[ptr, ptr + len)` の全体を暗号論的に安全な乱数で埋めて 0 を返し、
+    /// 埋められない場合は 0 以外を返す。呼び出しの後は `ptr` を保持しない。
+    /// ブラウザの `crypto.getRandomValues` は 1 回の上限が 65,536 バイトのため、
+    /// 超える長さはホスト側で分割する。
+    fn fidelogic_host_random(ptr: *mut u8, len: usize) -> u32;
+}
+
+/// `host` の乱数源で `buffer` 全体を埋める。
+///
+/// `buffer` が空の場合は `host` を呼び出さない。
+///
+/// # Errors
+///
+/// `host` が 0 以外を返した場合は `SystemError::EntropySourceFailed`。
+/// このとき `buffer` の内容は不定であり、呼び出し元は使わずに処理を中断する。
+/// 固定値などの代わりの値は書き込まない。
+#[cfg(feature = "profile-vault")]
+// 乱数を使うエクスポートが無いため、テスト以外の呼び出し元は無い。
+#[allow(dead_code)]
+fn fill_random_with(
+    host: impl FnOnce(*mut u8, usize) -> u32,
+    buffer: &mut [u8],
+) -> Result<(), fidelogic_core::error::SystemError> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    match host(buffer.as_mut_ptr(), buffer.len()) {
+        0 => Ok(()),
+        _ => Err(fidelogic_core::error::SystemError::EntropySourceFailed),
+    }
+}
+
+/// ホスト環境の乱数源で `buffer` 全体を埋める。
+///
+/// コアの `seal_vault` などが受け取る乱数源の形に合わせた関数である。
+///
+/// # Errors
+///
+/// ホストが 0 以外を返した場合は `SystemError::EntropySourceFailed`。
+#[cfg(all(feature = "profile-vault", target_arch = "wasm32"))]
+// 乱数を使うエクスポートが無いため、呼び出し元は無い。
+#[allow(dead_code)]
+fn fill_random(buffer: &mut [u8]) -> Result<(), fidelogic_core::error::SystemError> {
+    fill_random_with(
+        // SAFETY: `fill_random_with` は `buffer` 全体の先頭ポインタと長さを渡し、
+        // 呼び出しの間は `buffer` を排他的に借用している。ホストは範囲内への書き込みだけを行う契約である。
+        |ptr, len| unsafe { fidelogic_host_random(ptr, len) },
+        buffer,
+    )
+}
+
+/// 確保するバッファの整列。ホストが 8 バイトまでの型のビューを直接作れる値にする。
+#[cfg(feature = "profile-vault")]
+const HOST_BUFFER_ALIGN: usize = 8;
+
+/// ホスト環境が同時に保持できるバッファの数の上限。
+#[cfg(feature = "profile-vault")]
+const MAX_HOST_BUFFERS: usize = 32;
+
+/// ホスト環境へ渡している最中のバッファの表。
+#[cfg(feature = "profile-vault")]
+static HOST_BUFFERS: alloc_table::AllocationTable<MAX_HOST_BUFFERS> =
+    alloc_table::AllocationTable::new();
+
+#[cfg(feature = "profile-vault")]
+#[cfg_attr(doc, aquamarine::aquamarine)]
+/// ホスト環境が引数の受け渡しに使うバッファを確保する外部 C ABI エクスポート関数。
+///
+/// 確保した領域は全体をゼロで初期化し、8 バイトに整列する。
+/// 領域は [`fidelogic_wasm_dealloc`] へ同じ長さを渡して解放する。
+/// 同時に保持できるバッファは 32 個までである。
+///
+/// 確保で線形メモリが拡張されると、ホストが以前に作った `memory.buffer` のビューは無効になる。
+/// ホストは呼び出しのたびにビューを作り直す。
+///
+/// ```mermaid
+/// flowchart LR
+///   Alloc["alloc （長さ）"] -->|"0・確保失敗・表が満杯"| Null["NULL"]
+///   Alloc -->|成功| Record["表に記録して返却"]
+///   Record --> Dealloc["dealloc （ポインタ, 長さ）"]
+///   Dealloc -->|表に無い| ErrPtr["InvalidPointer （1）"]
+///   Dealloc -->|長さの不一致| ErrParam["InvalidParameter （2）"]
+///   Dealloc -->|一致| Free["表から削除・ゼロ消去・解放"]
+/// ```
+///
+/// # Args
+///
+/// - `len`: 確保するバイト長。
+///
+/// # Returns
+///
+/// 確保した領域の先頭ポインタ。`len` が 0 か大きすぎる場合、メモリを確保できない場合、
+/// 同時に保持できる数を超える場合は NULL。
+#[unsafe(no_mangle)]
+pub extern "C" fn fidelogic_wasm_alloc(len: usize) -> *mut u8 {
+    if len == 0 {
+        return core::ptr::null_mut();
+    }
+    let Ok(layout) = core::alloc::Layout::from_size_align(len, HOST_BUFFER_ALIGN) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: `layout` の長さは 0 でない。
+    let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        return ptr;
+    }
+    if !HOST_BUFFERS.insert(ptr, len) {
+        // SAFETY: `ptr` は直前に同じ `layout` で確保し、どこにも渡していない。
+        unsafe { alloc::alloc::dealloc(ptr, layout) };
+        return core::ptr::null_mut();
+    }
+    ptr
+}
+
+#[cfg(feature = "profile-vault")]
+/// [`fidelogic_wasm_alloc`] が確保したバッファを、ゼロ消去してから解放する外部 C ABI エクスポート関数。
+///
+/// 引数は確保の表と照合する。一致しない要求は、メモリを読み書きせずに拒否する。
+/// そのため、確保していないポインタ、確保の途中を指すポインタ、解放済みのポインタ、
+/// 長さの誤りを渡しても、ヒープは壊れない。
+/// 解放済みの領域と同じアドレスが再び確保された後は、古いポインタと新しい確保を区別できない。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `ptr` が指す領域への参照を、呼び出し以降は保持も使用もしないこと。
+/// - 解放済みの領域と同じアドレスが再び確保された後に、古いポインタを渡さないこと。
+///
+/// # Args
+///
+/// - `ptr`, `len`: [`fidelogic_wasm_alloc`] が返したポインタと、そのときに指定した長さ。
+///   NULL と 0 の組は何もせずに成功する。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): ゼロ消去と解放に成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): `ptr` が解放の対象でない。
+/// - `2` ([`WasmStatusCode::InvalidParameter`]): `len` が確保時の長さと異なる。領域は解放しない。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_dealloc(ptr: *mut u8, len: usize) -> u32 {
+    if ptr.is_null() && len == 0 {
+        return WasmStatusCode::Success.as_u32();
+    }
+    let owned = match HOST_BUFFERS.remove(ptr, len) {
+        Ok(owned) => owned,
+        Err(code) => return code.as_u32(),
+    };
+    // SAFETY: `owned` は表に記録していたポインタで、`fidelogic_wasm_alloc` が長さ `len` で確保し、
+    // ゼロ初期化した領域を指す。表から取り除いたため、解放はこの 1 回だけになる。
+    // この領域への他の参照が無いことは、呼び出し元が保証する。
+    let buffer = unsafe { core::slice::from_raw_parts_mut(owned, len) };
+    fidelogic_core::zeroize::volatile_zeroize(buffer);
+    // SAFETY: 確保時に同じ長さと整列の `Layout` が構築できているため、条件を満たす。
+    let layout = unsafe { core::alloc::Layout::from_size_align_unchecked(len, HOST_BUFFER_ALIGN) };
+    // SAFETY: `owned` は同じ `layout` で確保した領域で、まだ解放していない。
+    unsafe { alloc::alloc::dealloc(owned, layout) };
+    WasmStatusCode::Success.as_u32()
 }
 
 /// 不正なスライスポインタまたはアドレス空間ラップアラウンドを検証し、安全に不変スライスを取得する。
@@ -673,7 +878,8 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_decrypt(
 ///
 /// - `0` ([`WasmStatusCode::Success`]): 完全な Vault として正常にデシリアライズ完了。
 /// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタが NULL または長さ 0。
-/// - `3` ([`WasmStatusCode::ExecutionFailed`]): TLV 形式不正、マジック番号不一致、非対応のフォーマットバージョン、または余剰バイト存在。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): TLV 形式不正、マジック番号不一致、または余剰バイト存在。
+/// - `8` ([`WasmStatusCode::UnsupportedVersion`]): 非対応のフォーマットバージョン。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fidelogic_wasm_vault_deserialize(bytes_ptr: *const u8, len: usize) -> u32 {
     let bytes = match unsafe { slice_from_raw_parts_checked(bytes_ptr, len) } {
@@ -682,6 +888,9 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_deserialize(bytes_ptr: *const u8, 
     };
     match fidelogic_core::load_vault(bytes) {
         Ok(_vault) => WasmStatusCode::Success.as_u32(),
+        Err(fidelogic_core::error::TlvParseError::UnsupportedVersion) => {
+            WasmStatusCode::UnsupportedVersion.as_u32()
+        }
         Err(_) => WasmStatusCode::ExecutionFailed.as_u32(),
     }
 }
@@ -766,6 +975,121 @@ mod tests {
         assert_eq!(u32::from(WasmStatusCode::InvalidPointer), 1);
         assert_eq!(WasmStatusCode::InvalidParameter.as_u32(), 2);
         assert_eq!(u32::from(WasmStatusCode::ExecutionFailed), 3);
+        assert_eq!(WasmStatusCode::AuthenticationFailed.as_u32(), 4);
+        assert_eq!(WasmStatusCode::InvalidState.as_u32(), 5);
+        assert_eq!(WasmStatusCode::RollbackDetected.as_u32(), 6);
+        assert_eq!(WasmStatusCode::SystemError.as_u32(), 7);
+        assert_eq!(WasmStatusCode::UnsupportedVersion.as_u32(), 8);
+    }
+
+    #[test]
+    fn test_system_error_maps_to_system_error_status() {
+        use fidelogic_core::error::SystemError;
+        for error in [
+            SystemError::EntropySourceFailed,
+            SystemError::MemoryLockFailed,
+        ] {
+            assert_eq!(
+                WasmStatusCode::from(error),
+                WasmStatusCode::SystemError,
+                "{error:?}の状態コードへの変換に成功。"
+            );
+        }
+    }
+
+    #[cfg(feature = "profile-vault")]
+    #[test]
+    fn test_fill_random_with_passes_whole_buffer_to_host() {
+        let mut buffer = [0u8; 48];
+        let expected_ptr = buffer.as_mut_ptr();
+        let mut calls = 0;
+        let result = fill_random_with(
+            |ptr, len| {
+                calls += 1;
+                assert_eq!(ptr, expected_ptr, "バッファ先頭の受け渡しに成功。");
+                assert_eq!(len, 48, "バッファ長の受け渡しに成功。");
+                // SAFETY: `ptr` と `len` は呼び出し元のバッファ全体を指す。
+                unsafe { core::ptr::write_bytes(ptr, 0x5A, len) };
+                0
+            },
+            &mut buffer,
+        );
+        assert_eq!(result, Ok(()), "乱数の取得に成功。");
+        assert_eq!(calls, 1, "1回だけのホスト呼び出しに成功。");
+        assert_eq!(buffer, [0x5A; 48], "ホストの書き込みの反映に成功。");
+    }
+
+    #[cfg(feature = "profile-vault")]
+    #[test]
+    fn test_fill_random_with_maps_nonzero_status_to_error() {
+        for status in [1u32, 2, 7, u32::MAX] {
+            let mut buffer = [0u8; 16];
+            let result = fill_random_with(|_, _| status, &mut buffer);
+            assert_eq!(
+                result,
+                Err(fidelogic_core::error::SystemError::EntropySourceFailed),
+                "0以外の戻り値{status}の失敗扱いに成功。"
+            );
+        }
+    }
+
+    #[cfg(feature = "profile-vault")]
+    #[test]
+    fn test_fill_random_with_empty_buffer_skips_host() {
+        let mut calls = 0;
+        let result = fill_random_with(
+            |_, _| {
+                calls += 1;
+                1
+            },
+            &mut [],
+        );
+        assert_eq!(result, Ok(()), "空のバッファの処理に成功。");
+        assert_eq!(calls, 0, "空のバッファでのホスト呼び出しの省略に成功。");
+    }
+
+    // 解放済みのアドレスを扱うケースは、確保の表を専有できる結合テストで確かめる。
+    #[cfg(feature = "profile-vault")]
+    #[test]
+    fn test_alloc_rejects_zero_and_oversized_length() {
+        for len in [0usize, isize::MAX as usize, usize::MAX] {
+            assert!(
+                fidelogic_wasm_alloc(len).is_null(),
+                "確保できない長さ{len}の拒否に成功。"
+            );
+        }
+    }
+
+    #[cfg(feature = "profile-vault")]
+    #[test]
+    fn test_dealloc_rejects_pointer_not_from_alloc() {
+        let success = WasmStatusCode::Success.as_u32();
+        let invalid_pointer = WasmStatusCode::InvalidPointer.as_u32();
+        let mut foreign = [0xA5u8; 8];
+        // SAFETY: 渡すのは NULL と表に無いポインタだけで、どの要求もメモリに触れずに終わる。
+        let release = |ptr: *mut u8, len: usize| unsafe { fidelogic_wasm_dealloc(ptr, len) };
+
+        assert_eq!(
+            release(core::ptr::null_mut(), 0),
+            success,
+            "NULLと長さ0の解放は何もせず成功。"
+        );
+        assert_eq!(
+            release(core::ptr::null_mut(), 8),
+            invalid_pointer,
+            "NULLと0以外の長さの拒否に成功。"
+        );
+        assert_eq!(
+            release(foreign.as_mut_ptr(), foreign.len()),
+            invalid_pointer,
+            "表に無いポインタの拒否に成功。"
+        );
+        assert_eq!(
+            release(foreign.as_mut_ptr(), 0),
+            invalid_pointer,
+            "表に無いポインタと長さ0の拒否に成功。"
+        );
+        assert_eq!(foreign, [0xA5; 8], "拒否した領域の内容の保持に成功。");
     }
 
     #[test]
@@ -1416,7 +1740,7 @@ mod tests {
             let res = unsafe { fidelogic_wasm_vault_deserialize(vault.as_ptr(), vault.len()) };
             assert_eq!(
                 res,
-                WasmStatusCode::ExecutionFailed.as_u32(),
+                WasmStatusCode::UnsupportedVersion.as_u32(),
                 "バージョン {version} の拒否に失敗。"
             );
         }
