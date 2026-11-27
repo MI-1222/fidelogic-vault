@@ -437,6 +437,7 @@ dependencies = [
  "aquamarine",
  "dlmalloc",
  "fidelogic-core",
+ "proptest",
 ]
 
 [[package]]

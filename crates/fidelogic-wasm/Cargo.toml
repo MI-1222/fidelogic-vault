@@ -21,3 +21,4 @@ aquamarine = { workspace = true }
 
 [dev-dependencies]
 fidelogic-core = { workspace = true, features = ["test-hooks"] }
+proptest = "1"

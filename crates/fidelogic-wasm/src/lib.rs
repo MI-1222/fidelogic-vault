@@ -50,6 +50,8 @@ static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
 #[cfg(feature = "profile-vault")]
 mod alloc_table;
+#[cfg(feature = "profile-vault")]
+mod handle_table;
 
 use fidelogic_core::active_profile;
 
