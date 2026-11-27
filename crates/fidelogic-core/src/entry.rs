@@ -109,6 +109,11 @@ pub const BINDING_DIGEST_LEN: usize = 32;
 /// 結合ダイジェストの入力の先頭に置く、用途を区別する固定の文字列。
 const BINDING_DOMAIN: &[u8] = b"fidelogic-manifest-binding-v1";
 
+/// 新しい識別子を選び直す回数の上限。
+///
+/// 正常な乱数源では、予約値や使用中の値は実用上現れない。上限に達する乱数源は故障とみなす。
+const ENTRY_ID_ATTEMPTS: u32 = 4;
+
 /// 暗号化前のエントリ 1 件。
 #[derive(Clone, Copy)]
 pub struct EntrySource<'a> {
@@ -135,6 +140,32 @@ pub struct OpenedEntry {
     pub entry_id: EntryId,
     /// エントリの平文。破棄時にゼロ消去される。
     pub data: SecretVec,
+}
+
+/// 予約値 ([`MANIFEST_ENTRY_ID`]) でも使用中でもないエントリ識別子を、乱数から選ぶ。
+///
+/// # Args
+///
+/// - `is_used`: 候補の識別子を、既存のエントリが使っているかを返す処理。
+/// - `fill_random`: 候補を 1 つ作るたびに、[`ENTRY_ID_LEN`] バイトを読む。暗号論的に安全な乱数源を渡す。
+///
+/// # Errors
+///
+/// 乱数源が失敗した場合はそのエラーを返す。使える値が 4 回続けて得られない場合は
+/// [`SystemError::EntropySourceFailed`]。
+pub fn new_entry_id<U, R>(is_used: U, mut fill_random: R) -> Result<EntryId, SystemError>
+where
+    U: Fn(&EntryId) -> bool,
+    R: FnMut(&mut [u8]) -> Result<(), SystemError>,
+{
+    for _ in 0..ENTRY_ID_ATTEMPTS {
+        let mut candidate = [0u8; ENTRY_ID_LEN];
+        fill_random(&mut candidate)?;
+        if candidate != MANIFEST_ENTRY_ID && !is_used(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(SystemError::EntropySourceFailed)
 }
 
 /// 暗号スイートごとの、1 チャンクに収まるデータの最大バイト数を返す。
@@ -655,6 +686,114 @@ mod tests {
     ) -> Result<Vec<OpenedEntry>, VaultError> {
         let vault = Vault::new(make_header(suite, epoch), sample_slots(), records.to_vec());
         open_entries(&make_cipher(suite), &vault)
+    }
+
+    // ---- 識別子の選択 ----
+
+    /// 呼び出しの順に `values` の値で全体を埋め、要求された長さを記録する乱数源。値が尽きたら失敗する。
+    fn scripted_ids<'a>(
+        values: &'a [u8],
+        lengths: &'a mut Vec<usize>,
+    ) -> impl FnMut(&mut [u8]) -> Result<(), SystemError> + 'a {
+        move |destination: &mut [u8]| {
+            lengths.push(destination.len());
+            let value = values
+                .get(lengths.len() - 1)
+                .copied()
+                .ok_or(SystemError::EntropySourceFailed)?;
+            destination.fill(value);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_new_entry_id_returns_first_usable_candidate() {
+        // (名前, 乱数の値の列, 期待する識別子, 乱数を読む回数)。使用中の識別子は 1 と 2。
+        let cases: [(&str, &[u8], u8, usize); 4] = [
+            ("1 回目の値が使える", &[7, 8], 7, 1),
+            ("予約値を飛ばす", &[0, 3], 3, 2),
+            ("使用中の値を飛ばす", &[1, 2, 4], 4, 3),
+            ("上限の回数目で使える", &[0, 1, 2, 3], 3, 4),
+        ];
+        for (name, values, expected, reads) in cases {
+            let mut lengths = Vec::new();
+            let result = new_entry_id(
+                |candidate| *candidate == id(1) || *candidate == id(2),
+                scripted_ids(values, &mut lengths),
+            );
+            assert_eq!(result, Ok(id(expected)), "{name}: 選択に失敗。");
+            assert_eq!(
+                lengths,
+                vec![ENTRY_ID_LEN; reads],
+                "{name}: 乱数の読み方の確認に失敗。"
+            );
+        }
+    }
+
+    #[test]
+    fn test_new_entry_id_accepts_value_next_to_reserved() {
+        // 1 バイトでも 0 でなければ、予約値ではない。
+        for position in [0, ENTRY_ID_LEN - 1] {
+            let mut expected = [0u8; ENTRY_ID_LEN];
+            expected[position] = 1;
+            let result = new_entry_id(
+                |_| false,
+                |destination| {
+                    destination.copy_from_slice(&expected);
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Ok(expected), "{position} バイト目の受理に失敗。");
+        }
+    }
+
+    #[test]
+    fn test_new_entry_id_gives_up_after_limit() {
+        // (名前, 乱数の値の列, すべての値を使用中とするか)。5 回目の使える値は読まない。
+        let cases: [(&str, &[u8], bool); 3] = [
+            ("予約値が続く", &[0, 0, 0, 0, 5], false),
+            ("使用中の値が続く", &[1, 1, 1, 1, 5], false),
+            ("すべて使用中", &[3, 4, 5, 6, 7], true),
+        ];
+        for (name, values, all_used) in cases {
+            let mut lengths = Vec::new();
+            let result = new_entry_id(
+                |candidate| all_used || *candidate == id(1),
+                scripted_ids(values, &mut lengths),
+            );
+            assert_eq!(
+                result,
+                Err(SystemError::EntropySourceFailed),
+                "{name}: 中止に失敗。"
+            );
+            assert_eq!(lengths.len(), 4, "{name}: 試行の回数の確認に失敗。");
+        }
+    }
+
+    #[test]
+    fn test_new_entry_id_propagates_source_error() {
+        // 何回目の呼び出しで失敗しても、そのエラーを返して打ち切る。
+        // 失敗より前の呼び出しは予約値を、後の呼び出しは使える値を返す。
+        for failing in 1..=4 {
+            let mut calls = 0;
+            let result = new_entry_id(
+                |_| false,
+                |destination| {
+                    calls += 1;
+                    if calls == failing {
+                        return Err(SystemError::MemoryLockFailed);
+                    }
+                    destination.fill(if calls < failing { 0 } else { 5 });
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                result,
+                Err(SystemError::MemoryLockFailed),
+                "{failing} 回目の乱数源のエラーの伝播に失敗。"
+            );
+            assert_eq!(calls, failing, "{failing} 回目の失敗の後の中止に失敗。");
+        }
     }
 
     // ---- 正常系 ----

@@ -29,13 +29,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fidelogic_core::{
-    SecretVec, ct_eq_bytes_bool, opaque_string_secret, username_case_mapped_secret,
+    SecretVec, ct_eq_bytes_bool, new_entry_id, opaque_string_secret, username_case_mapped_secret,
 };
 
 use crate::display::escaped;
 use crate::entry_ops::{
     EntryField, FieldChanges, LookupError, apply_changes, find_by_title, is_valid_title,
-    new_credential, new_entry_id,
+    new_credential,
 };
 use crate::entry_session::{EntryKey, open_vault, require_vault};
 use crate::error::CliError;
@@ -175,8 +175,11 @@ pub(crate) fn edit_entry(
     let mut credentials = key.credentials(loaded)?;
     let now = unix_time();
     let index = if is_new {
-        let entry_id =
-            new_entry_id(&credentials, fill_random).map_err(|_| CliError::EntropySourceFailed)?;
+        let entry_id = new_entry_id(
+            |id| credentials.iter().any(|existing| existing.entry_id == *id),
+            fill_random,
+        )
+        .map_err(|_| CliError::EntropySourceFailed)?;
         credentials.push(new_credential(entry_id, title, now));
         credentials.len() - 1
     } else {

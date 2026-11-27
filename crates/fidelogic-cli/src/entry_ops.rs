@@ -12,16 +12,9 @@
 use core::fmt;
 use core::str::FromStr;
 
-use fidelogic_core::{
-    Credential, ENTRY_ID_LEN, EntryId, MANIFEST_ENTRY_ID, SecretVec, SystemError,
-};
+use fidelogic_core::{Credential, EntryId, SecretVec};
 
 use crate::sys::clipboard::HistoryPolicy;
-
-/// 新しい識別子を選び直す回数の上限。
-///
-/// 正常な乱数源では、予約値や使用中の値は実用上現れない。上限に達する乱数源は故障とみなす。
-const ENTRY_ID_ATTEMPTS: u32 = 4;
 
 /// エントリの項目のうち、利用者が名前で指定して取り出せるもの。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,42 +259,15 @@ pub fn apply_changes(credential: &mut Credential, changes: FieldChanges, now: u6
     credential.updated_at = Some(now);
 }
 
-/// 予約値 (全ゼロ) でも、`credentials` で使用中でもない識別子を、乱数から選ぶ。
-///
-/// # Errors
-///
-/// 乱数源が失敗した場合と、使える値が続けて得られない場合は [`SystemError::EntropySourceFailed`]。
-pub fn new_entry_id<R>(
-    credentials: &[Credential],
-    mut fill_random: R,
-) -> Result<EntryId, SystemError>
-where
-    R: FnMut(&mut [u8]) -> Result<(), SystemError>,
-{
-    for _ in 0..ENTRY_ID_ATTEMPTS {
-        let mut candidate = [0u8; ENTRY_ID_LEN];
-        fill_random(&mut candidate)?;
-        let used = credentials
-            .iter()
-            .any(|credential| credential.entry_id == candidate);
-        if candidate != MANIFEST_ENTRY_ID && !used {
-            return Ok(candidate);
-        }
-    }
-    Err(SystemError::EntropySourceFailed)
-}
-
 #[cfg(test)]
 mod tests {
-    use fidelogic_core::{Credential, SecretVec, SystemError, UnknownField};
+    use fidelogic_core::{Credential, SecretVec, UnknownField};
 
     use super::{
         EntryField, FieldChanges, LookupError, UnknownFieldName, apply_changes, find_by_title,
-        is_valid_title, new_credential, new_entry_id,
+        is_valid_title, new_credential,
     };
     use crate::sys::clipboard::HistoryPolicy;
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn secret(text: &str) -> SecretVec {
         SecretVec::from_slice(text.as_bytes())
@@ -534,37 +500,6 @@ mod tests {
         ];
         for changes in cases {
             assert!(!changes.is_empty(), "{changes:?} の判定に失敗。");
-        }
-    }
-
-    /// 呼び出しごとに、`values` の値で全体を埋める乱数源。
-    fn scripted(values: &[u8]) -> impl FnMut(&mut [u8]) -> Result<(), SystemError> + '_ {
-        let mut values = values.iter().copied();
-        move |destination: &mut [u8]| {
-            let value = values.next().ok_or(SystemError::EntropySourceFailed)?;
-            destination.fill(value);
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn test_new_entry_id_skips_reserved_and_used_values() -> TestResult {
-        let used = [titled(1, None), titled(2, None)];
-        // 予約値 (0)、使用中 (1, 2) を飛ばして、3 を選ぶ。
-        let id = new_entry_id(&used, scripted(&[0, 1, 2, 3])).map_err(|error| error.to_string())?;
-        assert_eq!(id, [3; 16]);
-        Ok(())
-    }
-
-    #[test]
-    fn test_new_entry_id_gives_up_on_a_stuck_source() {
-        let used = [titled(1, None)];
-        for values in [&[0u8; 16][..], &[1; 16], &[]] {
-            assert_eq!(
-                new_entry_id(&used, scripted(values)),
-                Err(SystemError::EntropySourceFailed),
-                "{values:?} の中止に失敗。"
-            );
         }
     }
 }

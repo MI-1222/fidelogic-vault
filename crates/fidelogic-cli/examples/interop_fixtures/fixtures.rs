@@ -10,8 +10,9 @@
 //! 乱数は、フィクスチャの名前を入力鍵とする HKDF-SHA256 の出力で置き換える。
 //! `fill_random` の呼び出しごとに、`info` を呼び出しの通し番号 (`u64` のビッグエンディアン) にして、
 //! 要求された長さを導出する。ソルトは [`RANDOM_SALT`] である。
-//! Vault の組み立ては CLI のライブラリ関数 (`RecoveryCode::generate`、`new_entry_id`) と
-//! コアの関数 (`new_password_slot`、`new_recovery_slot`、`seal_vault`) で行い、乱数を読む順は次のとおりである。
+//! Vault の組み立ては、CLI のライブラリ関数 (`RecoveryCode::generate`) と、
+//! コアの関数 (`new_password_slot`、`new_recovery_slot`、`new_entry_id`、`seal_vault`) で行う。
+//! 乱数を読む順は次のとおりである。
 //!
 //! 1. DEK (32 バイト)。
 //! 2. リカバリーコードの乱数 (16 バイト)。
@@ -38,14 +39,15 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use fidelogic_cli::entry_ops::{is_unsafe_for_display, new_credential, new_entry_id};
+use fidelogic_cli::entry_ops::{is_unsafe_for_display, new_credential};
 use fidelogic_cli::password::canonicalize_password;
 use fidelogic_cli::recovery_code::RecoveryCode;
 use fidelogic_core::{
-    Argon2Params, CipherSuiteId, Credential, DEK_LEN, EntrySource, INITIAL_EPOCH_ID, KekSlotEntry,
-    SLOT1_NONCE_LEN, SLOT1_SALT_LEN, SUPPORTED_VAULT_VERSION, SecretBytes, SecretVec, SystemError,
-    TlvRecord, UnknownField, Vault, VaultCipher, VaultHeader, hkdf_sha256_derive,
-    new_password_slot, new_recovery_slot, seal_vault, serialize, wrap_dek_slot1_for_header,
+    Argon2Params, CipherSuiteId, Credential, DEK_LEN, EntryId, EntrySource, INITIAL_EPOCH_ID,
+    KekSlotEntry, SLOT1_NONCE_LEN, SLOT1_SALT_LEN, SUPPORTED_VAULT_VERSION, SecretBytes, SecretVec,
+    SystemError, TlvRecord, UnknownField, Vault, VaultCipher, VaultHeader, hkdf_sha256_derive,
+    new_entry_id, new_password_slot, new_recovery_slot, seal_vault, serialize,
+    wrap_dek_slot1_for_header,
 };
 
 /// 固定の乱数の導出に使うソルト。
@@ -314,7 +316,7 @@ where
     let mut credentials: Vec<Credential> = Vec::new();
 
     let mut mail = new_credential(
-        new_entry_id(&credentials, &mut *fill)?,
+        unused_entry_id(&credentials, fill)?,
         "Example Mail",
         TIMESTAMP,
     );
@@ -324,11 +326,7 @@ where
     mail.url = Some("https://mail.example.com/login".to_owned());
     credentials.push(mail);
 
-    let mut notes = new_credential(
-        new_entry_id(&credentials, &mut *fill)?,
-        "長いメモ",
-        TIMESTAMP,
-    );
+    let mut notes = new_credential(unused_entry_id(&credentials, fill)?, "長いメモ", TIMESTAMP);
     notes.totp = Some(SecretVec::from_slice(
         b"otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&issuer=Example",
     ));
@@ -346,9 +344,20 @@ where
     ];
     credentials.push(notes);
 
-    let empty = Credential::new(new_entry_id(&credentials, &mut *fill)?);
+    let empty = Credential::new(unused_entry_id(&credentials, fill)?);
     credentials.push(empty);
     Ok(credentials)
+}
+
+/// `credentials` で使っていない識別子を、固定の乱数から選ぶ。
+fn unused_entry_id<R>(credentials: &[Credential], fill: &mut R) -> Result<EntryId, SystemError>
+where
+    R: FnMut(&mut [u8]) -> Result<(), SystemError>,
+{
+    new_entry_id(
+        |id| credentials.iter().any(|existing| existing.entry_id == *id),
+        fill,
+    )
 }
 
 /// 複数のチャンク (1 チャンク 193 バイト) に分かれる長さのメモ。改行を含む。
