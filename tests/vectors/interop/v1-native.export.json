@@ -1,0 +1,27 @@
+{
+  "format": "fidelogic-vault-export",
+  "version": 1,
+  "entries": [
+    {
+      "id": "f82d49405e75d1de84fdaeefe8ef334c",
+      "title": "Example Mail",
+      "username": "alice@example.com",
+      "password": "pässwörd-例え",
+      "url": "https://mail.example.com/login",
+      "created_at": 1798761600,
+      "updated_at": 1798761600
+    },
+    {
+      "id": "bc5d877a3eec7d3454a878829b854474",
+      "title": "長いメモ",
+      "totp": "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&issuer=Example",
+      "notes": "1 行目: 相互運用テストのためのメモ。Interop test note.\n2 行目: 相互運用テストのためのメモ。Interop test note.\n3 行目: 相互運用テストのためのメモ。Interop test note.\n4 行目: 相互運用テストのためのメモ。Interop test note.\n5 行目: 相互運用テストのためのメモ。Interop test note.\n6 行目: 相互運用テストのためのメモ。Interop test note.\n7 行目: 相互運用テストのためのメモ。Interop test note.\n8 行目: 相互運用テストのためのメモ。Interop test note.\n",
+      "created_at": 1798761600,
+      "updated_at": 1798848000,
+      "unknown_fields": [{"tag": 9, "value_hex": "deadbeef"}, {"tag": 200, "value_hex": "667574757265206669656c64"}]
+    },
+    {
+      "id": "f47f89acb81c5d490f65502cbfd15a59"
+    }
+  ]
+}
