@@ -71,7 +71,8 @@
 //! - **対話モード (実装済み)**: DEK を保持してコマンドを受け付け、`lock`、入力の終端、中断、
 //!   無操作の時間の上限で消去して終了する ([`unlock`])。
 //! - **リカバリーコード (実装済み)**: 128 bit の乱数にチェックサムを付けた、30 文字のコードを作る
-//!   ([`recovery_code::RecoveryCode`])。乱数は OS から取得する ([`sys::random::fill_random`])。
+//!   ([`recovery_code::RecoveryCode`])。形式はコアの [`fidelogic_core::recovery_code`] が定め、
+//!   CLI はコードを `mlock` したページに保持する。乱数は OS から取得する ([`sys::random::fill_random`])。
 //!   発行するサブコマンドは端末の代替画面に表示し、末尾の再入力を確認してから Vault を書き込む ([`init`], [`recovery_kit`])。
 //!   `recover` は、入力されたコードのチェックサムを鍵導出より前に検証する。
 //! - **メモリ保護 (一部実装)**: パスワードの入力バッファとリカバリーコードは `fidelogic_core` の `LockedBuffer` に置き、

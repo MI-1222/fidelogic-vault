@@ -9,12 +9,11 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 
-use fidelogic_cli::init::build_new_vault;
 use fidelogic_cli::recovery_code::RecoveryCode;
 use fidelogic_cli::sys::random::fill_random;
 use fidelogic_core::{
     Argon2Params, CipherSuiteId, Credential, EntrySource, SecretVec, Vault, VaultCipher,
-    deserialize, open_entries, seal_vault,
+    create_vault, deserialize, open_entries, seal_vault,
 };
 
 use super::fixture::{
@@ -38,9 +37,9 @@ impl EntryVault {
         let password_file = directory.path("password");
         write_private(&password_file, format!("{PASSWORD}\n").as_bytes())?;
         let code = RecoveryCode::parse(OLD_CODE.as_bytes())?;
-        let contents = build_new_vault(
+        let contents = create_vault(
             PASSWORD.as_bytes(),
-            &code,
+            code.as_bytes(),
             &Argon2Params::fast_test(),
             fill_random,
         )

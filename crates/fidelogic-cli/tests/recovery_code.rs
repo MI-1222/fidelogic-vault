@@ -4,12 +4,12 @@ use std::error::Error;
 use std::io::Write;
 use std::process::Command;
 
-use fidelogic_cli::recovery_code::{RECOVERY_CODE_LEN, RecoveryCode, RecoveryCodeError};
+use fidelogic_cli::recovery_code::{RecoveryCode, RecoveryCodeError};
 use fidelogic_cli::sys::random::fill_random;
 use fidelogic_core::{
-    CipherSuiteId, DEK_LEN, LockedBuffer, SLOT2_NONCE_LEN, SLOT2_SALT_LEN, SecretBytes,
-    SystemError, VaultHeader, normalize_recovery_code, unwrap_dek_slot2_code_for_header,
-    wrap_dek_slot2_code_for_header,
+    CipherSuiteId, DEK_LEN, LockedBuffer, RECOVERY_CODE_LEN, SLOT2_NONCE_LEN, SLOT2_SALT_LEN,
+    SecretBytes, SystemError, VaultHeader, normalize_recovery_code,
+    unwrap_dek_slot2_code_for_header, wrap_dek_slot2_code_for_header,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;

@@ -5,10 +5,9 @@
 //!
 //! ## 作成する Vault
 //!
-//! - 暗号スイートは XChaCha20-Poly1305、フォーマットバージョンは [`VAULT_FORMAT_VERSION`]、
-//!   世代は [`INITIAL_EPOCH_ID`] である。
-//! - スロットは Slot 0 (マスターパスワード、[`Argon2Params::for_native`]) と Slot 2 (リカバリーコード) の 2 つである。
-//! - エントリは持たず、空のマニフェストだけを持つ。
+//! 組み立てはコアの [`create_vault`] が行う。構成はそのモジュール doc のとおりで、
+//! スロットは Slot 0 (マスターパスワード、[`Argon2Params::for_native`]) と Slot 2 (リカバリーコード) の 2 つ、
+//! エントリは持たず、空のマニフェストだけを持つ。
 //!
 //! ## 手順
 //!
@@ -44,10 +43,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use fidelogic_core::{
-    Argon2Params, CipherSuiteId, DEK_LEN, SUPPORTED_VAULT_VERSION, SecretBytes, SystemError,
-    VaultCipher, VaultError, VaultHeader, seal_vault, serialize,
-};
+use fidelogic_core::{Argon2Params, create_vault};
 
 use crate::error::CliError;
 use crate::interaction::{
@@ -55,7 +51,6 @@ use crate::interaction::{
     read_new_password, report_kit, warn_if_directory_not_synced,
 };
 use crate::recovery_code::RecoveryCode;
-use crate::rekey::{new_password_slot, new_recovery_slot};
 use crate::secret_input::PasswordSource;
 use crate::sys::random::fill_random;
 use crate::sys::signal::InterruptWatcher;
@@ -63,15 +58,6 @@ use crate::sys::storage::{
     StorageError, VaultLock, VaultPath, create_vault_file_atomically, vault_file_exists,
 };
 use crate::sys::tty::Terminal;
-
-/// 作成する Vault のフォーマットバージョン。コアが読み込めるバージョンにそろえる。
-pub const VAULT_FORMAT_VERSION: u8 = SUPPORTED_VAULT_VERSION;
-
-/// 作成する Vault の最初の世代 (`epoch_id`)。
-pub const INITIAL_EPOCH_ID: u64 = 1;
-
-/// 作成する Vault の暗号スイート。
-const CIPHER_SUITE: CipherSuiteId = CipherSuiteId::XChaCha20Poly1305;
 
 /// `init` サブコマンドの指定。
 #[derive(Debug, Clone, Copy)]
@@ -124,9 +110,9 @@ pub fn run(
 
     let password = read_new_password(request.password_source, &watcher)?;
     let code = RecoveryCode::generate(fill_random)?;
-    let contents = build_new_vault(
+    let contents = create_vault(
         password.as_slice(),
-        &code,
+        code.as_bytes(),
         &Argon2Params::for_native(),
         fill_random,
     )
@@ -167,35 +153,6 @@ pub fn run(
         .map_err(|_| CliError::OutputFailed)
 }
 
-/// エントリを持たない新しい Vault を作り、直列化したバイト列を返す。
-///
-/// # Errors
-///
-/// - 乱数源が失敗した場合は [`VaultError::System`]。
-/// - 鍵導出、暗号化、直列化に失敗した場合は、対応する [`VaultError`]。
-pub fn build_new_vault<R>(
-    password: &[u8],
-    recovery_code: &RecoveryCode,
-    params: &Argon2Params,
-    mut fill_random: R,
-) -> Result<Vec<u8>, VaultError>
-where
-    R: FnMut(&mut [u8]) -> Result<(), SystemError>,
-{
-    let header = VaultHeader::new(VAULT_FORMAT_VERSION, CIPHER_SUITE.as_u8(), INITIAL_EPOCH_ID);
-    // コアのスロットの関数は `SecretBytes` を受け取るため、DEK は `mlock` しない領域に置く。破棄時に消去する。
-    let mut dek = SecretBytes::<DEK_LEN>::zero();
-    fill_random(dek.as_mut_slice())?;
-
-    let password_slot = new_password_slot(&dek, &header, password, params, &mut fill_random)?;
-    let recovery_slot = new_recovery_slot(&dek, &header, recovery_code, &mut fill_random)?;
-
-    let cipher = VaultCipher::new(CIPHER_SUITE, dek.as_bytes());
-    let slots = vec![password_slot, recovery_slot];
-    let vault = seal_vault(&cipher, header, slots, &[], &[], fill_random)?;
-    serialize(&vault).map_err(VaultError::Parse)
-}
-
 /// 作成の結果を書く。
 fn report_created(
     stdout: &mut impl Write,
@@ -205,183 +162,4 @@ fn report_created(
     writeln!(stdout, "Vault を作成しました: {}", vault.display())?;
     report_kit(stdout, kit_html)?;
     stdout.flush()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::error::Error;
-
-    use fidelogic_core::{
-        Argon2Params, Argon2idSlotPayload, CipherSuiteId, DEK_LEN, KekSlots, SlotStatus,
-        SystemError, Vault, VaultCipher, VaultEngine, VaultError, deserialize, open_entries,
-        unwrap_dek_slot0_for_header, unwrap_dek_slot2_for_header,
-    };
-
-    use super::{INITIAL_EPOCH_ID, VAULT_FORMAT_VERSION, build_new_vault};
-    use crate::recovery_code::RecoveryCode;
-
-    type TestResult = Result<(), Box<dyn Error>>;
-
-    const PASSWORD: &[u8] = b"correct horse battery staple";
-
-    /// テストで使うリカバリーコード (乱数が全ビット 0)。
-    fn recovery_code() -> Result<RecoveryCode, Box<dyn Error>> {
-        Ok(RecoveryCode::parse(b"FL000-00000-00000-00000-00000-00014")?)
-    }
-
-    /// 呼び出しの順に、全バイトが 1, 2, 3, ... となる値で埋める乱数源。要求された長さを記録する。
-    fn counting_source(
-        lengths: &mut Vec<usize>,
-    ) -> impl FnMut(&mut [u8]) -> Result<(), SystemError> {
-        move |destination| {
-            lengths.push(destination.len());
-            let value =
-                u8::try_from(lengths.len()).map_err(|_| SystemError::EntropySourceFailed)?;
-            destination.fill(value);
-            Ok(())
-        }
-    }
-
-    /// 高速な鍵導出パラメータで Vault を作り、解析する。
-    fn build_and_parse(lengths: &mut Vec<usize>) -> Result<Vault, Box<dyn Error>> {
-        let contents = build_new_vault(
-            PASSWORD,
-            &recovery_code()?,
-            &Argon2Params::fast_test(),
-            counting_source(lengths),
-        )
-        .map_err(|error| format!("Vault の作成に失敗: {error}"))?;
-        let (vault, rest) = deserialize(&contents).map_err(|error| format!("{error}"))?;
-        assert!(
-            rest.is_empty(),
-            "末尾の余分なバイトが無いことの確認に失敗。"
-        );
-        Ok(vault)
-    }
-
-    #[test]
-    fn test_new_vault_has_initial_header_and_two_slots() -> TestResult {
-        let vault = build_and_parse(&mut Vec::new())?;
-        assert_eq!(vault.header.version, VAULT_FORMAT_VERSION);
-        assert_eq!(
-            vault.header.suite_id,
-            CipherSuiteId::XChaCha20Poly1305.as_u8()
-        );
-        assert_eq!(vault.header.epoch_id, INITIAL_EPOCH_ID);
-        assert_eq!((VAULT_FORMAT_VERSION, INITIAL_EPOCH_ID), (1, 1));
-        let slot_ids: Vec<u8> = vault.slots.iter().map(|slot| slot.slot_id()).collect();
-        assert_eq!(slot_ids, [0, 2], "スロットの構成の確認に失敗。");
-        Ok(())
-    }
-
-    /// DEK、ソルト、ノンスを、すべて乱数源から取ること。
-    #[test]
-    fn test_new_vault_takes_every_random_value_from_source() -> TestResult {
-        let mut lengths = Vec::new();
-        let vault = build_and_parse(&mut lengths)?;
-        // DEK、Slot 0 のソルトとノンス、Slot 2 のソルトとノンス、マニフェストのノンス。
-        assert_eq!(lengths, [32, 16, 24, 32, 24, 24]);
-
-        let [password_slot, recovery_slot] = vault.slots.as_slice() else {
-            return Err("スロットの数の確認に失敗。".into());
-        };
-        let payload = Argon2idSlotPayload::from_slot_entry(password_slot)
-            .map_err(|error| format!("{error}"))?;
-        assert_eq!(payload.salt, [2; 16], "Slot 0 のソルトの確認に失敗。");
-        assert_eq!(payload.nonce, [3; 24], "Slot 0 のノンスの確認に失敗。");
-        let params = Argon2Params::fast_test();
-        assert_eq!(
-            (
-                payload.params.m_cost(),
-                payload.params.t_cost(),
-                payload.params.p_cost()
-            ),
-            (params.m_cost(), params.t_cost(), params.p_cost()),
-            "鍵導出パラメータの記録に失敗。"
-        );
-        let recovery_payload = recovery_slot.wrapped_dek();
-        assert!(
-            recovery_payload.windows(32).any(|window| window == [4; 32])
-                && recovery_payload.windows(24).any(|window| window == [5; 24]),
-            "Slot 2 のソルトとノンスの確認に失敗。"
-        );
-
-        let dek = unwrap_dek_slot0_for_header(password_slot, PASSWORD, &vault.header)
-            .map_err(|error| format!("{error}"))?;
-        assert_eq!(dek.as_bytes(), &[1; DEK_LEN], "DEK の確認に失敗。");
-        Ok(())
-    }
-
-    #[test]
-    fn test_both_slots_wrap_the_same_key_and_manifest_opens() -> TestResult {
-        let vault = build_and_parse(&mut Vec::new())?;
-        let [password_slot, recovery_slot] = vault.slots.as_slice() else {
-            return Err("スロットの数の確認に失敗。".into());
-        };
-        let code = recovery_code()?;
-        let from_password = unwrap_dek_slot0_for_header(password_slot, PASSWORD, &vault.header)
-            .map_err(|error| format!("{error}"))?;
-        let from_recovery =
-            unwrap_dek_slot2_for_header(recovery_slot, code.as_bytes(), &vault.header)
-                .map_err(|error| format!("{error}"))?;
-        assert_eq!(from_password.as_bytes(), from_recovery.as_bytes());
-
-        let cipher = VaultCipher::new(CipherSuiteId::XChaCha20Poly1305, from_password.as_bytes());
-        let entries = open_entries(&cipher, &vault).map_err(|error| format!("{error}"))?;
-        assert!(entries.is_empty(), "空の Vault の確認に失敗。");
-        Ok(())
-    }
-
-    /// 解錠の経路 (状態機械とコアの正準化を通る API) で解錠できることと、誤った資格情報を拒否すること。
-    #[test]
-    fn test_new_vault_unlocks_through_engine() -> TestResult {
-        let vault = build_and_parse(&mut Vec::new())?;
-        let engine = || {
-            VaultEngine::new(KekSlots::new(
-                SlotStatus::Valid,
-                SlotStatus::Unset,
-                SlotStatus::Valid,
-            ))
-        };
-        engine()
-            .unlock_vault_with_password(&vault, PASSWORD)
-            .map_err(|error| format!("パスワードでの解錠に失敗: {error}"))?;
-        engine()
-            .unlock_vault_with_recovery_code(&vault, b"fl000 00000 00000 00000 00000 00014")
-            .map_err(|error| format!("リカバリーコードでの解錠に失敗: {error}"))?;
-        assert_eq!(
-            engine().unlock_vault_with_password(&vault, b"wrong password"),
-            Err(VaultError::AuthenticationFailed)
-        );
-        assert_eq!(
-            engine().unlock_vault_with_recovery_code(&vault, recovery_code()?.as_bytes()),
-            Ok(())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_entropy_failure_at_any_request_is_reported() -> TestResult {
-        let code = recovery_code()?;
-        for failing in 0..6 {
-            let mut calls = 0;
-            let result = build_new_vault(PASSWORD, &code, &Argon2Params::fast_test(), |buffer| {
-                calls += 1;
-                if calls > failing {
-                    return Err(SystemError::EntropySourceFailed);
-                }
-                buffer.fill(7);
-                Ok(())
-            });
-            assert!(
-                matches!(
-                    result,
-                    Err(VaultError::System(SystemError::EntropySourceFailed))
-                ),
-                "{} 回目の乱数の失敗の報告に失敗。",
-                failing + 1
-            );
-        }
-        Ok(())
-    }
 }

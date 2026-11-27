@@ -8,14 +8,12 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use fidelogic_cli::init::build_new_vault;
 use fidelogic_cli::recovery_code::RecoveryCode;
-use fidelogic_cli::rekey::{new_password_slot, new_recovery_slot};
 use fidelogic_cli::sys::random::fill_random;
 use fidelogic_core::{
     Argon2Params, CipherSuiteId, DEK_LEN, EntrySource, KekSlotEntry, SecretBytes, TlvRecord, Vault,
-    VaultCipher, VaultEngine, open_entries, seal_vault, serialize, unwrap_dek_slot0_for_header,
-    wrap_dek_slot1_for_header,
+    VaultCipher, VaultEngine, create_vault, new_password_slot, new_recovery_slot, open_entries,
+    seal_vault, serialize, unwrap_dek_slot0_for_header, wrap_dek_slot1_for_header,
 };
 
 use super::{PASSWORD, TestResult, read_vault};
@@ -85,9 +83,9 @@ pub fn write_fixture_with_suite(
     suite: CipherSuiteId,
 ) -> Result<Vault, Box<dyn Error>> {
     let code = RecoveryCode::parse(OLD_CODE.as_bytes())?;
-    let contents = build_new_vault(
+    let contents = create_vault(
         PASSWORD.as_bytes(),
-        &code,
+        code.as_bytes(),
         &Argon2Params::fast_test(),
         fill_random,
     )
@@ -110,7 +108,7 @@ pub fn write_fixture_with_suite(
             &mut source,
         )
         .map_err(|error| format!("{error}"))?,
-        new_recovery_slot(&dek, &vault.header, &code, &mut source)
+        new_recovery_slot(&dek, &vault.header, code.as_bytes(), &mut source)
             .map_err(|error| format!("{error}"))?,
     ];
 

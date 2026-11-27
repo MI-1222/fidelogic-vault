@@ -10,8 +10,8 @@
 //! 乱数は、フィクスチャの名前を入力鍵とする HKDF-SHA256 の出力で置き換える。
 //! `fill_random` の呼び出しごとに、`info` を呼び出しの通し番号 (`u64` のビッグエンディアン) にして、
 //! 要求された長さを導出する。ソルトは [`RANDOM_SALT`] である。
-//! Vault の組み立ては CLI のライブラリ関数 (`new_password_slot`、`new_recovery_slot`、
-//! `RecoveryCode::generate`、`new_entry_id`) とコアの `seal_vault` で行い、乱数を読む順は次のとおりである。
+//! Vault の組み立ては CLI のライブラリ関数 (`RecoveryCode::generate`、`new_entry_id`) と
+//! コアの関数 (`new_password_slot`、`new_recovery_slot`、`seal_vault`) で行い、乱数を読む順は次のとおりである。
 //!
 //! 1. DEK (32 バイト)。
 //! 2. リカバリーコードの乱数 (16 バイト)。
@@ -39,14 +39,13 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use fidelogic_cli::entry_ops::{is_unsafe_for_display, new_credential, new_entry_id};
-use fidelogic_cli::init::{INITIAL_EPOCH_ID, VAULT_FORMAT_VERSION};
 use fidelogic_cli::password::canonicalize_password;
 use fidelogic_cli::recovery_code::RecoveryCode;
-use fidelogic_cli::rekey::{new_password_slot, new_recovery_slot};
 use fidelogic_core::{
-    Argon2Params, CipherSuiteId, Credential, DEK_LEN, EntrySource, KekSlotEntry, SLOT1_NONCE_LEN,
-    SLOT1_SALT_LEN, SecretBytes, SecretVec, SystemError, TlvRecord, UnknownField, Vault,
-    VaultCipher, VaultHeader, hkdf_sha256_derive, seal_vault, serialize, wrap_dek_slot1_for_header,
+    Argon2Params, CipherSuiteId, Credential, DEK_LEN, EntrySource, INITIAL_EPOCH_ID, KekSlotEntry,
+    SLOT1_NONCE_LEN, SLOT1_SALT_LEN, SUPPORTED_VAULT_VERSION, SecretBytes, SecretVec, SystemError,
+    TlvRecord, UnknownField, Vault, VaultCipher, VaultHeader, hkdf_sha256_derive,
+    new_password_slot, new_recovery_slot, seal_vault, serialize, wrap_dek_slot1_for_header,
 };
 
 /// 固定の乱数の導出に使うソルト。
@@ -242,7 +241,7 @@ pub fn files_of(fixtures: &[Fixture]) -> Result<Vec<GeneratedFile>, Box<dyn Erro
 fn build(spec: FixtureSpec) -> Result<Fixture, Box<dyn Error>> {
     let mut random = FixtureRandom::new(spec.name);
     let header = VaultHeader::new(
-        VAULT_FORMAT_VERSION,
+        SUPPORTED_VAULT_VERSION,
         CipherSuiteId::XChaCha20Poly1305.as_u8(),
         INITIAL_EPOCH_ID,
     );
@@ -260,7 +259,7 @@ fn build(spec: FixtureSpec) -> Result<Fixture, Box<dyn Error>> {
     let mut fill = |buffer: &mut [u8]| random.fill(buffer);
     let password_slot =
         new_password_slot(&dek, &header, password.as_slice(), &spec.params, &mut fill)?;
-    let recovery_slot = new_recovery_slot(&dek, &header, &code, &mut fill)?;
+    let recovery_slot = new_recovery_slot(&dek, &header, code.as_bytes(), &mut fill)?;
 
     let mut slots = vec![password_slot];
     let prf_secret = if spec.prf_slot {

@@ -59,8 +59,12 @@ pub mod kdf;
 pub mod nfc;
 pub mod precis;
 #[cfg(feature = "profile-vault")]
+pub mod recovery_code;
+#[cfg(feature = "profile-vault")]
 pub mod slots;
 pub mod tlv;
+#[cfg(feature = "profile-vault")]
+pub mod vault_create;
 #[cfg(feature = "profile-vault")]
 pub mod vault_load;
 pub mod zeroize;
@@ -119,6 +123,8 @@ pub use memlock::LockedBuffer;
 ///         state "profile-vault （完全機能Vault）" as Vault {
 ///             tlv
 ///             vault_load
+///             vault_create
+///             recovery_code
 ///             cipher
 ///             kdf
 ///             entry

@@ -5,7 +5,7 @@ CLI (`fidelogic-cli`) と、Wasm を通して同じコアを使う SDK は、こ
 別の言語で読み手や書き手を実装する場合も、この文書とフィクスチャ (`tests/vectors/interop/`) に従う。
 
 - 状態: 凍結 (2026-11-27)。バイト列の配置と解釈は変えない。変える必要が生じた場合は、新しいフォーマットバージョンとして定める
-- 参照実装: `crates/fidelogic-core` の `tlv.rs` (直列化)、`vault_load.rs` (読み込みの入口)、`slots.rs` (KEK スロット)、`entry.rs` (エントリとマニフェスト)、`credential.rs` (エントリの中身)、`precis.rs` と `nfc.rs` (パスワードの正準化)。リカバリーコードは `crates/fidelogic-cli/src/recovery_code.rs`
+- 参照実装: `crates/fidelogic-core` の `tlv.rs` (直列化)、`vault_load.rs` (読み込みの入口)、`slots.rs` (KEK スロット)、`entry.rs` (エントリとマニフェスト)、`credential.rs` (エントリの中身)、`precis.rs` と `nfc.rs` (パスワードの正準化)、`recovery_code.rs` (リカバリーコード)、`vault_create.rs` (新規作成)
 - 文書と参照実装が食い違う場合は、フィクスチャと一致する側を正とし、文書を直す
 
 ## 表記
