@@ -31,11 +31,11 @@ pub const DEFAULT_NATIVE_T_COST: u32 = 3;
 /// Native環境における既定の並列度 (レーン数)。
 pub const DEFAULT_NATIVE_P_COST: u32 = 4;
 
-/// Wasmおよびシングルスレッド環境における既定のメモリコスト (KiB単位: 19 MiB)。
-pub const DEFAULT_WASM_M_COST: u32 = 19456;
+/// Wasmおよびシングルスレッド環境における既定のメモリコスト (KiB単位: 46 MiB)。
+pub const DEFAULT_WASM_M_COST: u32 = 47104;
 
 /// Wasmおよびシングルスレッド環境における既定の時間コスト (反復回数)。
-pub const DEFAULT_WASM_T_COST: u32 = 2;
+pub const DEFAULT_WASM_T_COST: u32 = 1;
 
 /// Wasmおよびシングルスレッド環境における既定の並列度 (シングルスレッド固定)。
 pub const DEFAULT_WASM_P_COST: u32 = 1;
@@ -61,7 +61,7 @@ pub const DEFAULT_KEY_LEN: usize = 32;
 /// ```mermaid
 /// flowchart TD
 ///   Target{"ターゲット環境 （default_for_target）"}
-///   Target -->|wasm32 または parallel無効| Wasm["for_wasm （19 MiB, t=2, p=1）"]
+///   Target -->|wasm32 または parallel無効| Wasm["for_wasm （46 MiB, t=1, p=1）"]
 ///   Target -->|Native かつ parallel有効| Native["for_native （64 MiB, t=3, p=4）"]
 ///   Wasm --> Validate["validate （RFC 9106 最小メモリ検証）"]
 ///   Native --> Validate
@@ -131,7 +131,7 @@ impl Argon2Params {
 
     /// Wasmおよびシングルスレッド環境向けの推奨パラメータを構築する。
     ///
-    /// メモリコスト 19 MiB (19456 KiB)、反復回数 2、並列度 1、鍵長 32 バイト (Argon2id v0x13)。
+    /// メモリコスト 46 MiB (47104 KiB)、反復回数 1、並列度 1、鍵長 32 バイト (Argon2id v0x13)。
     #[must_use]
     pub const fn for_wasm() -> Self {
         Self {
@@ -534,8 +534,8 @@ mod tests {
         );
 
         let wasm = Argon2Params::for_wasm();
-        assert_eq!(wasm.m_cost(), 19456, "Wasmメモリコストの照合に成功。");
-        assert_eq!(wasm.t_cost(), 2, "Wasm時間コストの照合に成功。");
+        assert_eq!(wasm.m_cost(), 47104, "Wasmメモリコストの照合に成功。");
+        assert_eq!(wasm.t_cost(), 1, "Wasm時間コストの照合に成功。");
         assert_eq!(wasm.p_cost(), 1, "Wasm並列度の照合に成功。");
         assert!(
             wasm.is_wasm_compatible(),

@@ -26,6 +26,8 @@
 //!   `fidelogic_wasm_dealloc` で返す。解放は常にゼロ消去してから行う。
 //! - **乱数**: モジュールは乱数源を持たない。乱数を使うエクスポートは、
 //!   ホストが `env.fidelogic_host_random` として提供する関数から取得する。
+//! - **セッション**: 読み込んだ Vault と解錠の状態はモジュールの中の表に置き、
+//!   ホストには世代付きの `u32` のハンドルだけを渡す。セッションの DEK はホストへ出さない。
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -51,7 +53,11 @@ static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 #[cfg(feature = "profile-vault")]
 mod alloc_table;
 #[cfg(feature = "profile-vault")]
+mod exclusive;
+#[cfg(feature = "profile-vault")]
 mod handle_table;
+#[cfg(feature = "profile-vault")]
+mod session;
 
 use fidelogic_core::active_profile;
 
@@ -146,8 +152,8 @@ unsafe extern "C" {
 /// このとき `buffer` の内容は不定であり、呼び出し元は使わずに処理を中断する。
 /// 固定値などの代わりの値は書き込まない。
 #[cfg(feature = "profile-vault")]
-// 乱数を使うエクスポートが無いため、テスト以外の呼び出し元は無い。
-#[allow(dead_code)]
+// ネイティブのビルドの乱数源はホストを呼ばないため、テストの他には wasm32 の `fill_random` だけが呼ぶ。
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn fill_random_with(
     host: impl FnOnce(*mut u8, usize) -> u32,
     buffer: &mut [u8],
@@ -169,8 +175,6 @@ fn fill_random_with(
 ///
 /// ホストが 0 以外を返した場合は `SystemError::EntropySourceFailed`。
 #[cfg(all(feature = "profile-vault", target_arch = "wasm32"))]
-// 乱数を使うエクスポートが無いため、呼び出し元は無い。
-#[allow(dead_code)]
 fn fill_random(buffer: &mut [u8]) -> Result<(), fidelogic_core::error::SystemError> {
     fill_random_with(
         // SAFETY: `fill_random_with` は `buffer` 全体の先頭ポインタと長さを渡し、
@@ -178,6 +182,16 @@ fn fill_random(buffer: &mut [u8]) -> Result<(), fidelogic_core::error::SystemErr
         |ptr, len| unsafe { fidelogic_host_random(ptr, len) },
         buffer,
     )
+}
+
+/// ネイティブのビルドの乱数源。ホスト環境が無いため、常に失敗する。
+///
+/// # Errors
+///
+/// 常に `SystemError::EntropySourceFailed`。
+#[cfg(all(feature = "profile-vault", not(target_arch = "wasm32")))]
+fn fill_random(_buffer: &mut [u8]) -> Result<(), fidelogic_core::error::SystemError> {
+    Err(fidelogic_core::error::SystemError::EntropySourceFailed)
 }
 
 /// 確保するバッファの整列。ホストが 8 バイトまでの型のビューを直接作れる値にする。
@@ -590,7 +604,7 @@ pub unsafe extern "C" fn fidelogic_wasm_x25519_dh(
 #[cfg(feature = "profile-vault")]
 /// Argon2id 鍵導出の外部 C ABI エクスポート関数。
 ///
-/// Wasm 環境向け本番パラメータ ([`fidelogic_core::Argon2Params::for_wasm`]: 19 MiB, t=2, p=1) を適用し、
+/// Wasm 環境向け本番パラメータ ([`fidelogic_core::Argon2Params::for_wasm`]: 46 MiB, t=1, p=1) を適用し、
 /// パスワードおよびソルトから指定された出力長 (`out_len`) の鍵を導出する。
 /// パラメータ検証または計算処理でエラーが発生した場合は、出力バッファを直ちに揮発性ゼロ消去する。
 ///
@@ -895,6 +909,440 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_deserialize(bytes_ptr: *const u8, 
         }
         Err(_) => WasmStatusCode::ExecutionFailed.as_u32(),
     }
+}
+
+/// モジュールが確保してホスト環境へ渡すバッファの位置と長さ。
+///
+/// 出力引数として、ホストが確保した領域 (wasm32 では 4 バイトに整列した 8 バイト) に書き込む。
+/// `ptr` が NULL でない場合、領域は [`fidelogic_wasm_alloc`] で確保したものと同じ扱いで、
+/// ホストは読み終えたら [`fidelogic_wasm_dealloc`] へ `ptr` と `len` を渡して解放する。
+/// 解放はゼロ消去してから行うため、秘密を含む出力もこの経路で返す。
+#[cfg(feature = "profile-vault")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostBuffer {
+    /// 先頭ポインタ。出力が無い場合は NULL。
+    pub ptr: *mut u8,
+    /// バイト長。出力が無い場合は 0。
+    pub len: usize,
+}
+
+#[cfg(feature = "profile-vault")]
+impl HostBuffer {
+    /// 出力が無いことを表す値。
+    pub const EMPTY: Self = Self {
+        ptr: core::ptr::null_mut(),
+        len: 0,
+    };
+}
+
+/// 開いている Vault のセッションの表。
+///
+/// 表の操作は待たない排他で直列化し、使用中の場合は [`WasmStatusCode::InvalidState`] を返す。
+#[cfg(feature = "profile-vault")]
+static SESSIONS: exclusive::TryLock<session::SessionTable> =
+    exclusive::TryLock::new(session::SessionTable::new());
+
+/// セッションの表を排他的に借りて `operation` を実行する。
+///
+/// # Errors
+///
+/// 表が使用中の場合は [`WasmStatusCode::InvalidState`]。`operation` は呼ばない。
+#[cfg(feature = "profile-vault")]
+fn with_sessions<R>(
+    operation: impl FnOnce(&mut session::SessionTable) -> Result<R, WasmStatusCode>,
+) -> Result<R, WasmStatusCode> {
+    let mut sessions = SESSIONS.try_lock().ok_or(WasmStatusCode::InvalidState)?;
+    operation(&mut sessions)
+}
+
+/// 結果を状態コードの整数値にする。
+#[cfg(feature = "profile-vault")]
+fn status_of(result: Result<(), WasmStatusCode>) -> u32 {
+    match result {
+        Ok(()) => WasmStatusCode::Success,
+        Err(code) => code,
+    }
+    .as_u32()
+}
+
+/// 出力引数のポインタを検証する。NULL、整列の誤り、アドレス空間を超える領域を拒否する。
+///
+/// # Errors
+///
+/// 検証に失敗した場合は [`WasmStatusCode::InvalidPointer`]。
+#[cfg(feature = "profile-vault")]
+fn checked_out_param<T>(ptr: *mut T) -> Result<*mut T, WasmStatusCode> {
+    let fits = (ptr as usize)
+        .checked_add(core::mem::size_of::<T>())
+        .is_some_and(|end| end <= isize::MAX as usize);
+    if ptr.is_null() || !ptr.is_aligned() || !fits {
+        return Err(WasmStatusCode::InvalidPointer);
+    }
+    Ok(ptr)
+}
+
+/// `a` と `b` が指す 2 つの `T` の領域が重なるかを返す。
+#[cfg(feature = "profile-vault")]
+fn out_params_overlap<T>(a: *mut T, b: *mut T) -> bool {
+    let size = core::mem::size_of::<T>();
+    ranges_overlap(a.cast::<u8>(), size, b.cast::<u8>(), size)
+}
+
+/// `bytes` を、ホストへ渡すバッファに複写する。
+///
+/// # Errors
+///
+/// 確保できない場合と、同時に保持できるバッファの数を超える場合は [`WasmStatusCode::SystemError`]。
+#[cfg(feature = "profile-vault")]
+fn copy_to_host(bytes: &[u8]) -> Result<HostBuffer, WasmStatusCode> {
+    let ptr = fidelogic_wasm_alloc(bytes.len());
+    if ptr.is_null() {
+        return Err(WasmStatusCode::SystemError);
+    }
+    // SAFETY: `ptr` は確保したばかりの `bytes.len()` バイトの領域で、`bytes` とは重ならない。
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    Ok(HostBuffer {
+        ptr,
+        len: bytes.len(),
+    })
+}
+
+/// [`copy_to_host`] で作ったバッファを解放する。
+#[cfg(feature = "profile-vault")]
+fn release_host_buffer(buffer: HostBuffer) {
+    // SAFETY: `buffer` は `fidelogic_wasm_alloc` で確保し、まだホストへ渡していない。
+    // 表と一致するため解放は失敗しない。
+    let _ = unsafe { fidelogic_wasm_dealloc(buffer.ptr, buffer.len) };
+}
+
+/// [`fidelogic_wasm_vault_create`] の本体。鍵導出パラメータと乱数源を受け取る。
+///
+/// `password` は、結果によらず戻る前にゼロ消去する。
+///
+/// # Safety
+///
+/// `vault_out` と `code_out` は、検証に通る場合は書き込み可能な領域を指していること。
+#[cfg(feature = "profile-vault")]
+unsafe fn vault_create_with<R>(
+    password: &mut [u8],
+    vault_out: *mut HostBuffer,
+    code_out: *mut HostBuffer,
+    params: &fidelogic_core::Argon2Params,
+    fill_random: R,
+) -> WasmStatusCode
+where
+    R: FnMut(&mut [u8]) -> Result<(), fidelogic_core::error::SystemError>,
+{
+    // SAFETY: 出力先の条件は呼び出し元が保証する。
+    let result = unsafe { create_into(password, vault_out, code_out, params, fill_random) };
+    fidelogic_core::zeroize::volatile_zeroize(password);
+    match result {
+        Ok(()) => WasmStatusCode::Success,
+        Err(code) => code,
+    }
+}
+
+/// 出力先を検証して空にし、Vault を作ってホストへ渡すバッファに書く。
+///
+/// # Safety
+///
+/// [`vault_create_with`] と同じ。
+#[cfg(feature = "profile-vault")]
+unsafe fn create_into<R>(
+    password: &[u8],
+    vault_out: *mut HostBuffer,
+    code_out: *mut HostBuffer,
+    params: &fidelogic_core::Argon2Params,
+    fill_random: R,
+) -> Result<(), WasmStatusCode>
+where
+    R: FnMut(&mut [u8]) -> Result<(), fidelogic_core::error::SystemError>,
+{
+    let vault_out = checked_out_param(vault_out)?;
+    let code_out = checked_out_param(code_out)?;
+    let size = core::mem::size_of::<HostBuffer>();
+    let overlaps_password = |out: *mut HostBuffer| {
+        ranges_overlap(out.cast::<u8>(), size, password.as_ptr(), password.len())
+    };
+    if out_params_overlap(vault_out, code_out)
+        || overlaps_password(vault_out)
+        || overlaps_password(code_out)
+    {
+        return Err(WasmStatusCode::InvalidPointer);
+    }
+    // SAFETY: 出力先は検証済みで、互いにも入力とも重ならない。書き込める領域であることは呼び出し元が保証する。
+    unsafe {
+        vault_out.write(HostBuffer::EMPTY);
+        code_out.write(HostBuffer::EMPTY);
+    }
+    let created = session::create(password, params, fill_random)?;
+    let vault = copy_to_host(&created.bytes)?;
+    let code = copy_to_host(created.grouped_code.as_slice()).inspect_err(|_| {
+        release_host_buffer(vault);
+    })?;
+    // SAFETY: 同上。
+    unsafe {
+        vault_out.write(vault);
+        code_out.write(code);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "profile-vault")]
+/// マスターパスワードから新しい Vault を作る外部 C ABI エクスポート関数。
+///
+/// Slot 0 (パスワード、[`fidelogic_core::Argon2Params::for_wasm`]) と Slot 2 (リカバリーコード) を持ち、
+/// エントリの無い Vault を作る。セッションは開かない。続けて使う場合は、返したバイト列を
+/// [`fidelogic_wasm_vault_open`] で読み込む。
+///
+/// パスワードは UTF-8 として読み、PRECIS の `OpaqueString` で正準化する。
+/// リカバリーコードはモジュールの中で乱数から作り、5 文字ずつ `-` で区切った 35 文字で返す。
+/// コードは単独で Vault を復号できる秘密である。ホストは表示などに使った後、すぐに解放する。
+/// 乱数はホストの `env.fidelogic_host_random` から読む。ネイティブのビルドには乱数源が無く、常に `7` を返す。
+///
+/// `password_ptr` の領域は、結果によらず戻る前にゼロ消去する (`password_ptr` 自体の検証に失敗した場合を除く)。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `password_ptr` は `password_len` バイトの読み書き可能な領域を指していること。
+/// - `vault_out` と `code_out` は、それぞれ [`HostBuffer`] を書き込める領域を指していること。
+///
+/// # Args
+///
+/// - `password_ptr`, `password_len`: 正準化前のマスターパスワード。
+/// - `vault_out`: 直列化した Vault の出力先。失敗した場合は [`HostBuffer::EMPTY`] を書く (検証に通った場合)。
+/// - `code_out`: 区切り付きのリカバリーコード (ASCII の 35 文字) の出力先。失敗した場合は同じく空にする。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 作成に成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタの検証の失敗、出力先どうしや入力との重複。
+/// - `2` ([`WasmStatusCode::InvalidParameter`]): パスワードが UTF-8 でないか、正準化で拒否された。乱数は読まない。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): 鍵導出、暗号化、直列化の失敗。
+/// - `7` ([`WasmStatusCode::SystemError`]): 乱数の取得の失敗、出力のバッファを確保できない。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_create(
+    password_ptr: *mut u8,
+    password_len: usize,
+    vault_out: *mut HostBuffer,
+    code_out: *mut HostBuffer,
+) -> u32 {
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    let password = match unsafe { slice_from_raw_parts_mut_checked(password_ptr, password_len) } {
+        Ok(password) => password,
+        Err(code) => return code.as_u32(),
+    };
+    let params = fidelogic_core::Argon2Params::for_wasm();
+    // SAFETY: 出力先の条件は呼び出し元が保証する。
+    unsafe { vault_create_with(password, vault_out, code_out, &params, fill_random) }.as_u32()
+}
+
+#[cfg(feature = "profile-vault")]
+/// Vault のバイト列を読み込み、施錠状態のセッションを開く外部 C ABI エクスポート関数。
+///
+/// 解析は [`fidelogic_core::load_vault`] による。入力は複写して保持するため、呼び出しの後はホストが解放してよい。
+/// Slot 0 の `m_cost` が 131,072 KiB (128 MiB) を超える Vault は、鍵導出のメモリを確保する前に拒否する。
+/// 同時に開けるセッションは 8 件までである。
+///
+/// 鍵導出の作業領域は解錠のたびに確保して解放するが、解放した領域は、それより大きい次の確保に再利用されないことがある。
+/// `m_cost` の異なる Vault を同じインスタンスで順に解錠すると、線形メモリは各回の大きさの合計まで増えうる。
+/// 線形メモリの上限に達した確保は Wasm のトラップになる。ホストはインスタンスを作り直して回復する。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `bytes_ptr` は `len` バイトの読み取り可能な領域を指していること。
+/// - `handle_out` は `u32` を書き込める領域を指していること。
+///
+/// # Args
+///
+/// - `bytes_ptr`, `len`: Vault のバイト列。
+/// - `handle_out`: セッションのハンドルの出力先。失敗した場合は `0` (無効なハンドル) を書く (検証に通った場合)。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 読み込みに成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタの検証の失敗、長さ 0、出力先と入力の重複。
+/// - `2` ([`WasmStatusCode::InvalidParameter`]): Slot 0 の鍵導出パラメータが Wasm の上限を超える。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): TLV 形式の誤り、マジックの不一致、末尾の余分なバイト。
+/// - `5` ([`WasmStatusCode::InvalidState`]): 開いているセッションが上限に達している。表が使用中。
+/// - `8` ([`WasmStatusCode::UnsupportedVersion`]): 非対応のフォーマットバージョン。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_open(
+    bytes_ptr: *const u8,
+    len: usize,
+    handle_out: *mut u32,
+) -> u32 {
+    let Ok(handle_out) = checked_out_param(handle_out) else {
+        return WasmStatusCode::InvalidPointer.as_u32();
+    };
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    let bytes = unsafe { slice_from_raw_parts_checked(bytes_ptr, len) };
+    let size = core::mem::size_of::<u32>();
+    if matches!(bytes, Ok(bytes) if ranges_overlap(handle_out.cast::<u8>(), size, bytes.as_ptr(), bytes.len()))
+    {
+        return WasmStatusCode::InvalidPointer.as_u32();
+    }
+    // SAFETY: 出力先は検証済みで、入力とは重ならない。書き込める領域であることは呼び出し元が保証する。
+    unsafe { handle_out.write(0) };
+    let bytes = match bytes {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        _ => return WasmStatusCode::InvalidPointer.as_u32(),
+    };
+    match with_sessions(|sessions| session::open(sessions, bytes)) {
+        Ok(handle) => {
+            // SAFETY: 同上。
+            unsafe { handle_out.write(handle.as_raw()) };
+            WasmStatusCode::Success.as_u32()
+        }
+        Err(code) => code.as_u32(),
+    }
+}
+
+/// 入力の領域を検証して `unlock` で解錠し、入力をゼロ消去する。
+///
+/// # Safety
+///
+/// `input_ptr` は `input_len` バイトの読み書き可能な領域を指していること。
+#[cfg(feature = "profile-vault")]
+unsafe fn unlock_session(
+    handle: u32,
+    input_ptr: *mut u8,
+    input_len: usize,
+    unlock: fn(
+        &mut session::SessionTable,
+        handle_table::SessionHandle,
+        &[u8],
+    ) -> Result<(), WasmStatusCode>,
+) -> u32 {
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    let input = match unsafe { slice_from_raw_parts_mut_checked(input_ptr, input_len) } {
+        Ok(input) => input,
+        Err(code) => return code.as_u32(),
+    };
+    let handle = handle_table::SessionHandle::from_raw(handle);
+    let result = with_sessions(|sessions| unlock(sessions, handle, input));
+    fidelogic_core::zeroize::volatile_zeroize(input);
+    status_of(result)
+}
+
+#[cfg(feature = "profile-vault")]
+/// 施錠状態のセッションを、マスターパスワードで解錠する外部 C ABI エクスポート関数。
+///
+/// パスワードを PRECIS で正準化し、Slot 0 で解錠してから、全エントリとマニフェストを認証する。
+/// 対象のスロットが無い場合と無効な場合は、同じ種類のダミーの演算を行う。
+/// 正準化、解錠、認証のどの失敗も `4` にそろえ、セッションは DEK を消去して施錠状態へ戻す。
+/// 形式の誤り (UTF-8 でない、正準化で拒否される) は、鍵導出をせずに `4` を返す。
+///
+/// `password_ptr` の領域は、結果によらず戻る前にゼロ消去する (ポインタの検証に失敗した場合を除く)。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `password_ptr` は `password_len` バイトの読み書き可能な領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `password_ptr`, `password_len`: 正準化前のマスターパスワード。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 解錠に成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタの検証の失敗。
+/// - `4` ([`WasmStatusCode::AuthenticationFailed`]): 認証の失敗。原因は区別しない。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、施錠状態でない、表が使用中。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_unlock_password(
+    handle: u32,
+    password_ptr: *mut u8,
+    password_len: usize,
+) -> u32 {
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    unsafe {
+        unlock_session(
+            handle,
+            password_ptr,
+            password_len,
+            session::unlock_with_password,
+        )
+    }
+}
+
+#[cfg(feature = "profile-vault")]
+/// 施錠状態のセッションを、リカバリーコードで解錠する外部 C ABI エクスポート関数。
+///
+/// 入力は区切り (`-` と半角の空白) を無視し、大文字と小文字を区別せず、`O` を `0`、`I` と `L` を `1` と読む。
+/// チェックサムを確かめてから Slot 2 で解錠し、全エントリとマニフェストを認証する。
+/// 失敗の扱いと入力の消去は [`fidelogic_wasm_vault_unlock_password`] と同じである。
+/// 形式の誤り (文字数、プレフィックス、文字、チェックサム) は、鍵導出をせずに `4` を返す。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `code_ptr` は `code_len` バイトの読み書き可能な領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `code_ptr`, `code_len`: 利用者が入力したリカバリーコード。
+///
+/// # Returns
+///
+/// [`fidelogic_wasm_vault_unlock_password`] と同じ。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_unlock_recovery_code(
+    handle: u32,
+    code_ptr: *mut u8,
+    code_len: usize,
+) -> u32 {
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    unsafe {
+        unlock_session(
+            handle,
+            code_ptr,
+            code_len,
+            session::unlock_with_recovery_code,
+        )
+    }
+}
+
+#[cfg(feature = "profile-vault")]
+/// 解錠状態のセッションを施錠し、DEK を消去する外部 C ABI エクスポート関数。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 施錠に成功。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、解錠状態でない、表が使用中。
+#[unsafe(no_mangle)]
+pub extern "C" fn fidelogic_wasm_vault_lock(handle: u32) -> u32 {
+    let handle = handle_table::SessionHandle::from_raw(handle);
+    status_of(with_sessions(|sessions| sessions.lock(handle)))
+}
+
+#[cfg(feature = "profile-vault")]
+/// セッションを状態によらず破棄する外部 C ABI エクスポート関数。
+///
+/// 解錠状態であれば DEK を消去し、読み込んだ Vault も破棄する。破棄したハンドルは、以後どの操作でも無効である。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 破棄に成功。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効 (二重の破棄を含む)、表が使用中。
+#[unsafe(no_mangle)]
+pub extern "C" fn fidelogic_wasm_vault_destroy(handle: u32) -> u32 {
+    let handle = handle_table::SessionHandle::from_raw(handle);
+    status_of(with_sessions(|sessions| sessions.destroy(handle)))
 }
 
 #[cfg(all(feature = "profile-vault", any(test, feature = "ci-inspection")))]
@@ -2039,5 +2487,339 @@ mod tests {
                 "データ領域とタグ領域が重複している復号はエラーコード1を返却。"
             );
         }
+    }
+}
+
+/// Vault の作成とセッションの表の排他を、乱数源を差し替えて確かめる単体テスト。
+///
+/// セッションの表を使うエクスポートは静的な表を共有するため、`tests/vault_session.rs` で直列に確かめる。
+/// ここで静的な表に触れるのは、使用中の拒否を確かめる 1 件だけである。
+#[cfg(all(test, feature = "profile-vault"))]
+mod session_export_tests {
+    use super::*;
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use fidelogic_core::Argon2Params;
+    use fidelogic_core::error::SystemError;
+    use fidelogic_core::recovery_code::GROUPED_RECOVERY_CODE_LEN;
+
+    /// 正準化で `"Passwörd"` (NFC) になる、分解済み (NFD) の入力。
+    const NFD_PASSWORD: &[u8] = "Passwo\u{308}rd".as_bytes();
+
+    /// 要求の順に 1, 2, 3, ... で埋める乱数源。
+    fn sequential_source() -> impl FnMut(&mut [u8]) -> Result<(), SystemError> {
+        let mut count = 0u8;
+        move |destination| {
+            count = count.wrapping_add(1);
+            destination.fill(count);
+            Ok(())
+        }
+    }
+
+    /// `buffer` が指す領域を複写して読む。
+    fn read_host_buffer(buffer: HostBuffer) -> Vec<u8> {
+        // SAFETY: 成功した作成が `fidelogic_wasm_alloc` で確保し、`len` バイトを書いた領域である。
+        unsafe { core::slice::from_raw_parts(buffer.ptr, buffer.len) }.to_vec()
+    }
+
+    /// `buffer` を解放し、状態コードを返す。
+    fn release(buffer: HostBuffer) -> u32 {
+        // SAFETY: `buffer` は `fidelogic_wasm_alloc` の確保と同じポインタと長さで、以後は使わない。
+        unsafe { fidelogic_wasm_dealloc(buffer.ptr, buffer.len) }
+    }
+
+    /// 作成を呼び、状態コードと 2 つの出力を返す。
+    fn create(
+        password: &mut [u8],
+        fill: impl FnMut(&mut [u8]) -> Result<(), SystemError>,
+    ) -> (WasmStatusCode, HostBuffer, HostBuffer) {
+        let marker = HostBuffer {
+            ptr: core::ptr::dangling_mut(),
+            len: usize::MAX,
+        };
+        let mut vault_out = marker;
+        let mut code_out = marker;
+        // SAFETY: 出力先はどちらも有効な `HostBuffer` の領域である。
+        let status = unsafe {
+            vault_create_with(
+                password,
+                &mut vault_out,
+                &mut code_out,
+                &Argon2Params::fast_test(),
+                fill,
+            )
+        };
+        (status, vault_out, code_out)
+    }
+
+    #[test]
+    fn test_create_returns_vault_that_unlocks_with_returned_code() -> Result<(), String> {
+        let mut password = NFD_PASSWORD.to_vec();
+        let (status, vault_out, code_out) = create(&mut password, sequential_source());
+        assert_eq!(status, WasmStatusCode::Success, "作成に失敗。");
+        assert!(
+            password.iter().all(|&byte| byte == 0),
+            "パスワードの消去に失敗。"
+        );
+        assert_eq!(
+            code_out.len, GROUPED_RECOVERY_CODE_LEN,
+            "コードの長さの検証に失敗。"
+        );
+
+        let vault_bytes = read_host_buffer(vault_out);
+        let code = read_host_buffer(code_out);
+        assert_eq!(release(vault_out), 0, "Vault の出力の解放に失敗。");
+        assert_eq!(release(code_out), 0, "コードの出力の解放に失敗。");
+
+        let mut table = session::SessionTable::new();
+        let first = session::open(&mut table, &vault_bytes).map_err(|code| format!("{code:?}"))?;
+        let second = session::open(&mut table, &vault_bytes).map_err(|code| format!("{code:?}"))?;
+        assert_eq!(
+            session::unlock_with_password(&mut table, first, "Passwörd".as_bytes()),
+            Ok(()),
+            "パスワードによる解錠に失敗。"
+        );
+        assert_eq!(
+            session::unlock_with_recovery_code(&mut table, second, &code),
+            Ok(()),
+            "返したコードによる解錠に失敗。"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_rejects_password_without_reading_randomness() {
+        let mut requests = 0usize;
+        let mut password = vec![b'a', 0xFF, b'b'];
+        let (status, vault_out, code_out) = create(&mut password, |_| {
+            requests += 1;
+            Ok(())
+        });
+        assert_eq!(
+            status,
+            WasmStatusCode::InvalidParameter,
+            "不正なパスワードの拒否に失敗。"
+        );
+        assert_eq!(requests, 0, "拒否の前の乱数の取得の抑止に失敗。");
+        assert!(
+            password.iter().all(|&byte| byte == 0),
+            "パスワードの消去に失敗。"
+        );
+        assert_eq!(
+            (vault_out, code_out),
+            (HostBuffer::EMPTY, HostBuffer::EMPTY),
+            "出力の初期化に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_create_reports_entropy_failure_with_empty_outputs() {
+        let mut password = NFD_PASSWORD.to_vec();
+        let (status, vault_out, code_out) =
+            create(&mut password, |_| Err(SystemError::EntropySourceFailed));
+        assert_eq!(
+            status,
+            WasmStatusCode::SystemError,
+            "乱数の失敗の報告に失敗。"
+        );
+        assert!(
+            password.iter().all(|&byte| byte == 0),
+            "パスワードの消去に失敗。"
+        );
+        assert_eq!(
+            (vault_out, code_out),
+            (HostBuffer::EMPTY, HostBuffer::EMPTY),
+            "出力の初期化に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_create_validates_output_pointers() {
+        let params = Argon2Params::fast_test();
+        let mut outputs = [HostBuffer::EMPTY; 2];
+        let [first, second] = outputs.each_mut().map(|output| output as *mut HostBuffer);
+        let misaligned = first.cast::<u8>().wrapping_add(1).cast::<HostBuffer>();
+        let cases: [(&str, *mut HostBuffer, *mut HostBuffer); 5] = [
+            ("Vault の出力が NULL", core::ptr::null_mut(), second),
+            ("コードの出力が NULL", first, core::ptr::null_mut()),
+            ("整列していない出力", misaligned, second),
+            ("同じ出力先", first, first),
+            ("重なる出力先", first, misaligned),
+        ];
+        for (name, vault_out, code_out) in cases {
+            let mut requests = 0usize;
+            let mut password = NFD_PASSWORD.to_vec();
+            // SAFETY: 検証に通る出力先は、どれも `outputs` の要素を指す。
+            let status = unsafe {
+                vault_create_with(&mut password, vault_out, code_out, &params, |_| {
+                    requests += 1;
+                    Ok(())
+                })
+            };
+            assert_eq!(
+                status,
+                WasmStatusCode::InvalidPointer,
+                "{name}: 拒否に失敗。"
+            );
+            assert_eq!(requests, 0, "{name}: 乱数の取得の抑止に失敗。");
+            assert!(
+                password.iter().all(|&byte| byte == 0),
+                "{name}: パスワードの消去に失敗。"
+            );
+        }
+        assert_eq!(
+            outputs,
+            [HostBuffer::EMPTY; 2],
+            "拒否した出力先の保持に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_create_rejects_output_overlapping_password() {
+        // パスワードの領域の中に出力先を置くと、出力の書き込みでパスワードが壊れる。
+        let mut storage = [HostBuffer::EMPTY; 4];
+        let base = storage.as_mut_ptr();
+        let password_len = core::mem::size_of::<HostBuffer>() * 2;
+        // SAFETY: `storage` の先頭から `password_len` バイトは `storage` の内側にある。
+        let password = unsafe { core::slice::from_raw_parts_mut(base.cast::<u8>(), password_len) };
+        password.fill(b'a');
+        let mut code_out = HostBuffer::EMPTY;
+        // SAFETY: 出力先は `storage` の要素と `code_out` を指す。
+        let status = unsafe {
+            vault_create_with(
+                password,
+                base.wrapping_add(1),
+                &mut code_out,
+                &Argon2Params::fast_test(),
+                sequential_source(),
+            )
+        };
+        assert_eq!(
+            status,
+            WasmStatusCode::InvalidPointer,
+            "重なる出力先の拒否に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_create_export_without_host_random_reports_system_error() {
+        // ネイティブのビルドには乱数源が無く、鍵導出の前に失敗する。
+        let mut password = NFD_PASSWORD.to_vec();
+        let mut vault_out = HostBuffer::EMPTY;
+        let mut code_out = HostBuffer::EMPTY;
+        // SAFETY: すべてのポインタは有効な領域を指す。
+        let status = unsafe {
+            fidelogic_wasm_vault_create(
+                password.as_mut_ptr(),
+                password.len(),
+                &mut vault_out,
+                &mut code_out,
+            )
+        };
+        assert_eq!(
+            status,
+            WasmStatusCode::SystemError.as_u32(),
+            "乱数源の欠如の報告に失敗。"
+        );
+        assert!(
+            password.iter().all(|&byte| byte == 0),
+            "パスワードの消去に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_create_export_rejects_invalid_password_pointer() {
+        let mut vault_out = HostBuffer::EMPTY;
+        let mut code_out = HostBuffer::EMPTY;
+        // SAFETY: 長さが 0 でない NULL は、領域を読まずに拒否される。
+        let status = unsafe {
+            fidelogic_wasm_vault_create(core::ptr::null_mut(), 4, &mut vault_out, &mut code_out)
+        };
+        assert_eq!(
+            status,
+            WasmStatusCode::InvalidPointer.as_u32(),
+            "NULL の拒否に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_checked_out_param() {
+        let mut value = 0u32;
+        let valid: *mut u32 = &mut value;
+        let misaligned = valid.cast::<u8>().wrapping_add(1).cast::<u32>();
+        // 整列しているが、終端がアドレス空間の上限を超える位置。
+        let beyond = core::ptr::without_provenance_mut::<u32>(isize::MAX as usize & !3);
+        assert_eq!(
+            checked_out_param(valid),
+            Ok(valid),
+            "有効なポインタの受理に失敗。"
+        );
+        for (name, ptr) in [
+            ("NULL", core::ptr::null_mut()),
+            ("整列していない", misaligned),
+            ("アドレス空間を超える", beyond),
+        ] {
+            assert_eq!(
+                checked_out_param(ptr),
+                Err(WasmStatusCode::InvalidPointer),
+                "{name} ポインタの拒否に失敗。"
+            );
+        }
+    }
+
+    #[test]
+    fn test_busy_session_table_is_rejected_without_waiting() {
+        let guard = SESSIONS.try_lock();
+        assert!(guard.is_some(), "セッションの表の取得に失敗。");
+        let mut called = false;
+        let result = with_sessions(|_| {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(
+            result,
+            Err(WasmStatusCode::InvalidState),
+            "使用中の表の拒否に失敗。"
+        );
+        assert!(!called, "使用中の表での処理の抑止に失敗。");
+
+        // C ABI も使用中を返し、出力のハンドルを空にして、秘密の入力を消去する。
+        let busy = WasmStatusCode::InvalidState.as_u32();
+        let mut handle = u32::MAX;
+        let mut password = NFD_PASSWORD.to_vec();
+        let mut code = *b"FL000-00000-00000-00000-00000-00014";
+        // SAFETY: すべてのポインタは有効な領域を指し、出力先は入力と重ならない。
+        let statuses = unsafe {
+            [
+                fidelogic_wasm_vault_unlock_password(1, password.as_mut_ptr(), password.len()),
+                fidelogic_wasm_vault_unlock_recovery_code(1, code.as_mut_ptr(), code.len()),
+                fidelogic_wasm_vault_lock(1),
+                fidelogic_wasm_vault_destroy(1),
+            ]
+        };
+        assert_eq!(statuses, [busy; 4], "使用中の表に対する拒否に失敗。");
+        assert!(
+            password.iter().chain(code.iter()).all(|&byte| byte == 0),
+            "使用中の拒否での入力の消去に失敗。"
+        );
+        // 読み込みは解析の後に表を借りるため、解析に通る入力で確かめる。
+        let Ok(vault) = fidelogic_core::create_vault(
+            b"password",
+            b"FL0000000000000000000000000014",
+            &Argon2Params::fast_test(),
+            sequential_source(),
+        ) else {
+            panic!("Vault の作成に失敗。");
+        };
+        // SAFETY: 同上。
+        let open_status =
+            unsafe { fidelogic_wasm_vault_open(vault.as_ptr(), vault.len(), &mut handle) };
+        assert_eq!(open_status, busy, "使用中の表への読み込みの拒否に失敗。");
+        assert_eq!(handle, 0, "使用中の拒否でのハンドルの初期化に失敗。");
+
+        drop(guard);
+        assert_eq!(with_sessions(|_| Ok(1)), Ok(1), "解放後の表の取得に失敗。");
     }
 }

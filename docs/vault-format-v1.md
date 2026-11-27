@@ -113,7 +113,7 @@ ciphertext | tag = XChaCha20-Poly1305(key = KEK, nonce, aad, plaintext = DEK)
   "fidelogic-slot0-v1" | 00 | 01 | m_cost u32 | t_cost u32 | p_cost u32 | salt (16) | magic | version | suite_id
   ```
 
-- 参照実装の既定のパラメータは、ネイティブの CLI が 65,536 KiB / t=3 / p=4、Wasm が 19,456 KiB / t=2 / p=1 である。既定値は形式の一部ではない。読み手はスロットに書かれた値を使う
+- 参照実装の既定のパラメータは、ネイティブの CLI が 65,536 KiB / t=3 / p=4、Wasm が 47,104 KiB / t=1 / p=1 である。既定値は形式の一部ではない。読み手はスロットに書かれた値を使う
 
 ### Slot 1 (WebAuthn PRF) と Slot 2 (リカバリーコード)
 
@@ -292,7 +292,7 @@ v1 の読み手が変えずに引き継げるのは、次の追加だけであ�
 | ファイル | 内容 |
 | :-- | :-- |
 | `v1-native.fvl` | ネイティブの既定のパラメータ (65,536 KiB / t=3 / p=4)。Slot 0、Slot 2、未知のスロット |
-| `v1-wasm-default.fvl` | Wasm の既定のパラメータ (19,456 KiB / t=2 / p=1)。Slot 0、Slot 2、未知のスロット |
+| `v1-wasm-default.fvl` | Wasm の既定のパラメータ (47,104 KiB / t=1 / p=1)。Slot 0、Slot 2、未知のスロット |
 | `v1-prf.fvl` | Wasm の既定のパラメータ。Slot 0、Slot 1 (固定の PRF の値)、Slot 2、未知のスロット |
 | `<名前>.export.json` | `fidelogic-cli export --stdout` が書き出す平文 |
 | `fixtures.json` | 解錠に使う秘密、DEK、鍵導出パラメータ、スロットと未知のレコードの構成 |

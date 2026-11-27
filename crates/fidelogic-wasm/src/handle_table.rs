@@ -25,9 +25,6 @@
 //!
 //! 本モジュールは `unsafe` とポインタを扱わない。
 
-// セッションのエクスポートが無いため、テスト以外の呼び出し元は無い。
-#![allow(dead_code)]
-
 use fidelogic_core::envelope::{DEK_LEN, VaultEngine, VaultState};
 use fidelogic_core::error::VaultError;
 use fidelogic_core::zeroize::SecretBytes;
@@ -176,6 +173,8 @@ impl<T, const N: usize> HandleTable<T, N> {
     /// # Errors
     ///
     /// `handle` が無効な場合は [`WasmStatusCode::InvalidState`]。
+    // 状態の照会とエントリの操作のエクスポートは無く、テストからだけ呼ぶ。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn state(&self, handle: SessionHandle) -> Result<VaultState, WasmStatusCode> {
         self.rows
             .get(handle.index())
@@ -240,6 +239,8 @@ impl<T, const N: usize> HandleTable<T, N> {
     ///
     /// `handle` が無効な場合と、`Unlocked` でない場合は [`WasmStatusCode::InvalidState`]。
     /// `operation` は呼ばない。
+    // 状態の照会とエントリの操作のエクスポートは無く、テストからだけ呼ぶ。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_unlocked<R>(
         &mut self,
         handle: SessionHandle,

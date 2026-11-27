@@ -115,7 +115,7 @@ pub fn specs() -> [FixtureSpec; 3] {
         },
         FixtureSpec {
             name: "v1-wasm-default",
-            description: "Wasm default Argon2id parameters (19 MiB, t=2, p=1). Slot 0, Slot 2 and an unknown slot",
+            description: "Wasm default Argon2id parameters (46 MiB, t=1, p=1). Slot 0, Slot 2 and an unknown slot",
             params: Argon2Params::for_wasm(),
             prf_slot: false,
         },
