@@ -158,7 +158,7 @@ for fid, (_, f_lines) in funcs.items():
         zero_loop_funcs.add(fid)
 
 target_callees = set(call_chain) - {func_id}
-if not (target_callees & zero_loop_funcs) and not matched_stores:
+if not (target_callees & zero_loop_funcs):
     print(f"Error: [{profile}] '{target_sym}' の呼び出し先にゼロクリアストア命令を特定できませんでした。", file=sys.stderr)
     sys.exit(1)
 
