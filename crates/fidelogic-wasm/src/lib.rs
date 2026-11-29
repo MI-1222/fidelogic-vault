@@ -15,7 +15,7 @@
 //!   `core::arch::wasm32::unreachable()` をトラップ発行する。パニック文字列のフォーマットコードを
 //!   排除することでバイナリフットプリントを極限まで削減し、例外発生時の機密情報漏洩を防止する。
 //! - **二重プロファイル構成**:
-//!   - `profile-lite`: PRECIS ユーザー名・パスワード正準化および X25519 鍵交換に特化した極小バイナリ。
+//!   - `profile-lite`: コアの軽量な機能だけを含む極小バイナリ。本番の C ABI は、プロファイルの識別とヘッダーの解析である。
 //!   - `profile-vault`: Argon2id、多重スロットエンベロープ暗号、AEAD 暗号スイートを統括するフル機能バイナリ。
 //!
 //! ## Host Boundary
@@ -552,12 +552,18 @@ pub unsafe extern "C" fn fidelogic_wasm_header_parse(
     }
 }
 
-#[cfg(any(feature = "profile-lite", feature = "profile-vault"))]
+#[cfg(all(
+    any(feature = "profile-lite", feature = "profile-vault"),
+    any(test, feature = "ci-inspection")
+))]
 /// RFC 7748 X25519 Diffie-Hellman 鍵共有演算の外部 C ABI エクスポート関数。
 ///
 /// 秘密鍵スカラーと相手方の公開鍵点から 32 バイトの共有秘密を導出する。
 /// 低位数点等の無効な入力により演算が失敗した場合は、出力先バッファを揮発性ゼロ消去して
 /// 不完全な中間データの漏洩を防止する。
+///
+/// 秘密鍵と共有秘密を呼び出し元のバッファと受け渡すため、本番のビルドには含めない。
+/// 逆アセンブル検査の起点として、`ci-inspection` を有効にしたビルドとテストだけに含める。
 ///
 /// # Safety
 ///
