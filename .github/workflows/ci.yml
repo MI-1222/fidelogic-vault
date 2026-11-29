@@ -104,3 +104,22 @@ jobs:
 
       - name: Verify constant-time crypto operations (branch-free audit)
         run: ./scripts/ci/check_constant_time.sh
+
+      # TypeScript のテストは、サイズゲートが作る本番ビルドの Wasm を読むため、同じジョブで実行する。
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+
+      - name: Install TypeScript package dependencies
+        working-directory: packages/vault
+        run: npm ci
+
+      - name: Type check the TypeScript package
+        working-directory: packages/vault
+        run: npm run typecheck
+
+      - name: Test the TypeScript package against the production Wasm
+        working-directory: packages/vault
+        run: npm test
