@@ -2,6 +2,7 @@
 # 最適化済みWasmバイナリに対する定数時間暗号照合ブロックの静的検査スクリプト。
 # `wasm2wat` を用いて逆アセンブルし、暗号照合関数内部に条件分岐命令(`br_if`, `if`, `br_table`)が
 # 注入されていないかを機械的・静的に検証する。
+# 対象のエクスポートのコールグラフ全体に、浮動小数点の命令と型 (`f32`, `f64`) が無いことも検証する。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -275,6 +276,36 @@ def verify_tag_comparison(sym, root_id):
 
 for sym, root_id in tag_check_roots:
     verify_tag_comparison(sym, root_id)
+
+# 6. 対象のコールグラフ全体に、浮動小数点の命令と型が無いことの確認.
+# 直接の call だけをたどるため、他の形式の呼び出しと本体の無い呼び出し先は、確認できないものとして失敗にする.
+untraceable_pattern = re.compile(r'\b(call_indirect|call_ref|return_call\w*)\b')
+# 変換の命令 (i32.trunc_f32_s など) と、関数の引数、戻り値、ローカル変数の型も一致させる.
+float_pattern = re.compile(r'f32|f64')
+
+def verify_no_float(sym, root_id):
+    chain = collect_reachable(root_id)
+    violations = []
+    for fid in chain:
+        if fid not in funcs:
+            print(f"Error: [{profile}] '{sym}' から到達する func {fid} の本体が無く、浮動小数点の命令の有無を確認できません。", file=sys.stderr)
+            sys.exit(1)
+        start_line, f_lines = funcs[fid]
+        for rel_idx, line in enumerate(f_lines):
+            if untraceable_pattern.search(line):
+                violations.append((fid, start_line + rel_idx, "追跡できない呼び出し", line.strip()))
+            if float_pattern.search(line):
+                violations.append((fid, start_line + rel_idx, "浮動小数点", line.strip()))
+    if violations:
+        print(f"Error: [{profile}] '{sym}' (func {root_id}) のコールグラフに、浮動小数点の命令か型、または追跡できない呼び出しがあります！", file=sys.stderr)
+        for fid, line_no, kind, code in violations:
+            print(f"  Func {fid} Line {line_no}: [{kind}] -> {code}", file=sys.stderr)
+        sys.exit(1)
+    print(f"==> [{profile}] [SUCCESS] Verified {sym} call graph ({len(chain)} funcs) contains no f32/f64 instructions or types.")
+
+float_check_roots = [(target_sym, ct_func_id), ("fidelogic_wasm_x25519_dh", dh_func_id)] + tag_check_roots
+for sym, root_id in float_check_roots:
+    verify_no_float(sym, root_id)
 EOF
 }
 
@@ -295,8 +326,9 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\` (tag ct_eq) | **PASS** |"
     echo ""
     echo "WebAssembly逆アセンブル解析により、暗号照合ブロックの呼び出しチェーン全体の無分岐性および本番復号・解錠・鍵共有での定数時間比較保持を確認しました。"
+    echo "上の表の対象は、コールグラフ全体に浮動小数点の命令と型 (f32 / f64) が無いことも確認しました。"
   } >> "${GITHUB_STEP_SUMMARY}"
 fi
 
 echo ""
-echo "==> [SUCCESS] All target Wasm binaries verified branch-free for constant-time operations."
+echo "==> [SUCCESS] All target Wasm binaries passed constant-time and floating-point inspection."
