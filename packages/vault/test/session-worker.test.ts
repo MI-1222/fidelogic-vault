@@ -3,6 +3,7 @@
  *
  * 状態は `running` (要求を受け付ける)、`locking` (施錠の応答待ち)、`closed` (施錠の処理の後)、
  * `crashed` (Worker の故障の後) の 4 つで、状態と出来事の組を 1 件ずつ確かめる。
+ * Vault の作成は、セッションを返さない使い捨ての Worker として別に確かめる。
  */
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, mock, test } from "node:test";
@@ -49,25 +50,48 @@ async function startSession(lockTimeoutMs?: number) {
 
 type StateName = "running" | "locking" | "closed" | "crashed";
 
+/** 追加した操作の呼び出し。 */
+const OPERATIONS = {
+  listEntries: (session: SessionWorker) => session.listEntries(),
+  upsertEntry: (session: SessionWorker) =>
+    session.upsertEntry(Uint8Array.of(9), Uint8Array.of(11, 22, 33), 7n),
+  deleteEntry: (session: SessionWorker) => session.deleteEntry(Uint8Array.of(9)),
+  seal: (session: SessionWorker) => session.seal(5n),
+};
+
+type OperationName = keyof typeof OPERATIONS;
+
+const OPERATION_NAMES = Object.keys(OPERATIONS) as OperationName[];
+
+/** 状態を作る前に送り、応答を待たせる要求。 */
+const PENDING = {
+  unlockPassword: (session: SessionWorker) => session.unlockPassword(Uint8Array.of(1, 2, 3)),
+  ...OPERATIONS,
+};
+
+type PendingName = keyof typeof PENDING;
+
+const PENDING_NAMES = Object.keys(PENDING) as PendingName[];
+
 interface Fixture {
   readonly port: FakeWorkerPort;
   readonly session: SessionWorker;
-  /** 状態を作る前に送り、応答していない解錠の要求。 */
+  /** 状態を作る前に送り、応答していない要求。 */
   readonly pending: { outcome: string };
   /** `lock` の結果。呼んでいない場合は `undefined`。 */
   readonly lock: { outcome: string } | undefined;
 }
 
-/** 指定の状態を作る。どの状態でも、先に 1 件の解錠の要求を送っておく。 */
-async function enter(state: StateName): Promise<Fixture> {
+/** 指定の状態を作る。どの状態でも、先に `op` の要求を 1 件送っておく。 */
+async function enter(state: StateName, op: PendingName = "unlockPassword"): Promise<Fixture> {
   const { port, session } = await startSession();
-  const pending = observe(session.unlockPassword(Uint8Array.of(1, 2, 3)));
+  const pending = observe(PENDING[op](session));
   let lock: { outcome: string } | undefined;
   if (state === "locking" || state === "closed") {
     lock = observe(session.lock());
   }
   if (state === "closed") {
-    port.reply("unlockPassword", 0);
+    port.reply(op, 0);
     port.reply("shutdown", 0);
   }
   if (state === "crashed") {
@@ -88,10 +112,10 @@ type EventName =
   | "unknownId"
   | "timeout";
 
-const EVENTS: Record<EventName, (port: FakeWorkerPort) => void> = {
-  reply: (port) => port.reply("unlockPassword", 4),
-  allocationFailed: (port) =>
-    port.emit({ type: "allocationFailed", id: port.idOf("unlockPassword") }),
+/** 出来事を起こす。`op` は応答を待たせている要求である。 */
+const EVENTS: Record<EventName, (port: FakeWorkerPort, op: PendingName) => void> = {
+  reply: (port, op) => port.reply(op, 4),
+  allocationFailed: (port, op) => port.emit({ type: "allocationFailed", id: port.idOf(op) }),
   shutdownConfirmed: (port) => port.reply("shutdown", 0),
   shutdownRejected: (port) => port.reply("shutdown", 5),
   fatal: (port) => port.emit({ type: "fatal" }),
@@ -163,27 +187,30 @@ describe("SessionWorker の状態と出来事", () => {
   beforeEach(() => mock.timers.enable({ apis: ["setTimeout"] }));
   afterEach(() => mock.timers.reset());
 
-  for (const expected of CELLS) {
-    test(`${expected.state} の ${expected.event} の後は ${expected.next}`, async () => {
-      const fixture = await enter(expected.state);
+  for (const op of PENDING_NAMES) {
+    for (const expected of CELLS) {
+      const label = `${op} を待つ ${expected.state} の ${expected.event} の後は ${expected.next}`;
+      test(label, async () => {
+        const fixture = await enter(expected.state, op);
 
-      EVENTS[expected.event](fixture.port);
-      await settle();
+        EVENTS[expected.event](fixture.port, op);
+        await settle();
 
-      assert.equal(fixture.pending.outcome, expected.pending);
-      assert.equal(fixture.lock?.outcome, expected.lock);
-      const ended = expected.next === "closed" || expected.next === "crashed";
-      assert.equal(fixture.port.terminations, ended ? 1 : 0);
+        assert.equal(fixture.pending.outcome, expected.pending);
+        assert.equal(fixture.lock?.outcome, expected.lock);
+        const ended = expected.next === "closed" || expected.next === "crashed";
+        assert.equal(fixture.port.terminations, ended ? 1 : 0);
 
-      // 次の要求の扱いで、遷移先の状態を確かめる。
-      const sentBefore = fixture.port.sent.length;
-      const probe = observe(fixture.session.open(Uint8Array.of(1)));
-      await settle();
-      const accepted = expected.next === "running";
-      assert.equal(fixture.port.sent.length, sentBefore + (accepted ? 1 : 0));
-      const rejection = expected.next === "crashed" ? "crashed" : "closed";
-      assert.equal(probe.outcome, accepted ? "pending" : rejection);
-    });
+        // 次の要求の扱いで、遷移先の状態を確かめる。
+        const sentBefore = fixture.port.sent.length;
+        const probe = observe(fixture.session.open(Uint8Array.of(1)));
+        await settle();
+        const accepted = expected.next === "running";
+        assert.equal(fixture.port.sent.length, sentBefore + (accepted ? 1 : 0));
+        const rejection = expected.next === "crashed" ? "crashed" : "closed";
+        assert.equal(probe.outcome, accepted ? "pending" : rejection);
+      });
+    }
   }
 
   for (const state of ["running", "locking", "closed", "crashed"] as const) {
@@ -567,10 +594,377 @@ describe("SessionWorker の受け渡し", () => {
   test("対応する要求の無い値は消去する", async () => {
     const { port } = await startSession();
     const output = Uint8Array.of(5, 6);
+    const recoveryCode = Uint8Array.of(7, 8);
 
-    port.emit({ type: "reply", id: 9_999, status: 0, output: output.buffer });
+    port.emit({
+      type: "reply",
+      id: 9_999,
+      status: 0,
+      output: output.buffer,
+      recoveryCode: recoveryCode.buffer,
+    });
 
     assert.deepEqual([...output], [0, 0]);
+    assert.deepEqual([...recoveryCode], [0, 0]);
+  });
+
+  for (const state of ["closed", "crashed"] as const) {
+    test(`${state} に遅れて届いたリカバリーコードは消去する`, async () => {
+      const { port } = await enter(state);
+      const recoveryCode = Uint8Array.of(7, 8);
+
+      port.emit({ type: "reply", id: 2, status: 0, recoveryCode: recoveryCode.buffer });
+
+      assert.deepEqual([...recoveryCode], [0, 0]);
+    });
+  }
+});
+
+describe("SessionWorker の追加の操作", () => {
+  for (const state of ["locking", "closed", "crashed"] as const) {
+    for (const op of OPERATION_NAMES) {
+      test(`${state} の ${op} は拒否し、何も送信しない`, async () => {
+        const { port, session } = await enter(state);
+        const sentBefore = port.sent.length;
+
+        const result = OPERATIONS[op](session);
+
+        // 送信した場合は応答が無く終わらないため、待つ前に調べる。
+        assert.equal(port.sent.length, sentBefore);
+        await assert.rejects(result, rejectsWith(state === "crashed" ? "crashed" : "closed"));
+        if (state === "locking") {
+          port.reply("shutdown", 0);
+        }
+      });
+    }
+
+    test(`${state} で拒否した追加は、秘密を消去する`, async () => {
+      const { port, session } = await enter(state);
+      const fields = Uint8Array.of(11, 22, 33);
+      const sentBefore = port.sent.length;
+
+      const result = session.upsertEntry(Uint8Array.of(9), fields, 7n);
+
+      assert.equal(port.sent.length, sentBefore);
+      assert.deepEqual([...fields], [0, 0, 0]);
+      await assert.rejects(result);
+      if (state === "locking") {
+        port.reply("shutdown", 0);
+      }
+    });
+  }
+
+  for (const op of OPERATION_NAMES) {
+    test(`running の ${op} の失敗は、状態コードだけを返す`, async () => {
+      const { port, session } = await startSession();
+
+      const result = OPERATIONS[op](session);
+      port.reply(op, 5);
+
+      assert.deepEqual(await result, op === "deleteEntry" ? 5 : { status: 5 });
+    });
+
+    test(`${op} の確保の失敗は allocationFailed で、次の要求を受け付ける`, async () => {
+      const { port, session } = await startSession();
+
+      const result = OPERATIONS[op](session);
+      port.emit({ type: "allocationFailed", id: port.idOf(op) });
+
+      await assert.rejects(result, rejectsWith("allocationFailed"));
+      const next = session.deleteEntry(Uint8Array.of(1));
+      port.reply("deleteEntry", 0);
+      assert.equal(await next, 0);
+    });
+  }
+
+  test("送信に失敗した追加は、識別子とフィールドの複製を消去し、Worker を停止する", async () => {
+    const { port, session } = await startSession();
+    let unsent: ArrayBuffer[] = [];
+    port.postMessage = (_message, transfer) => {
+      unsent = [...transfer];
+      throw new Error("送信の失敗");
+    };
+    const fields = Uint8Array.of(11, 22, 33);
+
+    const result = session.upsertEntry(Uint8Array.of(9, 8), fields, 7n);
+
+    await assert.rejects(result, rejectsWith("crashed"));
+    assert.deepEqual(
+      unsent.map((buffer) => [...new Uint8Array(buffer)]),
+      [
+        [0, 0],
+        [0, 0, 0],
+      ],
+    );
+    assert.deepEqual([...fields], [0, 0, 0]);
+    assert.equal(port.terminations, 1);
+  });
+
+  test("一覧は引数の無い要求を送り、値を返す", async () => {
+    const { port, session } = await startSession();
+
+    const result = session.listEntries();
+    assert.deepEqual(Object.keys(port.sent.at(-1) ?? {}).sort(), ["id", "op"]);
+    port.reply("listEntries", 0, Uint8Array.of(0, 0, 0, 0).buffer);
+
+    assert.deepEqual(await result, { status: 0, list: Uint8Array.of(0, 0, 0, 0) });
+  });
+
+  test("追加はフィールドを転送し、呼び出し元の配列をゼロで上書きする", async () => {
+    const { port, session } = await startSession();
+    const entryId = Uint8Array.of(9, 8);
+    const fields = Uint8Array.of(11, 22, 33);
+
+    const result = session.upsertEntry(entryId, fields, 7n);
+
+    assert.deepEqual([...fields], [0, 0, 0]);
+    assert.deepEqual([...entryId], [9, 8]);
+    assert.deepEqual(
+      port.transferred.slice(-2).map((buffer) => buffer.byteLength),
+      [0, 0],
+    );
+    const sent = port.sent.at(-1);
+    assert.deepEqual([...new Uint8Array(sent?.["entryId"] as ArrayBuffer)], [9, 8]);
+    assert.deepEqual([...new Uint8Array(sent?.["secret"] as ArrayBuffer)], [11, 22, 33]);
+    assert.equal(sent?.["now"], 7n);
+    port.reply("upsertEntry", 0, Uint8Array.of(1, 2).buffer);
+    assert.deepEqual(await result, { status: 0, entryId: Uint8Array.of(1, 2) });
+  });
+
+  test("追加の部分ビューは、ビューの範囲だけを渡して消去する", async () => {
+    const { port, session } = await startSession();
+    // 識別子とフィールドが、同じ領域の別の範囲を指す。
+    const whole = Uint8Array.of(1, 2, 3, 4, 5, 6);
+
+    void session.upsertEntry(whole.subarray(0, 2), whole.subarray(2, 4), 7n);
+
+    const sent = port.sent.at(-1);
+    assert.deepEqual([...new Uint8Array(sent?.["entryId"] as ArrayBuffer)], [1, 2]);
+    assert.deepEqual([...new Uint8Array(sent?.["secret"] as ArrayBuffer)], [3, 4]);
+    assert.deepEqual([...whole], [1, 2, 0, 0, 5, 6]);
+  });
+
+  test("識別子がフィールドと重なる場合も、消去の前の内容を渡す", async () => {
+    const { port, session } = await startSession();
+    const whole = Uint8Array.of(1, 2, 3);
+
+    void session.upsertEntry(whole, whole, 7n);
+
+    assert.deepEqual([...new Uint8Array(port.sent.at(-1)?.["entryId"] as ArrayBuffer)], [1, 2, 3]);
+  });
+
+  test("削除は識別子の範囲だけを渡し、状態コードを返す", async () => {
+    const { port, session } = await startSession();
+    const entryId = Uint8Array.of(1, 9, 8, 2).subarray(1, 3);
+
+    const result = session.deleteEntry(entryId);
+
+    assert.deepEqual([...new Uint8Array(port.sent.at(-1)?.["entryId"] as ArrayBuffer)], [9, 8]);
+    assert.deepEqual([...entryId], [9, 8]);
+    port.reply("deleteEntry", 0);
+    assert.equal(await result, 0);
+  });
+
+  test("保存は世代を渡し、Vault を返す", async () => {
+    const { port, session } = await startSession();
+
+    const result = session.seal(5n);
+    assert.equal(port.sent.at(-1)?.["expectedEpoch"], 5n);
+    port.reply("seal", 0, Uint8Array.of(70, 86).buffer);
+
+    assert.deepEqual(await result, { status: 0, vault: Uint8Array.of(70, 86) });
+  });
+
+  for (const value of [0n, 2n ** 64n - 1n]) {
+    test(`現在時刻と世代の ${value} を受け付ける`, async () => {
+      const { port, session } = await startSession();
+
+      void session.upsertEntry(new Uint8Array(0), Uint8Array.of(1), value);
+      void session.seal(value);
+
+      const [upsert, seal] = port.sent.slice(-2);
+      assert.equal(upsert?.["now"], value);
+      assert.equal(seal?.["expectedEpoch"], value);
+    });
+  }
+
+  for (const [label, value] of [
+    ["負の値", -1n],
+    ["上限の超過", 2n ** 64n],
+    // 下位 64 ビットが 1 になり、そのまま渡すと世代 1 として照合される。
+    ["下位ビットが一致する超過", 2n ** 64n + 1n],
+    ["number", 1 as unknown as bigint],
+  ] as const) {
+    test(`現在時刻と世代の${label}は RangeError で、何も送信せず、秘密を消去する`, async () => {
+      const { port, session } = await startSession();
+      const sentBefore = port.sent.length;
+      const fields = Uint8Array.of(11, 22, 33);
+
+      const upsert = session.upsertEntry(Uint8Array.of(9), fields, value);
+      const seal = session.seal(value);
+
+      // 送信した場合は応答が無く終わらないため、待つ前に調べる。
+      assert.equal(port.sent.length, sentBefore);
+      assert.deepEqual([...fields], [0, 0, 0]);
+      await assert.rejects(upsert, RangeError);
+      await assert.rejects(seal, RangeError);
+      assert.equal(port.terminations, 0);
+    });
+  }
+});
+
+describe("SessionWorker の Vault の作成", () => {
+  /** 作成を始め、初期化の応答まで進める。 */
+  async function startCreate(password = Uint8Array.of(11, 22, 33)) {
+    const port = createFakeWorkerPort();
+    const options = { module: EMPTY_MODULE, createWorker: () => port };
+    const result = SessionWorker.createVault(options, password);
+    const state = observe(result);
+    port.reply("init", 0);
+    await settle();
+    return { port, result, state, password };
+  }
+
+  const vault = () => Uint8Array.of(70, 86).buffer;
+  const code = () => Uint8Array.of(65, 66).buffer;
+
+  test("パスワードは呼び出しの中で消去し、初期化の後に転送する", async () => {
+    const port = createFakeWorkerPort();
+    const password = Uint8Array.of(11, 22, 33);
+
+    void SessionWorker.createVault(
+      { module: EMPTY_MODULE, createWorker: () => port },
+      password,
+    );
+
+    assert.deepEqual([...password], [0, 0, 0]);
+    assert.deepEqual(port.sent.map((message) => message.op), ["init"]);
+    port.reply("init", 0);
+    await settle();
+    const sent = port.sent.at(-1);
+    assert.equal(sent?.op, "createVault");
+    assert.deepEqual([...new Uint8Array(sent?.["secret"] as ArrayBuffer)], [11, 22, 33]);
+    assert.equal(port.transferred.at(-1)?.byteLength, 0);
+    port.reply("createVault", 0, vault(), code());
+  });
+
+  test("部分ビューのパスワードは、ビューの範囲だけを渡して消去する", async () => {
+    const whole = Uint8Array.of(1, 2, 3, 4);
+
+    const { port } = await startCreate(whole.subarray(1, 3));
+
+    assert.deepEqual([...new Uint8Array(port.sent.at(-1)?.["secret"] as ArrayBuffer)], [2, 3]);
+    assert.deepEqual([...whole], [1, 0, 0, 4]);
+    port.reply("createVault", 0, vault(), code());
+  });
+
+  test("成功は Vault とリカバリーコードを返し、Worker を 1 回停止する", async () => {
+    const { port, result } = await startCreate();
+    assert.equal(port.terminations, 0);
+
+    port.reply("createVault", 0, vault(), code());
+
+    assert.deepEqual(await result, {
+      status: 0,
+      vault: new Uint8Array(vault()),
+      recoveryCode: new Uint8Array(code()),
+    });
+    assert.equal(port.terminations, 1);
+  });
+
+  test("失敗の状態コードは、値を付けずに返し、Worker を停止する", async () => {
+    const { port, result } = await startCreate();
+
+    port.reply("createVault", 2);
+
+    assert.deepEqual(await result, { status: 2 });
+    assert.equal(port.terminations, 1);
+  });
+
+  for (const [label, expected, act] of [
+    [
+      "確保の失敗",
+      "allocationFailed",
+      (port: FakeWorkerPort) =>
+        port.emit({ type: "allocationFailed", id: port.idOf("createVault") }),
+    ],
+    ["fatal の通知", "crashed", (port: FakeWorkerPort) => port.emit({ type: "fatal" })],
+    ["Worker の例外", "crashed", (port: FakeWorkerPort) => port.fail()],
+    ["不正な通知", "crashed", (port: FakeWorkerPort) => port.emit(null)],
+  ] as const) {
+    test(`作成中の${label}は ${expected} で、Worker を 1 回停止する`, async () => {
+      const { port, result } = await startCreate();
+
+      act(port);
+
+      await assert.rejects(result, rejectsWith(expected));
+      assert.equal(port.terminations, 1);
+    });
+  }
+
+  test("停止の後に届いた値は消去する", async () => {
+    const { port, result } = await startCreate();
+    port.reply("createVault", 2);
+    await result;
+    const output = Uint8Array.of(5, 6);
+    const recoveryCode = Uint8Array.of(7, 8);
+
+    port.emit({
+      type: "reply",
+      id: 2,
+      status: 0,
+      output: output.buffer,
+      recoveryCode: recoveryCode.buffer,
+    });
+
+    assert.deepEqual([...output, ...recoveryCode], [0, 0, 0, 0]);
+  });
+
+  test("送信に失敗した秘密は消去し、Worker を停止する", async () => {
+    const port = createFakeWorkerPort();
+    const result = SessionWorker.createVault(
+      { module: EMPTY_MODULE, createWorker: () => port },
+      Uint8Array.of(11, 22, 33),
+    );
+    let unsent: ArrayBuffer | undefined;
+    port.reply("init", 0);
+    port.postMessage = (_message, transfer) => {
+      unsent = transfer[0];
+      throw new Error("送信の失敗");
+    };
+
+    await assert.rejects(result, rejectsWith("crashed"));
+
+    assert.ok(unsent);
+    assert.deepEqual([...new Uint8Array(unsent)], [0, 0, 0]);
+    assert.equal(port.terminations, 1);
+  });
+
+  test("開始の失敗は startFailed で、パスワードと複製を消去する", async (context) => {
+    const fills = context.mock.method(Uint8Array.prototype, "fill");
+    const port = createFakeWorkerPort();
+    const password = Uint8Array.of(11, 22, 33);
+
+    const result = SessionWorker.createVault(
+      { module: EMPTY_MODULE, createWorker: () => port },
+      password,
+    );
+    port.reply("init", 3);
+
+    await assert.rejects(result, rejectsWith("startFailed"));
+    assert.equal(port.terminations, 1);
+    assert.deepEqual([...password], [0, 0, 0]);
+    const wiped = new Set(
+      fills.mock.calls
+        .map((call) => call.this as Uint8Array)
+        .filter((view) => view.length === 3)
+        .map((view) => view.buffer),
+    );
+    // 呼び出し元の配列と、送信前の複製の 2 つである。
+    assert.equal(wiped.size, 2);
+    for (const buffer of wiped) {
+      assert.deepEqual([...new Uint8Array(buffer)], [0, 0, 0]);
+    }
   });
 });
 

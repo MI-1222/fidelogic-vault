@@ -11,8 +11,13 @@ import { type Instantiate, serveSession } from "../src/serve.ts";
 import {
   createFakeEndpoint,
   createFakeSessionModule,
+  FAKE_ENTRY_ID,
   FAKE_HANDLE,
+  FAKE_LIST,
+  FAKE_RECOVERY_CODE,
+  FAKE_SEALED,
   FAKE_SECRET,
+  FAKE_VAULT,
   type FakeEndpoint,
   type FakeSessionModule,
 } from "./support/ports.ts";
@@ -20,6 +25,15 @@ import {
 const EMPTY_MODULE = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
 const FATAL = { type: "fatal" };
 const reply = (id: number, status: number) => ({ type: "reply", id, status });
+/** 値を持つ成功の応答。 */
+const outputReply = (id: number, output: Uint8Array) => ({
+  ...reply(id, 0),
+  output: output.slice().buffer,
+});
+const createdReply = (id: number) => ({
+  ...outputReply(id, FAKE_VAULT),
+  recoveryCode: FAKE_RECOVERY_CODE.slice().buffer,
+});
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -39,6 +53,16 @@ function request(op: OpName, id: number): SessionRequest {
       return { id, op, secret: bytes(11, 22, 33) };
     case "getSecretField":
       return { id, op, entryId: bytes(9, 8), field: 3 };
+    case "createVault":
+      return { id, op, secret: bytes(11, 22, 33) };
+    case "listEntries":
+      return { id, op };
+    case "upsertEntry":
+      return { id, op, entryId: bytes(9, 8), secret: bytes(11, 22, 33), now: 7n };
+    case "deleteEntry":
+      return { id, op, entryId: bytes(9, 8) };
+    case "seal":
+      return { id, op, expectedEpoch: 5n };
     case "shutdown":
       return { id, op };
   }
@@ -108,6 +132,11 @@ const ALL_OPS = [
   "unlockPassword",
   "unlockRecoveryCode",
   "getSecretField",
+  "createVault",
+  "listEntries",
+  "upsertEntry",
+  "deleteEntry",
+  "seal",
   "shutdown",
   "failure",
 ] as const;
@@ -129,6 +158,11 @@ const CELLS: Cell[] = [
     [{ ...reply(5, 0), output: FAKE_SECRET.slice().buffer }],
     [["getSecretField", 0, 3]],
   ),
+  cell("ready", "createVault", [createdReply(5)], [["create"]]),
+  cell("ready", "listEntries", [outputReply(5, FAKE_LIST)], [["list", 0]]),
+  cell("ready", "upsertEntry", [outputReply(5, FAKE_ENTRY_ID)], [["upsert", 0]]),
+  cell("ready", "deleteEntry", [reply(5, 0)], [["delete", 0]]),
+  cell("ready", "seal", [outputReply(5, FAKE_SEALED)], [["seal", 0]]),
   cell("ready", "shutdown", [reply(5, 0)]),
   cell("ready", "failure", [FATAL]),
 
@@ -143,6 +177,12 @@ const CELLS: Cell[] = [
     [{ ...reply(5, 0), output: FAKE_SECRET.slice().buffer }],
     [["getSecretField", FAKE_HANDLE, 3]],
   ),
+  // 作成はセッションを持たない Worker で行う。
+  cell("opened", "createVault", [reply(5, 5)]),
+  cell("opened", "listEntries", [outputReply(5, FAKE_LIST)], [["list", FAKE_HANDLE]]),
+  cell("opened", "upsertEntry", [outputReply(5, FAKE_ENTRY_ID)], [["upsert", FAKE_HANDLE]]),
+  cell("opened", "deleteEntry", [reply(5, 0)], [["delete", FAKE_HANDLE]]),
+  cell("opened", "seal", [outputReply(5, FAKE_SEALED)], [["seal", FAKE_HANDLE]]),
   cell(
     "opened",
     "shutdown",
@@ -437,4 +477,199 @@ describe("serveSession の受け渡し", () => {
     assert.ok(unsent);
     assert.deepEqual([...new Uint8Array(unsent)], [0, 0, 0, 0]);
   });
+});
+
+/** 追加した操作。`state` は成功する状態、`exportName` は模擬モジュールの状態コードの名前。 */
+const OPERATIONS = [
+  { op: "createVault", state: "ready", exportName: "create", outputs: 2 },
+  { op: "listEntries", state: "opened", exportName: "list", outputs: 1 },
+  { op: "upsertEntry", state: "opened", exportName: "upsert", outputs: 1 },
+  { op: "deleteEntry", state: "opened", exportName: "delete", outputs: 0 },
+  { op: "seal", state: "opened", exportName: "seal", outputs: 1 },
+] as const;
+
+const EXPORTS = {
+  createVault: "fidelogic_wasm_vault_create",
+  listEntries: "fidelogic_wasm_vault_list_entries",
+  upsertEntry: "fidelogic_wasm_vault_upsert_entry",
+  deleteEntry: "fidelogic_wasm_vault_delete_entry",
+  seal: "fidelogic_wasm_vault_seal",
+} as const;
+
+/** 要求の秘密がゼロで上書きされていることを確かめる。 */
+function assertSecretWiped(message: SessionRequest): void {
+  if ("secret" in message) {
+    assert.deepEqual([...new Uint8Array(message.secret)], [0, 0, 0]);
+  }
+}
+
+describe("serveSession の追加の操作", () => {
+  for (const { op, state, exportName, outputs } of OPERATIONS) {
+    test(`${op} の失敗は、値を付けずに状態コードを返す`, async () => {
+      const { endpoint, module } = await enter(state);
+      module.statuses.set(exportName, 2);
+
+      endpoint.deliver(request(op, 5));
+
+      assert.deepEqual(endpoint.posted, [reply(5, 2)]);
+      assert.equal(endpoint.transferred.length, 0);
+      assert.equal(module.live.size, 0);
+    });
+
+    test(`${op} の値は転送し、Worker 側の領域は切り離される`, async () => {
+      const { endpoint, module } = await enter(state);
+
+      endpoint.deliver(request(op, 5));
+
+      assert.equal((endpoint.posted[0] as { status?: number }).status, 0);
+      assert.deepEqual(
+        endpoint.transferred.map((buffer) => buffer.byteLength),
+        Array(outputs).fill(0),
+      );
+      assert.equal(module.live.size, 0);
+    });
+
+    test(`${op} の確保の失敗は allocationFailed になり、次の要求を受け付ける`, async () => {
+      const { endpoint, module } = await enter(state);
+      const alloc = module.fidelogic_wasm_alloc;
+      module.fidelogic_wasm_alloc = () => 0;
+      const message = request(op, 5);
+      endpoint.deliver(message);
+      module.fidelogic_wasm_alloc = alloc;
+
+      endpoint.deliver(request(op, 6));
+
+      assert.deepEqual(endpoint.posted[0], { type: "allocationFailed", id: 5 });
+      assert.equal((endpoint.posted[1] as { status: number }).status, 0);
+      assert.deepEqual(module.calls.map(([name]) => name), [exportName]);
+      assertSecretWiped(message);
+    });
+
+    test(`${op} のトラップは fatal を 1 回だけ通知し、秘密を消去する`, async () => {
+      const { endpoint, module } = await enter(state);
+      module[EXPORTS[op]] = () => {
+        throw new WebAssembly.RuntimeError("canary-trap");
+      };
+      const first = request(op, 5);
+      const second = request(op, 6);
+
+      endpoint.deliver(first);
+      endpoint.deliver(second);
+
+      assert.deepEqual(endpoint.posted, [FATAL]);
+      assertSecretWiped(first);
+      assertSecretWiped(second);
+    });
+  }
+
+  /** 値を返す操作。 */
+  const READING = [
+    ...OPERATIONS.filter((entry) => entry.outputs > 0),
+    { op: "getSecretField", state: "opened", outputs: 1 } as const,
+  ];
+
+  for (const { op, state, outputs } of READING) {
+    test(`${op} の後の解放の拒否は、値を渡さず、複製を消去する`, async (context) => {
+      const { endpoint, module } = await enter(state);
+      module.fidelogic_wasm_dealloc = () => 1;
+      const copies = context.mock.method(Uint8Array.prototype, "slice");
+
+      endpoint.deliver(request(op, 5));
+
+      assert.deepEqual(endpoint.posted, [FATAL]);
+      assert.equal(endpoint.transferred.length, 0);
+      assert.equal(copies.mock.callCount(), outputs);
+      for (const call of copies.mock.calls) {
+        const copy = call.result as Uint8Array;
+        assert.deepEqual([...copy], Array(copy.length).fill(0));
+      }
+    });
+
+    test(`${op} の値の送信の失敗は、値を消去して fatal の通知を試みる`, async () => {
+      const { endpoint } = await enter(state);
+      const attempts: unknown[] = [];
+      const unsent: ArrayBuffer[] = [];
+      endpoint.postMessage = (message, transfer) => {
+        attempts.push(message);
+        unsent.push(...transfer);
+        throw new Error("送信の失敗");
+      };
+
+      assert.doesNotThrow(() => endpoint.deliver(request(op, 5)));
+
+      assert.deepEqual(attempts.at(-1), FATAL);
+      assert.equal(unsent.length, outputs);
+      for (const buffer of unsent) {
+        const view = new Uint8Array(buffer);
+        assert.ok(view.length > 0);
+        assert.deepEqual([...view], Array(view.length).fill(0));
+      }
+    });
+  }
+
+  test("2 つ目の値の読み出しに失敗した場合は、1 つ目の複製を消去する", async (context) => {
+    const { endpoint, module } = await enter("ready");
+    const create = module.fidelogic_wasm_vault_create;
+    module.fidelogic_wasm_vault_create = (ptr, len, vaultOut, codeOut) => {
+      const status = create(ptr, len, vaultOut, codeOut);
+      // 2 つ目の出力を、線形メモリの範囲外にする。
+      new DataView(module.memory.buffer, codeOut, 8).setUint32(0, 0x7fff_0000, true);
+      return status;
+    };
+    const copies = context.mock.method(Uint8Array.prototype, "slice");
+
+    endpoint.deliver(request("createVault", 5));
+
+    assert.deepEqual(endpoint.posted, [FATAL]);
+    const first = copies.mock.calls[0]?.result as Uint8Array;
+    assert.equal(first.length, FAKE_VAULT.length);
+    assert.deepEqual([...first], Array(first.length).fill(0));
+  });
+
+  for (const [op, inputs] of [
+    ["createVault", [[11, 22, 33]]],
+    ["upsertEntry", [[9, 8], [11, 22, 33]]],
+    ["deleteEntry", [[9, 8]]],
+  ] as const) {
+    test(`${op} の入力をそのまま線形メモリへ渡し、解放する`, async () => {
+      const { endpoint, module } = await enter(op === "createVault" ? "ready" : "opened");
+
+      endpoint.deliver(request(op, 5));
+
+      assert.deepEqual(module.inputs, inputs);
+      assert.equal(module.live.size, 0);
+    });
+  }
+
+  test("追加の要求は、長さ 0 の識別子をそのまま渡す", async () => {
+    const { endpoint, module } = await enter("opened");
+
+    endpoint.deliver({
+      id: 5,
+      op: "upsertEntry",
+      entryId: new ArrayBuffer(0),
+      secret: bytes(11),
+      now: 7n,
+    });
+
+    assert.deepEqual(module.inputs, [[], [11]]);
+    assert.deepEqual(endpoint.posted, [outputReply(5, FAKE_ENTRY_ID)]);
+  });
+
+  for (const value of [0n, 2n ** 63n + 1n, 2n ** 64n - 1n]) {
+    test(`現在時刻と世代の ${value} を、そのままモジュールへ渡す`, async () => {
+      const { endpoint, module } = await enter("opened");
+
+      endpoint.deliver({
+        id: 5,
+        op: "upsertEntry",
+        entryId: bytes(9),
+        secret: bytes(11),
+        now: value,
+      });
+      endpoint.deliver({ id: 6, op: "seal", expectedEpoch: value });
+
+      assert.deepEqual(module.wide, [value, value]);
+    });
+  }
 });

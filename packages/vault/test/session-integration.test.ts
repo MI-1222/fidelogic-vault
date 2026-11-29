@@ -15,6 +15,8 @@ import { instantiateVault, WASM_URL } from "./support/wasm.ts";
 const SUCCESS = 0;
 const INVALID_PARAMETER = 2;
 const AUTHENTICATION_FAILED = 4;
+const INVALID_STATE = 5;
+const ROLLBACK_DETECTED = 6;
 const FIELD_PASSWORD = 3;
 const FIELD_NOTES = 6;
 
@@ -96,6 +98,33 @@ async function createSeed(): Promise<Seed> {
   return { vault, recoveryCode: created.code, entryId };
 }
 
+/** `(tag u8 | len (LEB128) | value)` の列を作る。値は 127 バイトまでとする。 */
+function encodeFields(fields: ReadonlyArray<readonly [tag: number, value: string]>): Uint8Array {
+  return Uint8Array.from(
+    fields.flatMap(([tag, value]) => {
+      const encoded = encoder.encode(value);
+      assert.ok(encoded.length < 128);
+      return [tag, encoded.length, ...encoded];
+    }),
+  );
+}
+
+/** 一覧の件数と、各エントリの識別子を読み出す。 */
+function listedIds(list: Uint8Array | undefined): number[][] {
+  assert.ok(list);
+  const view = new DataView(list.buffer, list.byteOffset, list.byteLength);
+  const count = view.getUint32(0);
+  const ids: number[][] = [];
+  let offset = 4;
+  for (let index = 0; index < count; index += 1) {
+    ids.push([...list.subarray(offset, offset + 16)]);
+    // 識別子 (16)、フラグ (1)、本体の長さ (4)、本体の順に並ぶ。
+    offset += 21 + view.getUint32(offset + 17);
+  }
+  assert.equal(offset, list.length);
+  return ids;
+}
+
 const rejectsWith = (code: SessionWorkerErrorCode) => (error: unknown) =>
   error instanceof SessionWorkerError && error.code === code;
 
@@ -139,6 +168,124 @@ describe("Worker を介したセッション", { timeout: 60_000 }, () => {
   }
 
   const password = () => encoder.encode(MASTER_PASSWORD);
+  const decode = (value: Uint8Array | undefined) => new TextDecoder().decode(value);
+
+  /** 使い捨ての Worker で Vault を作る。 */
+  async function create(input: Uint8Array, fault?: ThreadFault) {
+    let port: ThreadPort | undefined;
+    const createWorker = () => {
+      port = createThreadPort(fault);
+      ports.push(port);
+      return port;
+    };
+    const result = SessionWorker.createVault({ module, createWorker }, input);
+    return { result, port: () => port };
+  }
+
+  test("作成、追加、更新、削除、保存、読み込み直しに成功", async () => {
+    const input = password();
+    const creation = await create(input);
+    const created = await creation.result;
+    assert.equal(created.status, SUCCESS);
+    assert.ok(created.vault && created.recoveryCode);
+    assert.deepEqual(input, new Uint8Array(input.length));
+    assert.equal(created.recoveryCode.length, 35);
+    await creation.port()?.exited;
+    assert.deepEqual(creation.port()?.sentByteLengths, [0]);
+
+    const { session, port } = await start();
+    assert.equal(await session.open(created.vault), SUCCESS);
+    assert.equal(await session.unlockPassword(password()), SUCCESS);
+    assert.deepEqual(listedIds((await session.listEntries()).list), []);
+
+    const fields = encodeFields([
+      [1, "title"],
+      [3, SECRET],
+    ]);
+    const added = await session.upsertEntry(new Uint8Array(0), fields, 1n);
+    assert.equal(added.status, SUCCESS);
+    assert.ok(added.entryId);
+    assert.equal(added.entryId.length, 16);
+    assert.deepEqual(fields, new Uint8Array(fields.length));
+    const other = await session.upsertEntry(new Uint8Array(0), encodeFields([[1, "other"]]), 2n);
+    assert.ok(other.entryId);
+    assert.deepEqual(listedIds((await session.listEntries()).list), [
+      [...added.entryId],
+      [...other.entryId],
+    ]);
+
+    const updated = await session.upsertEntry(added.entryId, encodeFields([[6, NOTES]]), 3n);
+    assert.deepEqual(updated, { status: SUCCESS, entryId: added.entryId });
+    assert.equal(decode((await session.getSecretField(added.entryId, FIELD_PASSWORD)).value), SECRET);
+    assert.equal(decode((await session.getSecretField(added.entryId, FIELD_NOTES)).value), NOTES);
+
+    assert.equal(await session.deleteEntry(other.entryId), SUCCESS);
+    assert.equal(await session.deleteEntry(other.entryId), INVALID_PARAMETER);
+    assert.deepEqual(listedIds((await session.listEntries()).list), [[...added.entryId]]);
+
+    assert.deepEqual(await session.seal(2n), { status: ROLLBACK_DETECTED });
+    const sealed = await session.seal(1n);
+    assert.equal(sealed.status, SUCCESS);
+    assert.ok(sealed.vault);
+    assert.deepEqual(await session.seal(1n), { status: ROLLBACK_DETECTED });
+    assert.equal((await session.seal(2n)).status, SUCCESS);
+    await session.lock();
+    await port.exited;
+    assert.deepEqual(
+      port.sentByteLengths,
+      port.sentByteLengths.map(() => 0),
+    );
+
+    const reopened = await start();
+    assert.equal(await reopened.session.open(sealed.vault), SUCCESS);
+    assert.equal(await reopened.session.unlockRecoveryCode(created.recoveryCode), SUCCESS);
+    const found = await reopened.session.getSecretField(added.entryId, FIELD_PASSWORD);
+    assert.equal(decode(found.value), SECRET);
+    assert.deepEqual(listedIds((await reopened.session.listEntries()).list), [[...added.entryId]]);
+    await reopened.session.lock();
+    await reopened.port.exited;
+  });
+
+  test("解錠していないセッションの一覧、変更、保存は InvalidState になる", async () => {
+    const { session, port } = await start();
+    assert.equal(await session.open(seed.vault), SUCCESS);
+
+    assert.deepEqual(await session.listEntries(), { status: INVALID_STATE });
+    const fields = encodeFields([[1, "title"]]);
+    assert.deepEqual(await session.upsertEntry(new Uint8Array(0), fields, 1n), {
+      status: INVALID_STATE,
+    });
+    assert.equal(await session.deleteEntry(seed.entryId), INVALID_STATE);
+    assert.deepEqual(await session.seal(2n), { status: INVALID_STATE });
+
+    await session.lock();
+    await port.exited;
+  });
+
+  test("空のパスワードでの作成は InvalidParameter で、Worker を停止する", async () => {
+    const creation = await create(new Uint8Array(0));
+
+    assert.deepEqual(await creation.result, { status: INVALID_PARAMETER });
+
+    await creation.port()?.exited;
+  });
+
+  test("作成中のトラップは crashed で、Worker を停止する", async () => {
+    const creation = await create(password(), "trap");
+
+    await assert.rejects(creation.result, rejectsWith("crashed"));
+
+    await creation.port()?.exited;
+  });
+
+  test("保存中のトラップは crashed になる", async () => {
+    const { session, port } = await start("trap");
+    assert.equal(await session.open(seed.vault), SUCCESS);
+
+    await assert.rejects(session.seal(2n), rejectsWith("crashed"));
+
+    await port.exited;
+  });
 
   test("読み込み、解錠、秘密の取得、施錠に成功", async () => {
     const { session, port } = await start();

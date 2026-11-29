@@ -61,6 +61,8 @@ Object.defineProperty(WebAssembly, "instantiate", {
     }
     if (fault !== undefined) {
       exports["fidelogic_wasm_vault_unlock_password"] = faults[fault];
+      exports["fidelogic_wasm_vault_create"] = faults[fault];
+      exports["fidelogic_wasm_vault_seal"] = faults[fault];
     }
     return { exports };
   },

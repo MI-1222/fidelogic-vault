@@ -20,7 +20,7 @@ export interface FakeWorkerPort extends WorkerPort {
   /** 最後に送った `op` の要求の `id`。 */
   idOf(op: string): number;
   /** 最後に送った `op` の要求に応答する。 */
-  reply(op: string, status: number, output?: ArrayBuffer): void;
+  reply(op: string, status: number, output?: ArrayBuffer, recoveryCode?: ArrayBuffer): void;
 }
 
 /** 実際の Worker と同じく、転送した領域を送信側から切り離す模擬の Worker を作る。 */
@@ -53,9 +53,14 @@ export function createFakeWorkerPort(): FakeWorkerPort {
       }
       return request.id;
     },
-    reply(op, status, output) {
-      const base = { type: "reply", id: port.idOf(op), status };
-      port.emit(output === undefined ? base : { ...base, output });
+    reply(op, status, output, recoveryCode) {
+      port.emit({
+        type: "reply",
+        id: port.idOf(op),
+        status,
+        ...(output === undefined ? {} : { output }),
+        ...(recoveryCode === undefined ? {} : { recoveryCode }),
+      });
     },
   };
   return port;
@@ -99,6 +104,16 @@ export function createFakeEndpoint(): FakeEndpoint {
 export const FAKE_SECRET = Uint8Array.of(0x70, 0x61, 0x73, 0x73);
 /** 模擬モジュールが発行するハンドル。 */
 export const FAKE_HANDLE = 256;
+/** 模擬モジュールの作成が返す Vault。 */
+export const FAKE_VAULT = Uint8Array.of(0x46, 0x56, 0x01);
+/** 模擬モジュールの作成が返すリカバリーコード。 */
+export const FAKE_RECOVERY_CODE = Uint8Array.of(0x41, 0x42, 0x43, 0x44, 0x45);
+/** 模擬モジュールが返す一覧。 */
+export const FAKE_LIST = Uint8Array.of(0, 0, 0, 1, 0x6c);
+/** 模擬モジュールの追加と更新が返す識別子。 */
+export const FAKE_ENTRY_ID = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
+/** 模擬モジュールの保存が返す Vault。 */
+export const FAKE_SEALED = Uint8Array.of(0x46, 0x56, 0x02);
 
 /** Vault のエクスポートを持つ模擬モジュール。 */
 export interface FakeSessionModule extends FakeModule, SessionExports {
@@ -108,6 +123,8 @@ export interface FakeSessionModule extends FakeModule, SessionExports {
   readonly inputs: number[][];
   /** エクスポートが返す状態コード。未指定は 0。 */
   readonly statuses: Map<string, number>;
+  /** 64 ビットの引数 (現在時刻と世代) の記録。 */
+  readonly wide: bigint[];
 }
 
 export function createFakeSessionModule(): FakeSessionModule {
@@ -119,12 +136,56 @@ export function createFakeSessionModule(): FakeSessionModule {
     inputs.push([...new Uint8Array(base.memory.buffer, ptr, len)]);
   };
   const status = (name: string) => statuses.get(name) ?? 0;
+  const wide: bigint[] = [];
+  /** 成功する場合に限り、出力を確保して出力引数へ書く。 */
+  const emit = (name: string, out: number, value: Uint8Array) => {
+    if (status(name) !== 0) {
+      return;
+    }
+    const ptr = base.fidelogic_wasm_alloc(value.length);
+    new Uint8Array(base.memory.buffer, ptr, value.length).set(value);
+    writeHostBuffer(base.memory, out, ptr, value.length);
+  };
 
   return {
     ...base,
     calls,
     inputs,
     statuses,
+    wide,
+    fidelogic_wasm_vault_create(ptr, len, vaultOut, codeOut) {
+      calls.push(["create"]);
+      read(ptr, len);
+      emit("create", vaultOut, FAKE_VAULT);
+      emit("create", codeOut, FAKE_RECOVERY_CODE);
+      return status("create");
+    },
+    fidelogic_wasm_vault_list_entries(handle, out) {
+      calls.push(["list", handle]);
+      emit("list", out, FAKE_LIST);
+      return status("list");
+    },
+    fidelogic_wasm_vault_upsert_entry(handle, idPtr, idLen, fieldsPtr, fieldsLen, now, idOut) {
+      calls.push(["upsert", handle]);
+      read(idPtr, idLen);
+      read(fieldsPtr, fieldsLen);
+      wide.push(now);
+      if (status("upsert") === 0) {
+        new Uint8Array(base.memory.buffer, idOut, FAKE_ENTRY_ID.length).set(FAKE_ENTRY_ID);
+      }
+      return status("upsert");
+    },
+    fidelogic_wasm_vault_delete_entry(handle, idPtr, idLen) {
+      calls.push(["delete", handle]);
+      read(idPtr, idLen);
+      return status("delete");
+    },
+    fidelogic_wasm_vault_seal(handle, expectedEpoch, out) {
+      calls.push(["seal", handle]);
+      wide.push(expectedEpoch);
+      emit("seal", out, FAKE_SEALED);
+      return status("seal");
+    },
     fidelogic_wasm_vault_open(ptr, len, handleOut) {
       calls.push(["open"]);
       read(ptr, len);
@@ -146,11 +207,7 @@ export function createFakeSessionModule(): FakeSessionModule {
     fidelogic_wasm_vault_get_secret_field(handle, idPtr, idLen, field, out) {
       calls.push(["getSecretField", handle, field]);
       read(idPtr, idLen);
-      if (status("getSecretField") === 0) {
-        const ptr = base.fidelogic_wasm_alloc(FAKE_SECRET.length);
-        new Uint8Array(base.memory.buffer, ptr, FAKE_SECRET.length).set(FAKE_SECRET);
-        writeHostBuffer(base.memory, out, ptr, FAKE_SECRET.length);
-      }
+      emit("getSecretField", out, FAKE_SECRET);
       return status("getSecretField");
     },
     fidelogic_wasm_vault_lock(handle) {

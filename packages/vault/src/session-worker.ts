@@ -4,16 +4,22 @@
  * 1 つの {@link SessionWorker} は 1 つの Worker を持ち、Worker を使い回さない。
  * 施錠するか Worker が故障すると、Worker を停止して終わる。続けて使う場合は、新しく開始する。
  * 停止した Worker の線形メモリは、後の Worker に引き継がれない。
+ * Vault の作成 ({@link SessionWorker.createVault}) は、専用の Worker を起動して停止する。
  *
  * Worker は UI の応答性と、線形メモリの寿命の分離のための仕組みである。
  * 同一オリジンで動く他のスクリプトからの保護にはならない。
  *
  * @example
  * ```ts
+ * const created = await SessionWorker.createVault({ module }, newPasswordBytes);
+ *
  * const session = await SessionWorker.start({ module });
  * try {
  *   await session.open(vaultBytes);
  *   const status = await session.unlockPassword(passwordBytes);
+ *   // `fields` は、変更するフィールドの列である。長さ 0 の識別子は追加を表す。
+ *   await session.upsertEntry(new Uint8Array(0), fields, now);
+ *   const sealed = await session.seal(storedEpoch);
  * } finally {
  *   await session.lock();
  * }
@@ -78,7 +84,50 @@ export interface SecretFieldReply {
   readonly value?: Uint8Array<ArrayBuffer>;
 }
 
+/** {@link SessionWorker.createVault} の指定。 */
+export type CreateVaultOptions = Pick<SessionWorkerOptions, "module" | "createWorker">;
+
+/** Vault の作成の結果。 */
+export interface CreateVaultReply {
+  /** Wasm の状態コード。成功は 0。 */
+  readonly status: number;
+  /** 成功した場合の Vault のバイト列。 */
+  readonly vault?: Uint8Array<ArrayBuffer>;
+  /** 成功した場合のリカバリーコード (ASCII の 35 文字)。秘密であり、呼び出し元が使った後に消去する。 */
+  readonly recoveryCode?: Uint8Array<ArrayBuffer>;
+}
+
+/** エントリの一覧の取得の結果。 */
+export interface EntryListReply {
+  /** Wasm の状態コード。成功は 0。 */
+  readonly status: number;
+  /**
+   * 成功した場合の一覧。整数はビッグエンディアンで、
+   * `count u32 | (entry_id (16) | flags u8 | body_len u32 | body) × count` である。
+   * タイトルなどの平文を含むため、呼び出し元が使った後に消去する。
+   */
+  readonly list?: Uint8Array<ArrayBuffer>;
+}
+
+/** エントリの追加と更新の結果。 */
+export interface UpsertEntryReply {
+  /** Wasm の状態コード。成功は 0。 */
+  readonly status: number;
+  /** 成功した場合の、対象のエントリの識別子 (16 バイト)。 */
+  readonly entryId?: Uint8Array<ArrayBuffer>;
+}
+
+/** 保存の結果。 */
+export interface SealReply {
+  /** Wasm の状態コード。成功は 0。 */
+  readonly status: number;
+  /** 成功した場合の、世代を進めた Vault のバイト列。 */
+  readonly vault?: Uint8Array<ArrayBuffer>;
+}
+
 const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
+/** `now` と世代の引数 (`u64`) の上限。 */
+const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 /** タイマーが受け付ける遅延の上限。超える値は、すぐに経過した扱いになる。 */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
@@ -127,11 +176,36 @@ interface Pending {
  */
 type Phase = "running" | "locking" | "closed" | "crashed";
 
-/** 通知に含まれる秘密の領域を消去する。使わない通知にも適用する。 */
-function wipeOutput(data: unknown): void {
-  const output = (data as { output?: unknown } | null | undefined)?.output;
-  if (output instanceof ArrayBuffer) {
-    new Uint8Array(output).fill(0);
+/** 通知に含まれる値の領域を消去する。使わない通知にも適用する。 */
+function wipeOutputs(data: unknown): void {
+  const reply = data as { output?: unknown; recoveryCode?: unknown } | null | undefined;
+  for (const value of [reply?.output, reply?.recoveryCode]) {
+    if (value instanceof ArrayBuffer) {
+      new Uint8Array(value).fill(0);
+    }
+  }
+}
+
+/**
+ * 秘密を長さの合う領域へ複製し、呼び出し元の配列をゼロで上書きする。ビューの範囲だけを複製する。
+ *
+ * @param prepare 複製の前の処理。例外を送出した場合は、秘密を複製せずに消去する。
+ *   秘密と同じ領域を指す値は、消去の前にここで複製する。
+ * @returns 秘密の複製と、`prepare` の戻り値。
+ */
+function takeSecret<T>(input: Uint8Array, prepare: () => T): [secret: ArrayBuffer, prepared: T] {
+  try {
+    const prepared = prepare();
+    return [new Uint8Array(input).buffer, prepared];
+  } finally {
+    input.fill(0);
+  }
+}
+
+/** `u64` の引数を調べる。範囲外の値は、Wasm の境界で下位 64 ビットに切り詰められる。 */
+function assertU64(value: bigint): void {
+  if (typeof value !== "bigint" || value < 0n || value > MAX_U64) {
+    throw new RangeError("64 ビット符号なし整数の指定が範囲外です。");
   }
 }
 
@@ -213,6 +287,43 @@ export class SessionWorker {
   }
 
   /**
+   * マスターパスワードから、エントリの無い新しい Vault を作る。
+   *
+   * 作成のための Worker を起動し、結果によらず停止してから戻る。セッションは開かない。
+   * 続けて使う場合は、{@link SessionWorker.start} と {@link SessionWorker.open} で読み込む。
+   * 起動と作成の応答を待つ上限は無い。
+   *
+   * @param password 正準化前のマスターパスワード (UTF-8)。結果によらず、呼び出しの中でゼロで上書きする。
+   * @returns Wasm の状態コードと、成功した場合の Vault とリカバリーコード。
+   *   パスワードが正準化で拒否された場合の状態コードは 2。
+   * @throws {SessionWorkerError} `startFailed`, `crashed`, `allocationFailed`。
+   */
+  static async createVault(
+    options: CreateVaultOptions,
+    password: Uint8Array,
+  ): Promise<CreateVaultReply> {
+    const [secret] = takeSecret(password, () => {});
+    let worker: SessionWorker;
+    try {
+      worker = await SessionWorker.start(options);
+    } catch (error) {
+      new Uint8Array(secret).fill(0);
+      throw error;
+    }
+    try {
+      const reply = await worker.#send({ op: "createVault", secret }, [secret]);
+      const { status, output, recoveryCode } = reply;
+      return {
+        status,
+        ...(output === undefined ? {} : { vault: new Uint8Array(output) }),
+        ...(recoveryCode === undefined ? {} : { recoveryCode: new Uint8Array(recoveryCode) }),
+      };
+    } finally {
+      worker.#dispose("closed", "closed");
+    }
+  }
+
+  /**
    * Vault のバイト列を読み込み、施錠状態のセッションを開く。1 つの Worker で開けるのは 1 件である。
    *
    * @param vault Vault のバイト列。複製して渡し、配列は変更しない。
@@ -249,6 +360,20 @@ export class SessionWorker {
   }
 
   /**
+   * 全エントリの要約を取得する。秘密のフィールドは、有無だけを含む。
+   *
+   * @returns Wasm の状態コードと、成功した場合の一覧。解錠していない場合の状態コードは 5。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async listEntries(): Promise<EntryListReply> {
+    this.#assertRunning();
+    const reply = await this.#send({ op: "listEntries" }, []);
+    return reply.output === undefined
+      ? { status: reply.status }
+      : { status: reply.status, list: new Uint8Array(reply.output) };
+  }
+
+  /**
    * 1 件のエントリの秘密のフィールド 1 つを取得する。
    *
    * @param entryId エントリの識別子 (16 バイト)。
@@ -262,6 +387,76 @@ export class SessionWorker {
     return reply.output === undefined
       ? { status: reply.status }
       : { status: reply.status, value: new Uint8Array(reply.output) };
+  }
+
+  /**
+   * エントリを追加または更新する。
+   *
+   * 変更はセッションの中の Vault にだけ反映する。保存するバイト列は {@link SessionWorker.seal} で取り出す。
+   *
+   * @param entryId 更新するエントリの識別子 (16 バイト)。長さ 0 の場合は追加する。
+   * @param fields `(tag u8 | len (符号なし LEB128) | value)` をタグの昇順に並べた列。
+   *   タグは `1` (title)、`2` (username)、`3` (password)、`4` (url)、`5` (totp)、`6` (notes) で、値は UTF-8。
+   *   無いフィールドは現在の値を保ち、長さ 0 の値はフィールドを削除する。
+   *   秘密を含むため、結果によらず、呼び出しの中でゼロで上書きする。
+   * @param now 現在時刻 (Unix 秒)。更新日時と、追加する場合の作成日時にする。
+   * @returns Wasm の状態コードと、成功した場合の対象の識別子。
+   *   入力の誤りと存在しないエントリの状態コードは 2、解錠していない場合は 5。
+   * @throws {RangeError} `now` が `u64` の範囲外の場合。要求は送らない。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async upsertEntry(
+    entryId: Uint8Array,
+    fields: Uint8Array,
+    now: bigint,
+  ): Promise<UpsertEntryReply> {
+    const [secret, entry] = takeSecret(fields, () => {
+      this.#assertRunning();
+      assertU64(now);
+      return new Uint8Array(entryId).buffer;
+    });
+    const reply = await this.#send({ op: "upsertEntry", entryId: entry, secret, now }, [
+      entry,
+      secret,
+    ]);
+    return reply.output === undefined
+      ? { status: reply.status }
+      : { status: reply.status, entryId: new Uint8Array(reply.output) };
+  }
+
+  /**
+   * エントリを 1 件削除する。変更はセッションの中の Vault にだけ反映する。
+   *
+   * @param entryId 削除するエントリの識別子 (16 バイト)。
+   * @returns Wasm の状態コード。存在しないエントリは 2、解錠していない場合は 5。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async deleteEntry(entryId: Uint8Array): Promise<number> {
+    this.#assertRunning();
+    const buffer = new Uint8Array(entryId).buffer;
+    const reply = await this.#send({ op: "deleteEntry", entryId: buffer }, [buffer]);
+    return reply.status;
+  }
+
+  /**
+   * 世代を 1 つ進めた Vault のバイト列を取得する。
+   *
+   * 成功すると、セッションの世代も進み、次の保存では進めた後の世代を指定する。
+   * 出力の保管に失敗した場合は、返した Vault を保管し直すか、セッションを開き直す。
+   * `crashed` と `closed` で失敗した場合は結果を受け取れないため、保管先の内容から開き直す。
+   *
+   * @param expectedEpoch 保管先にある Vault の世代。セッションの世代と異なる場合は拒否する。
+   * @returns Wasm の状態コードと、成功した場合の Vault。世代の不一致の状態コードは 6、解錠していない場合は 5。
+   * @throws {RangeError} `expectedEpoch` が `u64` の範囲外の場合。要求は送らない。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async seal(expectedEpoch: bigint): Promise<SealReply> {
+    this.#assertRunning();
+    assertU64(expectedEpoch);
+    const reply = await this.#send({ op: "seal", expectedEpoch }, []);
+    return reply.output === undefined
+      ? { status: reply.status }
+      : { status: reply.status, vault: new Uint8Array(reply.output) };
   }
 
   /**
@@ -297,15 +492,8 @@ export class SessionWorker {
   }
 
   async #unlock(op: "unlockPassword" | "unlockRecoveryCode", input: Uint8Array): Promise<number> {
-    let secret: ArrayBuffer;
-    try {
-      // 受け付けない状態では、秘密を複製しない。
-      this.#assertRunning();
-      // 呼び出し元の配列は、ビューの範囲だけを長さの合う領域へ複製する。
-      secret = new Uint8Array(input).buffer;
-    } finally {
-      input.fill(0);
-    }
+    // 受け付けない状態では、秘密を複製しない。
+    const [secret] = takeSecret(input, () => this.#assertRunning());
     const reply = await this.#send({ op, secret }, [secret]);
     return reply.status;
   }
@@ -338,7 +526,7 @@ export class SessionWorker {
 
   #receive(data: unknown): void {
     if (this.#phase === "closed" || this.#phase === "crashed") {
-      wipeOutput(data);
+      wipeOutputs(data);
       return;
     }
     const response = data as SessionResponse | null | undefined;
@@ -356,7 +544,7 @@ export class SessionWorker {
       }
     }
     // `fatal` の通知と、解釈できない通知は、故障として扱う。
-    wipeOutput(data);
+    wipeOutputs(data);
     this.#crash();
   }
 

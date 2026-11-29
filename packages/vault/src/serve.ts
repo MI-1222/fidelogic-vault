@@ -4,16 +4,28 @@
  * セッションのハンドルは、ここで保持する。要求は届いた順に処理し、
  * 初期化を除く操作は、受け取ったその場で終える。
  *
- * 受け取った秘密の領域は、処理の結果によらず消去する。
+ * 受け取った秘密の領域は、処理の結果によらず消去する。応答に含める値は転送し、
+ * 送れなかった値は消去する。
  * モジュールが使えなくなった場合と、想定外の例外があった場合は `fatal` を 1 回だけ通知し、
  * 以後の要求を実行しない。通知には、例外のメッセージや値を含めない。
  */
-import { type AllocatorExports, LinearMemory, LinearMemoryError } from "./memory.ts";
+import {
+  type AllocatorExports,
+  LinearMemory,
+  LinearMemoryError,
+  type MemoryScope,
+} from "./memory.ts";
 import type { MessageEndpoint, SessionRequest, SessionResponse } from "./protocol.ts";
 import { createHostRandom } from "./random.ts";
 
 /** セッションの処理で呼び出す、`profile-vault` のエクスポート。 */
 export interface SessionExports extends AllocatorExports {
+  fidelogic_wasm_vault_create(
+    passwordPtr: number,
+    passwordLen: number,
+    vaultOut: number,
+    codeOut: number,
+  ): number;
   fidelogic_wasm_vault_open(bytesPtr: number, bytesLen: number, handleOut: number): number;
   fidelogic_wasm_vault_unlock_password(handle: number, ptr: number, len: number): number;
   fidelogic_wasm_vault_unlock_recovery_code(handle: number, ptr: number, len: number): number;
@@ -24,6 +36,18 @@ export interface SessionExports extends AllocatorExports {
     field: number,
     out: number,
   ): number;
+  fidelogic_wasm_vault_list_entries(handle: number, out: number): number;
+  fidelogic_wasm_vault_upsert_entry(
+    handle: number,
+    entryIdPtr: number,
+    entryIdLen: number,
+    fieldsPtr: number,
+    fieldsLen: number,
+    now: bigint,
+    entryIdOut: number,
+  ): number;
+  fidelogic_wasm_vault_delete_entry(handle: number, entryIdPtr: number, entryIdLen: number): number;
+  fidelogic_wasm_vault_seal(handle: number, expectedEpoch: bigint, out: number): number;
   fidelogic_wasm_vault_lock(handle: number): number;
   fidelogic_wasm_vault_destroy(handle: number): number;
 }
@@ -38,11 +62,41 @@ const SUCCESS = 0;
 const INVALID_STATE = 5;
 /** どのセッションも指さないハンドル。モジュールは `InvalidState` で拒否する。 */
 const NO_HANDLE = 0;
+/** エントリの識別子の長さ。 */
+const ENTRY_ID_LEN = 16;
 
-/** 要求の実行の結果。 */
+/** 要求の実行の結果。値は、成功した場合に限り持つ。 */
 interface Result {
   readonly status: number;
-  readonly output?: Uint8Array<ArrayBuffer> | undefined;
+  readonly output?: Uint8Array<ArrayBuffer>;
+  readonly recoveryCode?: Uint8Array<ArrayBuffer>;
+}
+
+/** 線形メモリから読み出した値を記録し、そのまま返す。 */
+type Keep = (copy: Uint8Array<ArrayBuffer>) => Uint8Array<ArrayBuffer>;
+
+/**
+ * 値を読み出す呼び出しを、1 つのスコープで実行する。
+ *
+ * 読み出しの後の解放などで失敗した場合は、`keep` に渡された値を消去し、呼び出し元へ渡さない。
+ */
+function readOutputs(
+  memory: LinearMemory<SessionExports>,
+  body: (scope: MemoryScope, keep: Keep) => Result,
+): Result {
+  const copies: Uint8Array[] = [];
+  const keep: Keep = (copy) => {
+    copies.push(copy);
+    return copy;
+  };
+  try {
+    return memory.scope((scope) => body(scope, keep));
+  } catch (error) {
+    for (const copy of copies) {
+      copy.fill(0);
+    }
+    throw error;
+  }
 }
 
 /** 要求に含まれる秘密の領域を消去する。実行しない要求にも適用する。 */
@@ -148,15 +202,27 @@ class Session {
       this.#post({ type: "allocationFailed", id: request.id });
       return;
     }
-    const { status, output } = result;
-    if (output === undefined) {
-      this.#post({ type: "reply", id: request.id, status });
-      return;
-    }
+    this.#reply(request.id, result);
+  }
+
+  /** 要求の結果を通知する。値は転送し、送れなかった値は消去する。 */
+  #reply(id: number, { status, output, recoveryCode }: Result): void {
+    const values = [output, recoveryCode].filter((value) => value !== undefined);
     try {
-      this.#post({ type: "reply", id: request.id, status, output: output.buffer }, [output.buffer]);
+      this.#post(
+        {
+          type: "reply",
+          id,
+          status,
+          ...(output === undefined ? {} : { output: output.buffer }),
+          ...(recoveryCode === undefined ? {} : { recoveryCode: recoveryCode.buffer }),
+        },
+        values.map((value) => value.buffer),
+      );
     } catch (error) {
-      output.fill(0);
+      for (const value of values) {
+        value.fill(0);
+      }
       throw error;
     }
   }
@@ -166,6 +232,8 @@ class Session {
     request: Exclude<SessionRequest, { op: "init" }>,
   ): Result {
     switch (request.op) {
+      case "createVault":
+        return this.#createVault(memory, new Uint8Array(request.secret));
       case "open":
         return { status: this.#open(memory, new Uint8Array(request.vault)) };
       case "unlockPassword":
@@ -180,14 +248,54 @@ class Session {
         });
         return { status };
       }
+      case "listEntries":
+        return this.#listEntries(memory);
       case "getSecretField":
         return this.#getSecretField(memory, new Uint8Array(request.entryId), request.field);
+      case "upsertEntry":
+        return this.#upsertEntry(
+          memory,
+          new Uint8Array(request.entryId),
+          new Uint8Array(request.secret),
+          request.now,
+        );
+      case "deleteEntry":
+        return { status: this.#deleteEntry(memory, new Uint8Array(request.entryId)) };
+      case "seal":
+        return this.#seal(memory, request.expectedEpoch);
       case "shutdown":
         return { status: this.#shutdown(memory) };
       default:
         request satisfies never;
         throw new TypeError("未知の要求が原因で失敗しました。");
     }
+  }
+
+  /** Vault を作る。セッションを開いた Worker では、鍵導出で線形メモリを広げないように拒否する。 */
+  #createVault(memory: LinearMemory<SessionExports>, password: Uint8Array): Result {
+    if (this.#handle !== undefined) {
+      return { status: INVALID_STATE };
+    }
+    return readOutputs(memory, (scope, keep) => {
+      const input = scope.input(password);
+      const vault = scope.hostBuffer();
+      const code = scope.hostBuffer();
+      const status = memory.call(
+        (e) => e.fidelogic_wasm_vault_create,
+        input.ptr,
+        input.len,
+        vault.outPtr,
+        code.outPtr,
+      );
+      if (status !== SUCCESS) {
+        return { status };
+      }
+      return {
+        status,
+        output: keep(scope.copyHostBuffer(vault)),
+        recoveryCode: keep(scope.copyHostBuffer(code)),
+      };
+    });
   }
 
   #open(memory: LinearMemory<SessionExports>, vault: Uint8Array): number {
@@ -210,35 +318,85 @@ class Session {
     });
   }
 
+  #listEntries(memory: LinearMemory<SessionExports>): Result {
+    return readOutputs(memory, (scope, keep) => {
+      const slot = scope.hostBuffer();
+      const status = memory.call(
+        (e) => e.fidelogic_wasm_vault_list_entries,
+        this.#handle ?? NO_HANDLE,
+        slot.outPtr,
+      );
+      return status === SUCCESS ? { status, output: keep(scope.copyHostBuffer(slot)) } : { status };
+    });
+  }
+
   #getSecretField(
     memory: LinearMemory<SessionExports>,
     entryId: Uint8Array,
     field: number,
   ): Result {
-    let output: Uint8Array<ArrayBuffer> | undefined;
-    try {
-      const status = memory.scope((scope) => {
-        const id = scope.input(entryId);
-        const slot = scope.hostBuffer();
-        const result = memory.call(
-          (e) => e.fidelogic_wasm_vault_get_secret_field,
-          this.#handle ?? NO_HANDLE,
-          id.ptr,
-          id.len,
-          field,
-          slot.outPtr,
-        );
-        if (result === SUCCESS) {
-          output = scope.copyHostBuffer(slot);
-        }
-        return result;
-      });
-      return { status, output };
-    } catch (error) {
-      // 複製の後の解放に失敗した場合は、複製を渡さない。
-      output?.fill(0);
-      throw error;
-    }
+    return readOutputs(memory, (scope, keep) => {
+      const id = scope.input(entryId);
+      const slot = scope.hostBuffer();
+      const status = memory.call(
+        (e) => e.fidelogic_wasm_vault_get_secret_field,
+        this.#handle ?? NO_HANDLE,
+        id.ptr,
+        id.len,
+        field,
+        slot.outPtr,
+      );
+      return status === SUCCESS ? { status, output: keep(scope.copyHostBuffer(slot)) } : { status };
+    });
+  }
+
+  #upsertEntry(
+    memory: LinearMemory<SessionExports>,
+    entryId: Uint8Array,
+    fields: Uint8Array,
+    now: bigint,
+  ): Result {
+    return readOutputs(memory, (scope, keep) => {
+      const id = scope.input(entryId);
+      const input = scope.input(fields);
+      const out = scope.alloc(ENTRY_ID_LEN);
+      const status = memory.call(
+        (e) => e.fidelogic_wasm_vault_upsert_entry,
+        this.#handle ?? NO_HANDLE,
+        id.ptr,
+        id.len,
+        input.ptr,
+        input.len,
+        now,
+        out.ptr,
+      );
+      return status === SUCCESS ? { status, output: keep(scope.copy(out)) } : { status };
+    });
+  }
+
+  #deleteEntry(memory: LinearMemory<SessionExports>, entryId: Uint8Array): number {
+    return memory.scope((scope) => {
+      const id = scope.input(entryId);
+      return memory.call(
+        (e) => e.fidelogic_wasm_vault_delete_entry,
+        this.#handle ?? NO_HANDLE,
+        id.ptr,
+        id.len,
+      );
+    });
+  }
+
+  #seal(memory: LinearMemory<SessionExports>, expectedEpoch: bigint): Result {
+    return readOutputs(memory, (scope, keep) => {
+      const slot = scope.hostBuffer();
+      const status = memory.call(
+        (e) => e.fidelogic_wasm_vault_seal,
+        this.#handle ?? NO_HANDLE,
+        expectedEpoch,
+        slot.outPtr,
+      );
+      return status === SUCCESS ? { status, output: keep(scope.copyHostBuffer(slot)) } : { status };
+    });
   }
 
   /** セッションを施錠して破棄し、破棄の状態コードを返す。開いていない場合は成功とする。 */
