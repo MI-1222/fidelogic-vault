@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Wasmバイナリの最適化および静的容量上限の判定スクリプト。
 # `profile-lite` (Raw < 70KB) および `profile-vault` (Raw < 220KB) のサイズ超過を機械的に遮断する。
+# 上限は、検査用ビルドと本番ビルドの両方に適用する。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,49 +16,57 @@ MAX_VAULT_RAW=225280     # 220 KB
 MAX_LITE_WIRE=25600      # 25 KB
 MAX_VAULT_WIRE=71680     # 70 KB
 
-echo "==> [1/4] Building fidelogic-wasm (profile-lite)..."
-cargo build -p fidelogic-wasm \
-  --target wasm32-unknown-unknown \
-  --release \
-  --no-default-features \
-  --features profile-lite,ci-inspection \
-  --target-dir "${TARGET_DIR}/lite_build"
+# 計測の対象。"出力名|プロファイル|ビルド種別|フィーチャー|Raw 上限|Wire 上限" の順。
+# `inspection` は `ci-inspection` を有効にした検査用ビルドで、逆アセンブル検査の対象。
+# `production` は `ci-inspection` を含まない、配布する構成の本番ビルド。
+TARGETS=(
+  "lite|profile-lite|inspection|profile-lite,ci-inspection|${MAX_LITE_RAW}|${MAX_LITE_WIRE}"
+  "vault|profile-vault|inspection|profile-vault,ci-inspection|${MAX_VAULT_RAW}|${MAX_VAULT_WIRE}"
+  "lite_prod|profile-lite|production|profile-lite|${MAX_LITE_RAW}|${MAX_LITE_WIRE}"
+  "vault_prod|profile-vault|production|profile-vault|${MAX_VAULT_RAW}|${MAX_VAULT_WIRE}"
+)
 
-RAW_LITE_BIN="${TARGET_DIR}/lite_build/wasm32-unknown-unknown/release/fidelogic_wasm.wasm"
-OPT_LITE_BIN="${TARGET_DIR}/fidelogic_lite_opt.wasm"
-
-echo "==> [2/4] Building fidelogic-wasm (profile-vault)..."
-cargo build -p fidelogic-wasm \
-  --target wasm32-unknown-unknown \
-  --release \
-  --no-default-features \
-  --features profile-vault,ci-inspection \
-  --target-dir "${TARGET_DIR}/vault_build"
-
-RAW_VAULT_BIN="${TARGET_DIR}/vault_build/wasm32-unknown-unknown/release/fidelogic_wasm.wasm"
-OPT_VAULT_BIN="${TARGET_DIR}/fidelogic_vault_opt.wasm"
+# 指定した構成のビルド。構成ごとに出力先を分け、成果物の上書きを防ぐ。
+build_wasm() {
+  local name="$1"
+  local features="$2"
+  cargo build -p fidelogic-wasm \
+    --target wasm32-unknown-unknown \
+    --release \
+    --no-default-features \
+    --features "${features}" \
+    --target-dir "${TARGET_DIR}/${name}_build"
+}
 
 # 最適化 (`wasm-opt`) の適用。
 # Rust の wasm32-unknown-unknown ターゲット標準機能セット
 # (bulk-memory, sign-ext, nontrapping-float-to-int)
 # の検証エラーを防ぐため、対応する feature flag を明示指定。
-if command -v wasm-opt >/dev/null 2>&1; then
-  echo "==> Applying wasm-opt -Oz to Lite profile..."
-  wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int \
-    --strip-debug --strip-producers --vacuum "${RAW_LITE_BIN}" -o "${OPT_LITE_BIN}"
+optimize_wasm() {
+  local name="$1"
+  local raw_bin="${TARGET_DIR}/${name}_build/wasm32-unknown-unknown/release/fidelogic_wasm.wasm"
+  local opt_bin="${TARGET_DIR}/fidelogic_${name}_opt.wasm"
 
-  echo "==> Applying wasm-opt -Oz to Vault profile..."
-  wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int \
-    --strip-debug --strip-producers --vacuum "${RAW_VAULT_BIN}" -o "${OPT_VAULT_BIN}"
-else
-  if [ -n "${CI:-}" ]; then
-    echo "Error: CI環境では 'wasm-opt' (binaryen) が必須です。" >&2
-    exit 1
+  if command -v wasm-opt >/dev/null 2>&1; then
+    echo "==> Applying wasm-opt -Oz to ${name}..."
+    wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int \
+      --strip-debug --strip-producers --vacuum "${raw_bin}" -o "${opt_bin}"
+  else
+    if [ -n "${CI:-}" ]; then
+      echo "Error: CI環境では 'wasm-opt' (binaryen) が必須です。" >&2
+      exit 1
+    fi
+    echo "Warning: 'wasm-opt' が見つかりません。未最適化Rawバイナリを検査対象とします。" >&2
+    cp "${raw_bin}" "${opt_bin}"
   fi
-  echo "Warning: 'wasm-opt' が見つかりません。未最適化Rawバイナリを検査対象とします。" >&2
-  cp "${RAW_LITE_BIN}" "${OPT_LITE_BIN}"
-  cp "${RAW_VAULT_BIN}" "${OPT_VAULT_BIN}"
-fi
+}
+
+for target in "${TARGETS[@]}"; do
+  IFS='|' read -r name profile kind features _ _ <<< "${target}"
+  echo "==> Building fidelogic-wasm (${profile}, ${kind})..."
+  build_wasm "${name}" "${features}"
+  optimize_wasm "${name}"
+done
 
 # ファイルサイズの取得関数。
 get_file_size() {
@@ -69,30 +78,7 @@ get_file_size() {
   fi
 }
 
-LITE_RAW_SIZE=$(get_file_size "${OPT_LITE_BIN}")
-VAULT_RAW_SIZE=$(get_file_size "${OPT_VAULT_BIN}")
-
-# Brotli圧縮サイズの取得。
-LITE_WIRE_SIZE="N/A"
-VAULT_WIRE_SIZE="N/A"
-LITE_WIRE_STATUS="SKIP"
-VAULT_WIRE_STATUS="SKIP"
-if command -v brotli >/dev/null 2>&1; then
-  brotli -q 11 -c "${OPT_LITE_BIN}" > "${OPT_LITE_BIN}.br"
-  brotli -q 11 -c "${OPT_VAULT_BIN}" > "${OPT_VAULT_BIN}.br"
-  LITE_WIRE_SIZE=$(get_file_size "${OPT_LITE_BIN}.br")
-  VAULT_WIRE_SIZE=$(get_file_size "${OPT_VAULT_BIN}.br")
-
-  LITE_WIRE_STATUS="PASS"
-  if [ "${LITE_WIRE_SIZE}" -ge "${MAX_LITE_WIRE}" ]; then
-    LITE_WIRE_STATUS="FAIL"
-  fi
-
-  VAULT_WIRE_STATUS="PASS"
-  if [ "${VAULT_WIRE_SIZE}" -ge "${MAX_VAULT_WIRE}" ]; then
-    VAULT_WIRE_STATUS="FAIL"
-  fi
-else
+if ! command -v brotli >/dev/null 2>&1; then
   if [ -n "${CI:-}" ]; then
     echo "Error: CI環境では 'brotli' が必須です。" >&2
     exit 1
@@ -100,28 +86,47 @@ else
   echo "Warning: 'brotli' が見つかりません。Wire容量ゲートの判定をスキップします。" >&2
 fi
 
-LITE_RAW_STATUS="PASS"
-if [ "${LITE_RAW_SIZE}" -ge "${MAX_LITE_RAW}" ]; then
-  LITE_RAW_STATUS="FAIL"
-fi
+TABLE_ROWS=()
+SUMMARY_ROWS=()
+FAILED=0
 
-VAULT_RAW_STATUS="PASS"
-if [ "${VAULT_RAW_SIZE}" -ge "${MAX_VAULT_RAW}" ]; then
-  VAULT_RAW_STATUS="FAIL"
-fi
+for target in "${TARGETS[@]}"; do
+  IFS='|' read -r name profile kind _ max_raw max_wire <<< "${target}"
+  opt_bin="${TARGET_DIR}/fidelogic_${name}_opt.wasm"
+
+  raw_size=$(get_file_size "${opt_bin}")
+  raw_status="PASS"
+  if [ "${raw_size}" -ge "${max_raw}" ]; then
+    raw_status="FAIL"
+    FAILED=1
+  fi
+
+  # Brotli圧縮サイズの取得。
+  wire_size="N/A"
+  wire_status="SKIP"
+  if command -v brotli >/dev/null 2>&1; then
+    brotli -q 11 -c "${opt_bin}" > "${opt_bin}.br"
+    wire_size=$(get_file_size "${opt_bin}.br")
+    wire_status="PASS"
+    if [ "${wire_size}" -ge "${max_wire}" ]; then
+      wire_status="FAIL"
+      FAILED=1
+    fi
+  fi
+
+  TABLE_ROWS+=("$(printf "%-15s | %-10s | %8d B | %8d B | %-6s | %8s B | %8d B | %-6s" \
+    "${profile}" "${kind}" "${raw_size}" "${max_raw}" "${raw_status}" \
+    "${wire_size}" "${max_wire}" "${wire_status}")")
+  SUMMARY_ROWS+=("| **${profile}** | ${kind} | ${raw_size} bytes | < ${max_raw} bytes | ${raw_status} | ${wire_size} bytes | < ${max_wire} bytes | ${wire_status} |")
+done
 
 echo ""
-echo "======================== Wasm Binary Size Report ========================"
-printf "%-15s | %-10s | %-10s | %-6s | %-10s | %-10s | %-6s\n" \
-  "Profile" "Raw Size" "Raw Limit" "Raw" "Wire Size" "Wire Limit" "Wire"
-printf -- "-------------------------------------------------------------------------\n"
-printf "%-15s | %8d B | %8d B | %-6s | %8s B | %8d B | %-6s\n" \
-  "profile-lite" "${LITE_RAW_SIZE}" "${MAX_LITE_RAW}" "${LITE_RAW_STATUS}" \
-  "${LITE_WIRE_SIZE}" "${MAX_LITE_WIRE}" "${LITE_WIRE_STATUS}"
-printf "%-15s | %8d B | %8d B | %-6s | %8s B | %8d B | %-6s\n" \
-  "profile-vault" "${VAULT_RAW_SIZE}" "${MAX_VAULT_RAW}" "${VAULT_RAW_STATUS}" \
-  "${VAULT_WIRE_SIZE}" "${MAX_VAULT_WIRE}" "${VAULT_WIRE_STATUS}"
-echo "========================================================================="
+echo "============================== Wasm Binary Size Report =============================="
+printf "%-15s | %-10s | %-10s | %-10s | %-6s | %-10s | %-10s | %-6s\n" \
+  "Profile" "Build" "Raw Size" "Raw Limit" "Raw" "Wire Size" "Wire Limit" "Wire"
+printf -- "-------------------------------------------------------------------------------------\n"
+printf "%s\n" "${TABLE_ROWS[@]}"
+echo "====================================================================================="
 echo ""
 
 # GitHub Actions Step Summary の出力。
@@ -129,16 +134,15 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
     echo "### Wasm Binary Size Gate Results"
     echo ""
-    echo "| Profile | Raw Size | Raw Limit | Raw Status | Wire (Brotli) | Wire Limit | Wire Status |"
-    echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
-    echo "| **Lite / Auth** | ${LITE_RAW_SIZE} bytes | < ${MAX_LITE_RAW} bytes | ${LITE_RAW_STATUS} | ${LITE_WIRE_SIZE} bytes | < ${MAX_LITE_WIRE} bytes | ${LITE_WIRE_STATUS} |"
-    echo "| **Full / Vault** | ${VAULT_RAW_SIZE} bytes | < ${MAX_VAULT_RAW} bytes | ${VAULT_RAW_STATUS} | ${VAULT_WIRE_SIZE} bytes | < ${MAX_VAULT_WIRE} bytes | ${VAULT_WIRE_STATUS} |"
+    echo "| Profile | Build | Raw Size | Raw Limit | Raw Status | Wire (Brotli) | Wire Limit | Wire Status |"
+    echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
+    printf "%s\n" "${SUMMARY_ROWS[@]}"
     echo ""
   } >> "${GITHUB_STEP_SUMMARY}"
 fi
 
 # 失敗時の診断出力およびプロセス終了。
-if [ "${LITE_RAW_STATUS}" = "FAIL" ] || [ "${VAULT_RAW_STATUS}" = "FAIL" ] || [ "${LITE_WIRE_STATUS}" = "FAIL" ] || [ "${VAULT_WIRE_STATUS}" = "FAIL" ]; then
+if [ "${FAILED}" -ne 0 ]; then
   echo "Error: Wasmバイナリサイズが規定の上限値を超過しました。" >&2
   if command -v cargo-bloat >/dev/null 2>&1; then
     echo "==> Symbol breakdown via cargo-bloat:"
