@@ -131,3 +131,7 @@ jobs:
       - name: Test the TypeScript package against the production Wasm
         working-directory: packages/vault
         run: npm test
+
+      # CLI と SDK の相互運用テストは、本番ビルドの Wasm と Node.js を使うため、このジョブで実行する。
+      - name: Test interoperability between the CLI and the TypeScript SDK
+        run: cargo test --release -p fidelogic-cli --test sdk_interop -- --ignored
