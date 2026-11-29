@@ -1696,5 +1696,143 @@
     "theorem": "eval_entry_bucket_size_constant",
     "allow_aeneas_axioms": false,
     "description": "エントリ照会におけるバケットパディング無効化攻撃耐性補題"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "handle_of_to_raw",
+    "allow_aeneas_axioms": false,
+    "description": "添字が範囲内のハンドルは、整数値を経由しても変化しない"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "handle_to_of_raw",
+    "allow_aeneas_axioms": false,
+    "description": "任意の整数値は、ハンドルを経由しても変化しない"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "handle_to_raw_u32",
+    "allow_aeneas_axioms": false,
+    "description": "添字と世代が範囲内のハンドルの整数値は、32 ビット符号なし整数に収まる"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "table_wf_new",
+    "allow_aeneas_axioms": false,
+    "description": "行数が上限以下の新しい表は、不変条件を満たす"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "table_apply_preserves_wf",
+    "allow_aeneas_axioms": false,
+    "description": "どの入力も表の不変条件を保存する"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "table_run_preserves_wf",
+    "allow_aeneas_axioms": false,
+    "description": "任意の入力列の後も、表の不変条件を満たす"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "table_observable_states",
+    "allow_aeneas_axioms": false,
+    "description": "表の操作の前後で観測できる状態は、施錠状態と解錠状態だけである"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "table_access_requires_unlocked",
+    "allow_aeneas_axioms": false,
+    "description": "ハンドルが解錠状態のセッションを指さない限り、参照は拒否される"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "table_observed_only_from_unlocked",
+    "allow_aeneas_axioms": false,
+    "description": "DEK と付随データを返す出力は、解錠状態のセッションを指すハンドルの参照だけから生じる"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "table_apply_isolation",
+    "allow_aeneas_axioms": false,
+    "description": "生きたセッションは、そのハンドルを対象としない入力では変化しない"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "table_apply_simulates_envelope",
+    "allow_aeneas_axioms": false,
+    "description": "表の 1 入力は、生き残るセッションごとに EnvelopeFsm の遷移列で模倣でき、有効な認証イベントは対象の解錠の成功でだけ現れる"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "locked_handle_confidentiality",
+    "allow_aeneas_axioms": false,
+    "description": "施錠状態を指すハンドルは、その解錠に成功しない限り、任意の入力列の後も DEK を持たず、参照は拒否される"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "generation_mismatch_rejected",
+    "allow_aeneas_axioms": false,
+    "description": "行の世代と一致しないハンドルを対象とする入力は、表を変えずに拒否される"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "table_open_returns_locked_session",
+    "allow_aeneas_axioms": false,
+    "description": "登録で得たハンドルは、指定した内容を持つ施錠状態のセッションを指す"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "destroyed_handle_always_rejected",
+    "allow_aeneas_axioms": false,
+    "description": "破棄したハンドルは、後の任意の入力列で行が再利用されても、常に拒否される"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "destroyed_handle_never_reissued",
+    "allow_aeneas_axioms": false,
+    "description": "破棄したハンドルは、後の任意の入力列の後の登録でも再発行されない"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "unlock_not_locked_rejected_before_authentication",
+    "allow_aeneas_axioms": false,
+    "description": "施錠状態でないハンドルの解錠は、解錠の処理の内容によらず拒否される"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "unlock_error_maps_to_authentication_failed",
+    "allow_aeneas_axioms": false,
+    "description": "解錠の処理のエラーは、種類と状態機械の停止した位置によらず認証の失敗になる"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "unlock_failure_single_status",
+    "allow_aeneas_axioms": false,
+    "description": "施錠状態のハンドルの解錠の失敗は、状態コード 4 の 1 つになり、施錠状態に戻る"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "unlock_failure_indistinguishable",
+    "allow_aeneas_axioms": false,
+    "description": "失敗する解錠は、原因が異なっても、出力と次の表が一致する"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "unlock_success_requires_valid_slot",
+    "allow_aeneas_axioms": false,
+    "description": "解錠の成功は、成功を返して健全なスロットで DEK を読み込んだ場合に限る"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableFsm",
+    "theorem": "table_rejection_codes",
+    "allow_aeneas_axioms": false,
+    "description": "表が返す拒否の状態コードは、状態の不正と認証の失敗の 2 つだけである"
+  },
+  {
+    "module": "Fidelogic.Theories.HandleTableGolden",
+    "theorem": "handle_table_golden_suite_conformance",
+    "allow_aeneas_axioms": false,
+    "description": "Rust と共有するベクタの期待する出力は、モデルの出力と一致する"
   }
 ]

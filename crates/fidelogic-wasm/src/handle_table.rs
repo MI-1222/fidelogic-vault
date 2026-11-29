@@ -24,6 +24,13 @@
 //! DEK は [`VaultEngine`] の `Drop` がその場でゼロ消去する。
 //!
 //! 本モジュールは `unsafe` とポインタを扱わない。
+//!
+//! ## Formal Model
+//!
+//! 表の形式モデルは `proofs/Theories/HandleTableFsm.v` である。
+//! モデルは手書きである。本モジュールとの一致は、テストで確かめる。
+//! テストは `proofs/Theories/HandleTableGolden.v` のベクタを読み込み、出力と状態を照合する。
+//! 遷移を変える場合は、モデルとベクタも合わせて直すこと。
 
 use fidelogic_core::envelope::{DEK_LEN, VaultEngine, VaultState};
 use fidelogic_core::error::VaultError;
@@ -289,6 +296,8 @@ impl<T, const N: usize> HandleTable<T, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod golden;
 
     use alloc::boxed::Box;
     use alloc::collections::BTreeSet;
