@@ -1,0 +1,257 @@
+/**
+ * 本番ビルドの Wasm、実際の入口 `worker.ts`、`worker_threads` を使う結合テスト。
+ *
+ * 事前に `scripts/ci/check_wasm_size.sh` でバイナリを生成する。
+ */
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { after, before, describe, test } from "node:test";
+import { LinearMemory, type MemoryScope, type Region } from "../src/memory.ts";
+import { createHostRandom } from "../src/random.ts";
+import { SessionWorker, SessionWorkerError, type SessionWorkerErrorCode } from "../src/session-worker.ts";
+import { createThreadPort, type ThreadFault, type ThreadPort } from "./support/thread-port.ts";
+import { instantiateVault, WASM_URL } from "./support/wasm.ts";
+
+const SUCCESS = 0;
+const INVALID_PARAMETER = 2;
+const AUTHENTICATION_FAILED = 4;
+const FIELD_PASSWORD = 3;
+const FIELD_NOTES = 6;
+
+const encoder = new TextEncoder();
+const MASTER_PASSWORD = "correct horse battery staple";
+const SECRET = "canary-entry-password";
+const NOTES = "canary-entry-notes";
+
+interface Seed {
+  readonly vault: Uint8Array;
+  readonly recoveryCode: Uint8Array;
+  readonly entryId: Uint8Array;
+}
+
+/** パスワードとメモを持つエントリ 1 件の Vault を、このプロセスの中で作る。 */
+async function createSeed(): Promise<Seed> {
+  const memory = new LinearMemory(
+    await instantiateVault((resolve) => createHostRandom(resolve)),
+  );
+  const succeed = (status: number) => assert.equal(status, SUCCESS);
+  const password = (scope: MemoryScope) => scope.input(encoder.encode(MASTER_PASSWORD));
+
+  const created = memory.scope((scope) => {
+    const input = password(scope);
+    const vault = scope.hostBuffer();
+    const code = scope.hostBuffer();
+    succeed(
+      memory.call(
+        (e) => e.fidelogic_wasm_vault_create,
+        input.ptr,
+        input.len,
+        vault.outPtr,
+        code.outPtr,
+      ),
+    );
+    return { vault: scope.copyHostBuffer(vault), code: scope.copyHostBuffer(code) };
+  });
+
+  const handle = memory.scope((scope) => {
+    const input = scope.input(created.vault);
+    const out = scope.alloc(4);
+    succeed(memory.call((e) => e.fidelogic_wasm_vault_open, input.ptr, input.len, out.ptr));
+    return scope.readU32(out);
+  });
+  memory.scope((scope) => {
+    const input = password(scope);
+    succeed(
+      memory.call((e) => e.fidelogic_wasm_vault_unlock_password, handle, input.ptr, input.len),
+    );
+  });
+  const entryId = memory.scope((scope) => {
+    // タグ 1 がタイトル、タグ 3 がパスワード、タグ 6 がメモである。
+    const secret = encoder.encode(SECRET);
+    const notes = encoder.encode(NOTES);
+    const fields = scope.input(
+      Uint8Array.of(1, 1, 97, 3, secret.length, ...secret, 6, notes.length, ...notes),
+    );
+    const id: Region = scope.alloc(16);
+    succeed(
+      memory.call(
+        (e) => e.fidelogic_wasm_vault_upsert_entry,
+        handle,
+        0,
+        0,
+        fields.ptr,
+        fields.len,
+        1n,
+        id.ptr,
+      ),
+    );
+    return scope.copy(id);
+  });
+  const vault = memory.scope((scope) => {
+    const out = scope.hostBuffer();
+    succeed(memory.call((e) => e.fidelogic_wasm_vault_seal, handle, 1n, out.outPtr));
+    return scope.copyHostBuffer(out);
+  });
+  succeed(memory.call((e) => e.fidelogic_wasm_vault_destroy, handle));
+  return { vault, recoveryCode: created.code, entryId };
+}
+
+const rejectsWith = (code: SessionWorkerErrorCode) => (error: unknown) =>
+  error instanceof SessionWorkerError && error.code === code;
+
+/** 条件が成り立つまで待つ。成り立たない場合は、テストの上限時間で失敗する。 */
+async function until(condition: () => boolean): Promise<void> {
+  while (!condition()) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+describe("Worker を介したセッション", { timeout: 60_000 }, () => {
+  let seed: Seed;
+  let module: WebAssembly.Module;
+  const ports: ThreadPort[] = [];
+
+  before(async () => {
+    seed = await createSeed();
+    module = new WebAssembly.Module(readFileSync(WASM_URL));
+  });
+
+  after(() => {
+    // 失敗したテストの Worker が、プロセスを引き止めないようにする。
+    for (const port of ports) {
+      port.terminate();
+    }
+  });
+
+  async function start(fault?: ThreadFault, lockTimeoutMs?: number) {
+    let created: ThreadPort | undefined;
+    const createWorker = () => {
+      created = createThreadPort(fault);
+      ports.push(created);
+      return created;
+    };
+    const options = { module, createWorker };
+    const session = await SessionWorker.start(
+      lockTimeoutMs === undefined ? options : { ...options, lockTimeoutMs },
+    );
+    assert.ok(created);
+    return { session, port: created };
+  }
+
+  const password = () => encoder.encode(MASTER_PASSWORD);
+
+  test("読み込み、解錠、秘密の取得、施錠に成功", async () => {
+    const { session, port } = await start();
+    assert.equal(await session.open(seed.vault), SUCCESS);
+
+    assert.equal(await session.unlockPassword(encoder.encode("wrong")), AUTHENTICATION_FAILED);
+    const input = password();
+    assert.equal(await session.unlockPassword(input), SUCCESS);
+    assert.deepEqual(input, new Uint8Array(input.length));
+
+    const found = await session.getSecretField(seed.entryId, FIELD_PASSWORD);
+    assert.equal(found.status, SUCCESS);
+    assert.equal(new TextDecoder().decode(found.value), SECRET);
+    const noted = await session.getSecretField(seed.entryId, FIELD_NOTES);
+    assert.equal(new TextDecoder().decode(noted.value), NOTES);
+    assert.deepEqual(await session.getSecretField(new Uint8Array(16), FIELD_PASSWORD), {
+      status: INVALID_PARAMETER,
+    });
+
+    await session.lock();
+
+    await port.exited;
+    // 停止は、施錠の応答を受け取った後に行う。
+    assert.equal(port.receivedAtTerminate, port.received.length);
+    assert.deepEqual(port.received.at(-1), { type: "reply", id: 8, status: SUCCESS });
+    await until(() => port.reports.filter((report) => report.event === "export").length === 2);
+    assert.deepEqual(
+      port.reports.filter((report) => report.event === "export"),
+      [
+        { event: "export", name: "fidelogic_wasm_vault_lock", status: SUCCESS },
+        { event: "export", name: "fidelogic_wasm_vault_destroy", status: SUCCESS },
+      ],
+    );
+    // 転送した領域は、両側の送信元で長さが 0 になる。
+    // 読み込み、解錠 2 回、取得 3 回の要求が、領域を 1 つずつ転送する。
+    assert.deepEqual(port.sentByteLengths, [0, 0, 0, 0, 0, 0]);
+    const posted = port.reports.flatMap((report) =>
+      report.event === "posted" ? report.byteLengths : [],
+    );
+    assert.deepEqual(posted, [0, 0]);
+    await assert.rejects(session.open(seed.vault), rejectsWith("closed"));
+  });
+
+  test("リカバリーコードでの解錠に成功", async () => {
+    const { session, port } = await start();
+    assert.equal(await session.open(seed.vault), SUCCESS);
+
+    assert.equal(await session.unlockRecoveryCode(seed.recoveryCode.slice()), SUCCESS);
+
+    await session.lock();
+    await port.exited;
+  });
+
+  test("解錠していないセッションの施錠に成功", async () => {
+    const { session, port } = await start();
+    assert.equal(await session.open(seed.vault), SUCCESS);
+
+    await session.lock();
+
+    await port.exited;
+  });
+
+  test("トラップの後は Worker を破棄し、新しい Worker で解錠に成功", async () => {
+    const broken = await start("trap");
+    assert.equal(await broken.session.open(seed.vault), SUCCESS);
+
+    await assert.rejects(broken.session.unlockPassword(password()), rejectsWith("crashed"));
+    await broken.port.exited;
+    await assert.rejects(broken.session.lock(), rejectsWith("lockNotConfirmed"));
+
+    const replacement = await start();
+    assert.notEqual(replacement.port, broken.port);
+    assert.equal(await replacement.session.open(seed.vault), SUCCESS);
+    assert.equal(await replacement.session.unlockPassword(password()), SUCCESS);
+    await replacement.session.lock();
+    await replacement.port.exited;
+  });
+
+  for (const [label, fault, type] of [
+    ["非同期の例外", "asyncThrow", "error"],
+    ["処理されない拒否", "asyncReject", "unhandledrejection"],
+  ] as const) {
+    test(`Worker の${label}は、内容を含まない crashed になる`, async () => {
+      const { session, port } = await start(fault);
+      assert.equal(await session.open(seed.vault), SUCCESS);
+      assert.equal(await session.unlockPassword(password()), AUTHENTICATION_FAILED);
+
+      await port.exited;
+      assert.deepEqual(port.received.at(-1), { type: "fatal" });
+      // 入口が受け取り、親への既定の伝播を止める。
+      await until(() => port.reports.some((report) => report.event === "prevented"));
+      assert.deepEqual(
+        port.reports.filter((report) => report.event === "prevented"),
+        [{ event: "prevented", type }],
+      );
+
+      await assert.rejects(session.open(seed.vault), (error: unknown) => {
+        assert.ok(error instanceof SessionWorkerError);
+        assert.equal(error.code, "crashed");
+        assert.ok(!`${error.message}${error.stack}`.includes("canary"));
+        return true;
+      });
+    });
+  }
+
+  test("応答しない Worker は、施錠の上限で停止する", async () => {
+    const { session, port } = await start("hang", 200);
+    assert.equal(await session.open(seed.vault), SUCCESS);
+    const unlocking = assert.rejects(session.unlockPassword(password()), rejectsWith("closed"));
+
+    await assert.rejects(session.lock(), rejectsWith("lockNotConfirmed"));
+
+    await unlocking;
+    await port.exited;
+  });
+});

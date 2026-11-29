@@ -1,0 +1,652 @@
+/**
+ * メインスレッド側の {@link SessionWorker} のテスト。
+ *
+ * 状態は `running` (要求を受け付ける)、`locking` (施錠の応答待ち)、`closed` (施錠の処理の後)、
+ * `crashed` (Worker の故障の後) の 4 つで、状態と出来事の組を 1 件ずつ確かめる。
+ */
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, mock, test } from "node:test";
+import {
+  createModuleWorker,
+  SessionWorker,
+  SessionWorkerError,
+  type SessionWorkerErrorCode,
+} from "../src/session-worker.ts";
+import { createFakeWorkerPort, type FakeWorkerPort } from "./support/ports.ts";
+
+const EMPTY_MODULE = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
+const LOCK_TIMEOUT_MS = 10_000;
+
+/** 約束の結果を、待たずに読めるようにする。 */
+function observe(promise: Promise<unknown>): { outcome: string } {
+  const state = { outcome: "pending" };
+  promise.then(
+    () => {
+      state.outcome = "resolved";
+    },
+    (error: unknown) => {
+      state.outcome = error instanceof SessionWorkerError ? error.code : "unexpected";
+    },
+  );
+  return state;
+}
+
+/** 解決済みの約束の後続処理を進める。 */
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+const rejectsWith = (code: SessionWorkerErrorCode) => (error: unknown) =>
+  error instanceof SessionWorkerError && error.code === code;
+
+async function startSession(lockTimeoutMs?: number) {
+  const port = createFakeWorkerPort();
+  const options = { module: EMPTY_MODULE, createWorker: () => port };
+  const started = SessionWorker.start(
+    lockTimeoutMs === undefined ? options : { ...options, lockTimeoutMs },
+  );
+  port.reply("init", 0);
+  return { port, session: await started };
+}
+
+type StateName = "running" | "locking" | "closed" | "crashed";
+
+interface Fixture {
+  readonly port: FakeWorkerPort;
+  readonly session: SessionWorker;
+  /** 状態を作る前に送り、応答していない解錠の要求。 */
+  readonly pending: { outcome: string };
+  /** `lock` の結果。呼んでいない場合は `undefined`。 */
+  readonly lock: { outcome: string } | undefined;
+}
+
+/** 指定の状態を作る。どの状態でも、先に 1 件の解錠の要求を送っておく。 */
+async function enter(state: StateName): Promise<Fixture> {
+  const { port, session } = await startSession();
+  const pending = observe(session.unlockPassword(Uint8Array.of(1, 2, 3)));
+  let lock: { outcome: string } | undefined;
+  if (state === "locking" || state === "closed") {
+    lock = observe(session.lock());
+  }
+  if (state === "closed") {
+    port.reply("unlockPassword", 0);
+    port.reply("shutdown", 0);
+  }
+  if (state === "crashed") {
+    port.fail();
+  }
+  await settle();
+  return { port, session, pending, lock };
+}
+
+type EventName =
+  | "reply"
+  | "allocationFailed"
+  | "shutdownConfirmed"
+  | "shutdownRejected"
+  | "fatal"
+  | "portFailure"
+  | "malformed"
+  | "unknownId"
+  | "timeout";
+
+const EVENTS: Record<EventName, (port: FakeWorkerPort) => void> = {
+  reply: (port) => port.reply("unlockPassword", 4),
+  allocationFailed: (port) =>
+    port.emit({ type: "allocationFailed", id: port.idOf("unlockPassword") }),
+  shutdownConfirmed: (port) => port.reply("shutdown", 0),
+  shutdownRejected: (port) => port.reply("shutdown", 5),
+  fatal: (port) => port.emit({ type: "fatal" }),
+  portFailure: (port) => port.fail(),
+  malformed: (port) => port.emit(null),
+  unknownId: (port) => port.emit({ type: "reply", id: 9_999, status: 0 }),
+  timeout: () => mock.timers.tick(LOCK_TIMEOUT_MS),
+};
+
+interface Cell {
+  readonly state: StateName;
+  readonly event: EventName;
+  readonly next: StateName;
+  readonly pending: string;
+  readonly lock: string | undefined;
+}
+
+const cell = (
+  state: StateName,
+  event: EventName,
+  next: StateName,
+  pending: string,
+  lock?: string,
+): Cell => ({ state, event, next, pending, lock });
+
+const CELLS: Cell[] = [
+  cell("running", "reply", "running", "resolved"),
+  cell("running", "allocationFailed", "running", "allocationFailed"),
+  cell("running", "fatal", "crashed", "crashed"),
+  cell("running", "portFailure", "crashed", "crashed"),
+  cell("running", "malformed", "crashed", "crashed"),
+  cell("running", "unknownId", "crashed", "crashed"),
+  // 施錠していない間は、タイマーが無い。
+  cell("running", "timeout", "running", "pending"),
+
+  // 先行する要求の応答は、施錠の応答より前に届く。
+  cell("locking", "reply", "locking", "resolved", "pending"),
+  cell("locking", "allocationFailed", "locking", "allocationFailed", "pending"),
+  // 先行する要求の応答が無いまま停止の応答が届いた場合、残る要求は打ち切る。
+  cell("locking", "shutdownConfirmed", "closed", "closed", "resolved"),
+  cell("locking", "shutdownRejected", "closed", "closed", "lockNotConfirmed"),
+  cell("locking", "fatal", "closed", "crashed", "lockNotConfirmed"),
+  cell("locking", "portFailure", "closed", "crashed", "lockNotConfirmed"),
+  cell("locking", "malformed", "closed", "crashed", "lockNotConfirmed"),
+  cell("locking", "unknownId", "closed", "crashed", "lockNotConfirmed"),
+  cell("locking", "timeout", "closed", "closed", "lockNotConfirmed"),
+
+  // 停止した Worker から遅れて届く通知は無視する。
+  cell("closed", "reply", "closed", "resolved", "resolved"),
+  cell("closed", "allocationFailed", "closed", "resolved", "resolved"),
+  cell("closed", "shutdownConfirmed", "closed", "resolved", "resolved"),
+  cell("closed", "shutdownRejected", "closed", "resolved", "resolved"),
+  cell("closed", "fatal", "closed", "resolved", "resolved"),
+  cell("closed", "portFailure", "closed", "resolved", "resolved"),
+  cell("closed", "malformed", "closed", "resolved", "resolved"),
+  cell("closed", "unknownId", "closed", "resolved", "resolved"),
+  cell("closed", "timeout", "closed", "resolved", "resolved"),
+
+  cell("crashed", "reply", "crashed", "crashed"),
+  cell("crashed", "allocationFailed", "crashed", "crashed"),
+  cell("crashed", "fatal", "crashed", "crashed"),
+  cell("crashed", "portFailure", "crashed", "crashed"),
+  cell("crashed", "malformed", "crashed", "crashed"),
+  cell("crashed", "unknownId", "crashed", "crashed"),
+  cell("crashed", "timeout", "crashed", "crashed"),
+];
+
+describe("SessionWorker の状態と出来事", () => {
+  beforeEach(() => mock.timers.enable({ apis: ["setTimeout"] }));
+  afterEach(() => mock.timers.reset());
+
+  for (const expected of CELLS) {
+    test(`${expected.state} の ${expected.event} の後は ${expected.next}`, async () => {
+      const fixture = await enter(expected.state);
+
+      EVENTS[expected.event](fixture.port);
+      await settle();
+
+      assert.equal(fixture.pending.outcome, expected.pending);
+      assert.equal(fixture.lock?.outcome, expected.lock);
+      const ended = expected.next === "closed" || expected.next === "crashed";
+      assert.equal(fixture.port.terminations, ended ? 1 : 0);
+
+      // 次の要求の扱いで、遷移先の状態を確かめる。
+      const sentBefore = fixture.port.sent.length;
+      const probe = observe(fixture.session.open(Uint8Array.of(1)));
+      await settle();
+      const accepted = expected.next === "running";
+      assert.equal(fixture.port.sent.length, sentBefore + (accepted ? 1 : 0));
+      const rejection = expected.next === "crashed" ? "crashed" : "closed";
+      assert.equal(probe.outcome, accepted ? "pending" : rejection);
+    });
+  }
+
+  for (const state of ["running", "locking", "closed", "crashed"] as const) {
+    test(`${state} の lock の結果`, async () => {
+      const fixture = await enter(state);
+      const sentBefore = fixture.port.sent.length;
+
+      const again = observe(fixture.session.lock());
+      await settle();
+
+      const shutdowns = fixture.port.sent.slice(sentBefore).map((message) => message.op);
+      assert.deepEqual(shutdowns, state === "running" ? ["shutdown"] : []);
+      const outcome = {
+        running: "pending",
+        locking: "pending",
+        closed: "resolved",
+        crashed: "lockNotConfirmed",
+      }[state];
+      assert.equal(again.outcome, outcome);
+    });
+  }
+
+  test("施錠は、停止の応答が届くまで Worker を停止しない", async () => {
+    const { port, session } = await startSession();
+    const lock = observe(session.lock());
+    await settle();
+    assert.equal(port.terminations, 0);
+    assert.equal(lock.outcome, "pending");
+
+    port.reply("shutdown", 0);
+    await settle();
+
+    assert.equal(port.terminations, 1);
+    assert.equal(lock.outcome, "resolved");
+  });
+
+  test("施錠の重複した呼び出しは、停止の要求を 1 回だけ送り、同じ結果になる", async () => {
+    const { port, session } = await startSession();
+    const first = observe(session.lock());
+    const second = observe(session.lock());
+    port.reply("shutdown", 0);
+    await settle();
+
+    assert.equal(port.sent.filter((message) => message.op === "shutdown").length, 1);
+    assert.deepEqual([first.outcome, second.outcome], ["resolved", "resolved"]);
+  });
+
+  test("上限で失敗した施錠の後の呼び出しも、同じ失敗になる", async () => {
+    const { session } = await startSession();
+    const first = observe(session.lock());
+    mock.timers.tick(LOCK_TIMEOUT_MS);
+    await settle();
+
+    await assert.rejects(session.lock(), rejectsWith("lockNotConfirmed"));
+    assert.equal(first.outcome, "lockNotConfirmed");
+  });
+
+  for (const [label, option, limit] of [
+    ["既定の上限", undefined, LOCK_TIMEOUT_MS],
+    ["指定の上限", 250, 250],
+  ] as const) {
+    test(`${label}の直前は待ち、ちょうどで打ち切る`, async () => {
+      const { port, session } = await startSession(option);
+      const lock = observe(session.lock());
+
+      mock.timers.tick(limit - 1);
+      await settle();
+      assert.deepEqual([lock.outcome, port.terminations], ["pending", 0]);
+
+      mock.timers.tick(1);
+      await settle();
+      assert.deepEqual([lock.outcome, port.terminations], ["lockNotConfirmed", 1]);
+    });
+  }
+
+  test("施錠に成功した後は、タイマーが経過しても停止を繰り返さない", async () => {
+    const { port, session } = await startSession();
+    const lock = observe(session.lock());
+    port.reply("shutdown", 0);
+    await settle();
+    mock.timers.tick(LOCK_TIMEOUT_MS * 2);
+    await settle();
+
+    assert.deepEqual([lock.outcome, port.terminations], ["resolved", 1]);
+  });
+});
+
+describe("SessionWorker のタイマー", () => {
+  const timers = () =>
+    process.getActiveResourcesInfo().filter((resource) => resource === "Timeout").length;
+
+  for (const [label, act] of [
+    ["停止の応答", (port: FakeWorkerPort) => port.reply("shutdown", 0)],
+    ["故障", (port: FakeWorkerPort) => port.fail()],
+  ] as const) {
+    test(`${label}で終わった施錠は、タイマーを残さない`, async () => {
+      const { port, session } = await startSession();
+      const before = timers();
+      const lock = observe(session.lock());
+      assert.equal(timers(), before + 1);
+
+      act(port);
+      await settle();
+
+      assert.notEqual(lock.outcome, "pending");
+      assert.equal(timers(), before);
+    });
+  }
+});
+
+describe("SessionWorker の開始", () => {
+  test("モジュールを渡す初期化の要求を送り、応答の後にセッションを返す", async () => {
+    const port = createFakeWorkerPort();
+    const started = observe(SessionWorker.start({ module: EMPTY_MODULE, createWorker: () => port }));
+    await settle();
+    assert.equal(started.outcome, "pending");
+    assert.equal(port.sent[0]?.op, "init");
+    assert.ok(port.sent[0]?.["module"] instanceof WebAssembly.Module);
+
+    port.reply("init", 0);
+    await settle();
+
+    assert.equal(started.outcome, "resolved");
+    assert.equal(port.terminations, 0);
+  });
+
+  for (const [label, act] of [
+    ["fatal の通知", (port: FakeWorkerPort) => port.emit({ type: "fatal" })],
+    ["Worker の例外", (port: FakeWorkerPort) => port.fail()],
+    ["成功でない応答", (port: FakeWorkerPort) => port.reply("init", 3)],
+    ["不正な通知", (port: FakeWorkerPort) => port.emit("ready")],
+  ] as const) {
+    test(`${label}が原因の開始の失敗は startFailed で、Worker を 1 回停止する`, async () => {
+      const port = createFakeWorkerPort();
+      const started = SessionWorker.start({ module: EMPTY_MODULE, createWorker: () => port });
+      act(port);
+
+      await assert.rejects(started, rejectsWith("startFailed"));
+      assert.equal(port.terminations, 1);
+    });
+  }
+
+  test("Worker の生成の例外は、元の内容を含まない startFailed になる", async () => {
+    const started = SessionWorker.start({
+      module: EMPTY_MODULE,
+      createWorker: () => {
+        throw new Error("canary-create");
+      },
+    });
+
+    await assert.rejects(started, (error: unknown) => {
+      assert.ok(error instanceof SessionWorkerError);
+      assert.equal(error.code, "startFailed");
+      assert.equal(error.cause, undefined);
+      assert.ok(!`${error.message}${error.stack}`.includes("canary-create"));
+      return true;
+    });
+  });
+
+  for (const method of ["listen", "postMessage"] as const) {
+    test(`${method} の例外は startFailed になり、Worker を 1 回停止する`, async () => {
+      const port = createFakeWorkerPort();
+      port[method] = () => {
+        throw new Error("送受信口の失敗");
+      };
+      const started = SessionWorker.start({ module: EMPTY_MODULE, createWorker: () => port });
+
+      await assert.rejects(started, rejectsWith("startFailed"));
+      assert.equal(port.terminations, 1);
+    });
+  }
+
+  for (const lockTimeoutMs of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31]) {
+    test(`施錠の上限 ${lockTimeoutMs} は RangeError になり、Worker を作らない`, async () => {
+      let created = 0;
+      const started = SessionWorker.start({
+        module: EMPTY_MODULE,
+        lockTimeoutMs,
+        createWorker: () => {
+          created += 1;
+          return createFakeWorkerPort();
+        },
+      });
+
+      await assert.rejects(started, RangeError);
+      assert.equal(created, 0);
+    });
+  }
+
+  for (const lockTimeoutMs of [0, 2_147_483_647]) {
+    test(`施錠の上限 ${lockTimeoutMs} を受け付ける`, async () => {
+      const { port, session } = await startSession(lockTimeoutMs);
+
+      const lock = session.lock();
+      port.reply("shutdown", 0);
+
+      await lock;
+      assert.equal(port.terminations, 1);
+    });
+  }
+
+  test("故障の後の開始は、新しい Worker を作って成功する", async () => {
+    const ports: FakeWorkerPort[] = [];
+    const createWorker = () => {
+      const port = createFakeWorkerPort();
+      ports.push(port);
+      return port;
+    };
+    const begin = async () => {
+      const started = SessionWorker.start({ module: EMPTY_MODULE, createWorker });
+      ports.at(-1)?.reply("init", 0);
+      return started;
+    };
+    const first = await begin();
+    ports[0]?.fail();
+
+    const second = await begin();
+
+    assert.equal(ports.length, 2);
+    assert.deepEqual([ports[0]?.terminations, ports[1]?.terminations], [1, 0]);
+    await assert.rejects(first.open(Uint8Array.of(1)), rejectsWith("crashed"));
+    const opened = second.open(Uint8Array.of(1));
+    ports[1]?.reply("open", 0);
+    assert.equal(await opened, 0);
+  });
+});
+
+describe("SessionWorker の受け渡し", () => {
+  for (const op of ["unlockPassword", "unlockRecoveryCode"] as const) {
+    test(`${op} は秘密を転送し、呼び出し元の配列をゼロで上書きする`, async () => {
+      const { port, session } = await startSession();
+      const secret = Uint8Array.of(11, 22, 33);
+
+      const result = session[op](secret);
+
+      assert.deepEqual([...secret], [0, 0, 0]);
+      const buffer = port.transferred.at(-1);
+      assert.equal(buffer?.byteLength, 0);
+      const received = port.sent.at(-1)?.["secret"] as ArrayBuffer;
+      assert.deepEqual([...new Uint8Array(received)], [11, 22, 33]);
+      port.reply(op, 4);
+      assert.equal(await result, 4);
+    });
+  }
+
+  test("部分ビューの秘密は、ビューの範囲だけを渡して消去する", async () => {
+    const { port, session } = await startSession();
+    const whole = Uint8Array.of(1, 2, 3, 4, 5, 6);
+
+    void session.unlockPassword(whole.subarray(2, 4));
+
+    const received = port.sent.at(-1)?.["secret"] as ArrayBuffer;
+    assert.deepEqual([...new Uint8Array(received)], [3, 4]);
+    assert.deepEqual([...whole], [1, 2, 0, 0, 5, 6]);
+  });
+
+  test("プール上の Buffer の秘密も渡せる", async () => {
+    const { port, session } = await startSession();
+    const secret = Buffer.from("pw");
+    assert.ok(secret.buffer.byteLength > secret.length);
+
+    void session.unlockPassword(secret);
+
+    const received = port.sent.at(-1)?.["secret"] as ArrayBuffer;
+    assert.equal(new TextDecoder().decode(received), "pw");
+    assert.deepEqual([...secret], [0, 0]);
+  });
+
+  for (const state of ["closed", "crashed"] as const) {
+    test(`${state} で拒否した解錠も、秘密を消去し、送信しない`, async () => {
+      const { port, session } = await enter(state);
+      const secret = Uint8Array.of(11, 22, 33);
+      const sentBefore = port.sent.length;
+
+      await assert.rejects(session.unlockPassword(secret), rejectsWith(state));
+
+      assert.deepEqual([...secret], [0, 0, 0]);
+      assert.equal(port.sent.length, sentBefore);
+    });
+  }
+
+  test("拒否する取得と読み込みは、何も送信しない", async () => {
+    const { port, session } = await enter("locking");
+    const sentBefore = port.sent.length;
+
+    await assert.rejects(session.open(Uint8Array.of(1)), rejectsWith("closed"));
+    await assert.rejects(session.getSecretField(Uint8Array.of(1), 3), rejectsWith("closed"));
+
+    assert.equal(port.sent.length, sentBefore);
+    port.reply("shutdown", 0);
+  });
+
+  test("送信に失敗した秘密は消去し、Worker を停止する", async () => {
+    const { port, session } = await startSession();
+    let unsent: ArrayBuffer | undefined;
+    port.postMessage = (_message, transfer) => {
+      unsent = transfer[0];
+      throw new Error("送信の失敗");
+    };
+    const secret = Uint8Array.of(11, 22, 33);
+
+    await assert.rejects(session.unlockPassword(secret), rejectsWith("crashed"));
+
+    assert.ok(unsent);
+    assert.deepEqual([...new Uint8Array(unsent)], [0, 0, 0]);
+    assert.deepEqual([...secret], [0, 0, 0]);
+    assert.equal(port.terminations, 1);
+  });
+
+  test("Vault と識別子は呼び出し元の配列を変えずに渡す", async () => {
+    const { port, session } = await startSession();
+    const vault = Uint8Array.of(70, 86);
+    const entryId = Uint8Array.of(9, 8, 7);
+
+    void session.open(vault);
+    void session.getSecretField(entryId, 6);
+
+    assert.deepEqual([...vault], [70, 86]);
+    assert.deepEqual([...entryId], [9, 8, 7]);
+    const [open, get] = port.sent.slice(-2);
+    assert.deepEqual([...new Uint8Array(open?.["vault"] as ArrayBuffer)], [70, 86]);
+    assert.deepEqual([...new Uint8Array(get?.["entryId"] as ArrayBuffer)], [9, 8, 7]);
+    assert.equal(get?.["field"], 6);
+  });
+
+  for (const [label, view] of [
+    ["プール上の Buffer", () => Buffer.from([70, 86])],
+    ["部分ビュー", () => Uint8Array.of(1, 70, 86, 2).subarray(1, 3)],
+  ] as const) {
+    test(`${label}の Vault と識別子は、ビューの範囲だけを渡す`, async () => {
+      const { port, session } = await startSession();
+      const vault = view();
+      const entryId = view();
+      assert.ok(vault.buffer.byteLength > vault.length);
+
+      void session.open(vault);
+      void session.getSecretField(entryId, 3);
+
+      const [open, get] = port.sent.slice(-2);
+      assert.deepEqual([...new Uint8Array(open?.["vault"] as ArrayBuffer)], [70, 86]);
+      assert.deepEqual([...new Uint8Array(get?.["entryId"] as ArrayBuffer)], [70, 86]);
+      assert.deepEqual([...vault], [70, 86]);
+      assert.deepEqual([...entryId], [70, 86]);
+      assert.equal(port.terminations, 0);
+    });
+  }
+
+  test("空の値の取得は、長さ 0 の値を返す", async () => {
+    const { port, session } = await startSession();
+
+    const found = session.getSecretField(Uint8Array.of(1), 6);
+    port.reply("getSecretField", 0, new ArrayBuffer(0));
+
+    assert.deepEqual(await found, { status: 0, value: new Uint8Array(0) });
+  });
+
+  test("取得の成功は値を返し、失敗は値を返さない", async () => {
+    const { port, session } = await startSession();
+    const found = session.getSecretField(Uint8Array.of(1), 3);
+    port.reply("getSecretField", 0, Uint8Array.of(5, 6).buffer);
+    const value = await found;
+    assert.equal(value.status, 0);
+    assert.deepEqual([...(value.value ?? [])], [5, 6]);
+
+    const missing = session.getSecretField(Uint8Array.of(1), 3);
+    port.reply("getSecretField", 2);
+    assert.deepEqual(await missing, { status: 2 });
+  });
+
+  for (const state of ["closed", "crashed"] as const) {
+    test(`${state} に遅れて届いた値は消去する`, async () => {
+      const { port } = await enter(state);
+      const output = Uint8Array.of(5, 6);
+
+      port.emit({ type: "reply", id: 2, status: 0, output: output.buffer });
+
+      assert.deepEqual([...output], [0, 0]);
+    });
+  }
+
+  test("対応する要求の無い値は消去する", async () => {
+    const { port } = await startSession();
+    const output = Uint8Array.of(5, 6);
+
+    port.emit({ type: "reply", id: 9_999, status: 0, output: output.buffer });
+
+    assert.deepEqual([...output], [0, 0]);
+  });
+});
+
+describe("既定の Worker", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+  afterEach(() => {
+    if (original === undefined) {
+      Reflect.deleteProperty(globalThis, "Worker");
+    } else {
+      Object.defineProperty(globalThis, "Worker", original);
+    }
+  });
+
+  /** `Worker` の生成の引数と、操作を記録する。 */
+  function stubWorker() {
+    const record = {
+      args: [] as unknown[],
+      posted: [] as unknown[],
+      terminations: 0,
+      instance: undefined as Record<string, (event: unknown) => void> | undefined,
+    };
+    Object.defineProperty(globalThis, "Worker", {
+      configurable: true,
+      value: class {
+        constructor(...args: unknown[]) {
+          record.args = args;
+          record.instance = this as unknown as Record<string, (event: unknown) => void>;
+        }
+        postMessage(message: unknown, transfer: unknown) {
+          record.posted.push([message, transfer]);
+        }
+        terminate() {
+          record.terminations += 1;
+        }
+      },
+    });
+    return record;
+  }
+
+  test("worker.js を ES モジュールの Worker として起動する", () => {
+    const record = stubWorker();
+
+    const port = createModuleWorker();
+
+    const [url, options] = record.args;
+    assert.ok(url instanceof URL);
+    assert.equal(url.href, new URL("../src/worker.js", import.meta.url).href);
+    assert.deepEqual(options, { type: "module" });
+    port.postMessage("要求", []);
+    port.terminate();
+    assert.deepEqual(record.posted, [["要求", []]]);
+    assert.equal(record.terminations, 1);
+  });
+
+  test("通知を届け、例外のイベントは親へ伝えずに故障として扱う", () => {
+    const record = stubWorker();
+    const messages: unknown[] = [];
+    let failures = 0;
+    createModuleWorker().listen({
+      message: (data) => messages.push(data),
+      failure: () => {
+        failures += 1;
+      },
+    });
+    let prevented = 0;
+
+    record.instance?.["onmessage"]?.({ data: "応答" });
+    record.instance?.["onmessageerror"]?.({});
+    record.instance?.["onerror"]?.({
+      preventDefault: () => {
+        prevented += 1;
+      },
+    });
+
+    assert.deepEqual(messages, ["応答"]);
+    assert.equal(failures, 2);
+    assert.equal(prevented, 1);
+  });
+});

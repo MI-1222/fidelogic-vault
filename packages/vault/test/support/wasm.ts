@@ -21,11 +21,13 @@ export interface VaultExports extends AllocatorExports {
     now: bigint,
     idOut: number,
   ): number;
+  fidelogic_wasm_vault_seal(handle: number, expectedEpoch: bigint, out: number): number;
   fidelogic_wasm_vault_lock(handle: number): number;
   fidelogic_wasm_vault_destroy(handle: number): number;
 }
 
-const WASM_URL = new URL(
+/** 本番ビルドの `profile-vault` の場所。 */
+export const WASM_URL = new URL(
   "../../../../target/wasm-size/fidelogic_vault_prod_opt.wasm",
   import.meta.url,
 );
