@@ -261,7 +261,8 @@ export class VaultSession {
   #metadata: VaultMetadata;
 
   static {
-    createSession = (worker, metadata) => new VaultSession(INTERNAL, worker, metadata);
+    createSession = (worker, metadata): VaultSession =>
+      new VaultSession(INTERNAL, worker, metadata);
   }
 
   private constructor(token: symbol, worker: SessionWorker, metadata: VaultMetadata) {

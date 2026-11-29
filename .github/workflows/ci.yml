@@ -120,6 +120,14 @@ jobs:
         working-directory: packages/vault
         run: npm run typecheck
 
+      - name: Lint the TypeScript package (forbidden string and crypto APIs)
+        working-directory: packages/vault
+        run: npm run lint
+
+      - name: Check the JavaScript size gate and runtime dependencies
+        working-directory: packages/vault
+        run: npm run size
+
       - name: Test the TypeScript package against the production Wasm
         working-directory: packages/vault
         run: npm test

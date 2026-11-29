@@ -190,10 +190,10 @@ export function createModuleWorker(): WorkerPort {
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   return {
     postMessage: (message, transfer) => worker.postMessage(message, transfer),
-    listen(listener) {
-      worker.onmessage = (event) => listener.message(event.data);
-      worker.onmessageerror = () => listener.failure();
-      worker.onerror = (event) => {
+    listen(listener): void {
+      worker.onmessage = (event): void => listener.message(event.data);
+      worker.onmessageerror = (): void => listener.failure();
+      worker.onerror = (event): void => {
         // 例外の内容を、親のグローバルスコープへ伝えない。
         event.preventDefault();
         listener.failure();
