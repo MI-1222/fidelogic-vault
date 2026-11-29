@@ -608,12 +608,15 @@ pub unsafe extern "C" fn fidelogic_wasm_x25519_dh(
     }
 }
 
-#[cfg(feature = "profile-vault")]
+#[cfg(all(feature = "profile-vault", any(test, feature = "ci-inspection")))]
 /// Argon2id 鍵導出の外部 C ABI エクスポート関数。
 ///
 /// Wasm 環境向け本番パラメータ ([`fidelogic_core::Argon2Params::for_wasm`]: 46 MiB, t=1, p=1) を適用し、
 /// パスワードおよびソルトから指定された出力長 (`out_len`) の鍵を導出する。
 /// パラメータ検証または計算処理でエラーが発生した場合は、出力バッファを直ちに揮発性ゼロ消去する。
+///
+/// 導出した鍵を呼び出し元のバッファへ書き出すため、本番のビルドには含めない。
+/// 逆アセンブル検査の起点として、`ci-inspection` を有効にしたビルドとテストだけに含める。
 ///
 /// # Safety
 ///
@@ -686,7 +689,7 @@ pub unsafe extern "C" fn fidelogic_wasm_kdf_derive_key(
 }
 
 /// Vault 暗号化・復号 C ABI 関数の共通検証結果を保持する内部構造体。
-#[cfg(feature = "profile-vault")]
+#[cfg(all(feature = "profile-vault", any(test, feature = "ci-inspection")))]
 struct VaultOpParams<'a> {
     cipher: fidelogic_core::VaultCipher,
     nonce: &'a [u8],
@@ -700,7 +703,7 @@ struct VaultOpParams<'a> {
 ///
 /// 非 NULL の各ポインタは指定された長さの有効なメモリ領域を指し、
 /// 返却されるライフタイム `'a` の間は他の参照とエイリアシング規則に違反しないこと。
-#[cfg(feature = "profile-vault")]
+#[cfg(all(feature = "profile-vault", any(test, feature = "ci-inspection")))]
 #[allow(clippy::too_many_arguments)]
 unsafe fn parse_vault_params<'a>(
     suite_id: u8,
@@ -738,11 +741,14 @@ unsafe fn parse_vault_params<'a>(
     })
 }
 
-#[cfg(feature = "profile-vault")]
+#[cfg(all(feature = "profile-vault", any(test, feature = "ci-inspection")))]
 /// Vault インプレース分離暗号化の外部 C ABI エクスポート関数。
 ///
 /// 提供された平文バッファをその場で暗号化 (インプレース) し、生成された 16 バイトの認証タグを
 /// `tag_out_ptr` へ書き込む。
+///
+/// 鍵を呼び出し元から受け取るため、本番のビルドには含めない。
+/// 逆アセンブル検査の起点として、`ci-inspection` を有効にしたビルドとテストだけに含める。
 ///
 /// # Safety
 ///
@@ -815,12 +821,15 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_encrypt(
     }
 }
 
-#[cfg(feature = "profile-vault")]
+#[cfg(all(feature = "profile-vault", any(test, feature = "ci-inspection")))]
 /// Vault インプレース分離復号の外部 C ABI エクスポート関数。
 ///
 /// 提供された暗号文バッファと 16 バイトの認証タグを検証し、真正性が確認された場合に
 /// 暗号文をインプレースで平文へ復号する。
 /// 認証に失敗した場合は、平文バッファの内容を直ちに揮発性ゼロ消去する。
+///
+/// 鍵を呼び出し元から受け取るため、本番のビルドには含めない。
+/// 逆アセンブル検査の起点として、`ci-inspection` を有効にしたビルドとテストだけに含める。
 ///
 /// # Safety
 ///
