@@ -1,8 +1,0 @@
-{
-  // テストの型検査。テストは Node.js で実行する。
-  "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "types": ["node"]
-  },
-  "include": ["src", "test"]
-}
