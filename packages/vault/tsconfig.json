@@ -2,7 +2,7 @@
   // 配布する `src` の型検査。Node.js の型を読み込まず、Worker で使える API だけを許可する。
   "compilerOptions": {
     "target": "ES2022",
-    "lib": ["ES2022", "WebWorker"],
+    "lib": ["ES2022", "ESNext.Disposable", "WebWorker"],
     "types": [],
     "module": "NodeNext",
     "strict": true,

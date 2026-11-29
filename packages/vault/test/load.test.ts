@@ -695,3 +695,23 @@ describe("モジュールの形の検査", () => {
     assert.equal(calls.length, 0);
   });
 });
+
+describe("読み込みの指定の型", () => {
+  for (const [label, value] of [
+    ["null", null],
+    ["undefined", undefined],
+    ["数値", 1],
+    ["URL の文字列", "https://example.com/vault.wasm"],
+    ["真偽値", true],
+  ] as const) {
+    test(`${label}の指定は、取得せずに固定のメッセージの TypeError になる`, async () => {
+      const calls = stubFetch(() => wasmResponse(VAULT_BYTES));
+
+      await assert.rejects(loadVaultModule(value as never), {
+        name: "TypeError",
+        message: "指定がオブジェクトではありません。",
+      });
+      assert.equal(calls.length, 0);
+    });
+  }
+});

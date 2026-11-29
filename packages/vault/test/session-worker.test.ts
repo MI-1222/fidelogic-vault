@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, mock, test } from "node:test";
 import {
+  assertTimeouts,
   createModuleWorker,
   SessionWorker,
   SessionWorkerError,
@@ -1043,4 +1044,321 @@ describe("既定の Worker", () => {
     assert.equal(failures, 2);
     assert.equal(prevented, 1);
   });
+});
+
+/** 範囲外の上限の時間。 */
+const INVALID_TIMEOUTS = [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31, "10", null];
+
+const timerCount = () =>
+  process.getActiveResourcesInfo().filter((resource) => resource === "Timeout").length;
+
+describe("上限の時間の指定の検査", () => {
+  for (const option of ["lockTimeoutMs", "startTimeoutMs", "createTimeoutMs"] as const) {
+    for (const value of [0, 1, 2_147_483_647, undefined]) {
+      test(`${option} の ${value} を受け付ける`, () => {
+        assert.doesNotThrow(() => assertTimeouts({ [option]: value }));
+      });
+    }
+    for (const value of INVALID_TIMEOUTS) {
+      test(`${option} の ${String(value)} は RangeError になる`, () => {
+        const message = {
+          lockTimeoutMs: "施錠の上限の指定が範囲外です。",
+          startTimeoutMs: "開始の上限の指定が範囲外です。",
+          createTimeoutMs: "作成の上限の指定が範囲外です。",
+        }[option];
+        assert.throws(() => assertTimeouts({ [option]: value as number }), {
+          name: "RangeError",
+          message,
+        });
+      });
+    }
+  }
+
+  test("空の指定を受け付ける", () => {
+    assert.doesNotThrow(() => assertTimeouts({}));
+  });
+});
+
+describe("SessionWorker の開始の上限", () => {
+  beforeEach(() => mock.timers.enable({ apis: ["setTimeout"] }));
+  afterEach(() => mock.timers.reset());
+
+  for (const [label, option, limit] of [
+    ["既定の上限", undefined, 10_000],
+    ["指定の上限", 250, 250],
+    ["上限 0", 0, 0],
+  ] as const) {
+    test(`初期化の応答が無い場合、${label}の直前は待ち、ちょうどで startFailed になる`, async () => {
+      const port = createFakeWorkerPort();
+      const started = observe(
+        SessionWorker.start({
+          module: EMPTY_MODULE,
+          createWorker: () => port,
+          ...(option === undefined ? {} : { startTimeoutMs: option }),
+        }),
+      );
+
+      if (limit > 0) {
+        mock.timers.tick(limit - 1);
+        await settle();
+        assert.deepEqual([started.outcome, port.terminations], ["pending", 0]);
+      }
+
+      mock.timers.tick(1);
+      await settle();
+      assert.deepEqual([started.outcome, port.terminations], ["startFailed", 1]);
+
+      // 停止の後に届いた初期化の応答は、結果を変えない。
+      port.reply("init", 0);
+      await settle();
+      assert.deepEqual([started.outcome, port.terminations], ["startFailed", 1]);
+    });
+  }
+
+  test("開始に成功した後は、上限を過ぎても停止しない", async () => {
+    const port = createFakeWorkerPort();
+    const started = SessionWorker.start({ module: EMPTY_MODULE, createWorker: () => port });
+    port.reply("init", 0);
+    const session = await started;
+
+    mock.timers.tick(20_000);
+    await settle();
+
+    assert.equal(port.terminations, 0);
+    const opened = observe(session.open(Uint8Array.of(1)));
+    await settle();
+    assert.equal(port.sent.at(-1)?.op, "open");
+    assert.equal(opened.outcome, "pending");
+  });
+
+  for (const value of INVALID_TIMEOUTS) {
+    test(`開始の上限 ${String(value)} は RangeError になり、Worker を作らない`, async () => {
+      let created = 0;
+      const started = SessionWorker.start({
+        module: EMPTY_MODULE,
+        startTimeoutMs: value as number,
+        createWorker: () => {
+          created += 1;
+          return createFakeWorkerPort();
+        },
+      });
+
+      await assert.rejects(started, { name: "RangeError", message: "開始の上限の指定が範囲外です。" });
+      assert.equal(created, 0);
+    });
+  }
+});
+
+describe("SessionWorker の開始のタイマー", () => {
+  for (const [label, act] of [
+    ["成功の応答", (port: FakeWorkerPort) => port.reply("init", 0)],
+    ["失敗の応答", (port: FakeWorkerPort) => port.reply("init", 3)],
+    ["故障", (port: FakeWorkerPort) => port.fail()],
+  ] as const) {
+    test(`${label}で終わった開始は、タイマーを残さない`, async () => {
+      const before = timerCount();
+      const port = createFakeWorkerPort();
+      const started = SessionWorker.start({ module: EMPTY_MODULE, createWorker: () => port });
+      assert.equal(timerCount(), before + 1);
+
+      act(port);
+      await started.catch(() => {});
+
+      assert.equal(timerCount(), before);
+    });
+  }
+
+  test("Worker の生成に失敗した開始は、タイマーを残さない", async () => {
+    const before = timerCount();
+    const started = SessionWorker.start({
+      module: EMPTY_MODULE,
+      createWorker: () => {
+        throw new Error("生成の失敗");
+      },
+    });
+
+    await assert.rejects(started, rejectsWith("startFailed"));
+    assert.equal(timerCount(), before);
+  });
+});
+
+describe("SessionWorker の作成の上限", () => {
+  beforeEach(() => mock.timers.enable({ apis: ["setTimeout"] }));
+  afterEach(() => mock.timers.reset());
+
+  /** 作成を始め、初期化の応答まで進める。 */
+  async function startCreate(createTimeoutMs?: number) {
+    const port = createFakeWorkerPort();
+    const result = SessionWorker.createVault(
+      {
+        module: EMPTY_MODULE,
+        createWorker: () => port,
+        ...(createTimeoutMs === undefined ? {} : { createTimeoutMs }),
+      },
+      Uint8Array.of(11, 22, 33),
+    );
+    const state = observe(result);
+    port.reply("init", 0);
+    await settle();
+    assert.equal(port.sent.at(-1)?.op, "createVault");
+    return { port, result, state };
+  }
+
+  for (const [label, option, limit] of [
+    ["既定の上限", undefined, 10_000],
+    ["指定の上限", 250, 250],
+  ] as const) {
+    test(`作成の応答が無い場合、${label}の直前は待ち、ちょうどで timedOut になる`, async () => {
+      const { port, state } = await startCreate(option);
+
+      mock.timers.tick(limit - 1);
+      await settle();
+      assert.deepEqual([state.outcome, port.terminations], ["pending", 0]);
+
+      mock.timers.tick(1);
+      await settle();
+      assert.deepEqual([state.outcome, port.terminations], ["timedOut", 1]);
+    });
+  }
+
+  test("上限の後に届いた Vault とリカバリーコードは消去する", async () => {
+    const { port, result } = await startCreate();
+    mock.timers.tick(10_000);
+    await assert.rejects(result, rejectsWith("timedOut"));
+    const vault = Uint8Array.of(1, 2);
+    const recoveryCode = Uint8Array.of(3, 4);
+
+    port.reply("createVault", 0, vault.buffer, recoveryCode.buffer);
+
+    assert.deepEqual([...vault, ...recoveryCode], [0, 0, 0, 0]);
+  });
+
+  test("作成の上限は、初期化の後に数え始める", async () => {
+    const port = createFakeWorkerPort();
+    const state = observe(
+      SessionWorker.createVault(
+        { module: EMPTY_MODULE, createWorker: () => port, createTimeoutMs: 100, startTimeoutMs: 500 },
+        Uint8Array.of(1),
+      ),
+    );
+    mock.timers.tick(400);
+    await settle();
+    port.reply("init", 0);
+    await settle();
+
+    mock.timers.tick(99);
+    await settle();
+    assert.equal(state.outcome, "pending");
+
+    mock.timers.tick(1);
+    await settle();
+    assert.equal(state.outcome, "timedOut");
+  });
+
+  test("初期化の応答が無い作成は、開始の上限で startFailed になる", async () => {
+    const port = createFakeWorkerPort();
+    const password = Uint8Array.of(1, 2);
+    const state = observe(
+      SessionWorker.createVault(
+        { module: EMPTY_MODULE, createWorker: () => port, startTimeoutMs: 300 },
+        password,
+      ),
+    );
+
+    mock.timers.tick(300);
+    await settle();
+
+    assert.deepEqual([state.outcome, port.terminations], ["startFailed", 1]);
+    assert.deepEqual([...password], [0, 0]);
+  });
+
+  test("上限より前の応答は成功し、上限を過ぎても停止を繰り返さない", async () => {
+    const { port, result } = await startCreate();
+    mock.timers.tick(9_999);
+    port.reply("createVault", 0, Uint8Array.of(1).buffer, Uint8Array.of(2).buffer);
+    assert.equal((await result).status, 0);
+
+    mock.timers.tick(10_000);
+    await settle();
+
+    assert.equal(port.terminations, 1);
+  });
+
+  for (const [option, message] of [
+    ["createTimeoutMs", "作成の上限の指定が範囲外です。"],
+    ["startTimeoutMs", "開始の上限の指定が範囲外です。"],
+  ] as const) {
+    test(`${option} の範囲外の値は RangeError で、Worker を作らずにパスワードを消去する`, async () => {
+      let created = 0;
+      const password = Uint8Array.of(1, 2, 3);
+
+      const result = SessionWorker.createVault(
+        {
+          module: EMPTY_MODULE,
+          [option]: -1,
+          createWorker: () => {
+            created += 1;
+            return createFakeWorkerPort();
+          },
+        },
+        password,
+      );
+
+      await assert.rejects(result, { name: "RangeError", message });
+      assert.equal(created, 0);
+      assert.deepEqual([...password], [0, 0, 0]);
+    });
+  }
+});
+
+describe("SessionWorker の作成のタイマー", () => {
+  for (const [label, act] of [
+    ["成功の応答", (port: FakeWorkerPort) =>
+      port.reply("createVault", 0, Uint8Array.of(1).buffer, Uint8Array.of(2).buffer)],
+    ["失敗の応答", (port: FakeWorkerPort) => port.reply("createVault", 2)],
+    ["故障", (port: FakeWorkerPort) => port.fail()],
+  ] as const) {
+    test(`${label}で終わった作成は、タイマーを残さない`, async () => {
+      const before = timerCount();
+      const port = createFakeWorkerPort();
+      const result = SessionWorker.createVault(
+        { module: EMPTY_MODULE, createWorker: () => port },
+        Uint8Array.of(1),
+      );
+      port.reply("init", 0);
+      await settle();
+      assert.equal(timerCount(), before + 1);
+
+      act(port);
+      await result.catch(() => {});
+
+      assert.equal(timerCount(), before);
+    });
+  }
+});
+
+describe("SessionWorker の指定の型", () => {
+  for (const [label, value] of [
+    ["null", null],
+    ["undefined", undefined],
+    ["数値", 1],
+    ["文字列", "module"],
+    ["真偽値", true],
+  ] as const) {
+    test(`${label}の開始の指定は、固定のメッセージの TypeError になる`, async () => {
+      await assert.rejects(SessionWorker.start(value as never), {
+        name: "TypeError",
+        message: "指定がオブジェクトではありません。",
+      });
+    });
+
+    test(`${label}の作成の指定は TypeError で、パスワードを消去する`, async () => {
+      const password = Uint8Array.of(1, 2);
+      await assert.rejects(SessionWorker.createVault(value as never, password), {
+        name: "TypeError",
+        message: "指定がオブジェクトではありません。",
+      });
+      assert.deepEqual([...password], [0, 0]);
+    });
+  }
 });

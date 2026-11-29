@@ -25,6 +25,7 @@
  * }
  * ```
  */
+import { assertObject } from "./arguments.ts";
 import type { SessionRequest, SessionResponse, WorkerPort } from "./protocol.ts";
 
 /**
@@ -35,13 +36,15 @@ import type { SessionRequest, SessionResponse, WorkerPort } from "./protocol.ts"
  * - `closed`: 施錠を始めた後の要求か、施錠の終了までに応答の無かった要求。
  * - `lockNotConfirmed`: Worker を停止したが、秘密の消去の完了を確認できていない。
  * - `allocationFailed`: Wasm の領域を確保できず、要求を実行しなかった。セッションは使い続けられる。
+ * - `timedOut`: Vault の作成の応答が、上限の時間までに無かった。Worker は停止している。
  */
 export type SessionWorkerErrorCode =
   | "startFailed"
   | "crashed"
   | "closed"
   | "lockNotConfirmed"
-  | "allocationFailed";
+  | "allocationFailed"
+  | "timedOut";
 
 const ERROR_MESSAGES: Record<SessionWorkerErrorCode, string> = {
   startFailed: "Worker の開始に失敗しました。",
@@ -49,6 +52,7 @@ const ERROR_MESSAGES: Record<SessionWorkerErrorCode, string> = {
   closed: "終了したセッションへの要求に失敗しました。",
   lockNotConfirmed: "秘密の消去の確認に失敗しました。",
   allocationFailed: "Wasm の領域の確保に失敗しました。",
+  timedOut: "応答の上限時間の経過が原因で失敗しました。",
 };
 
 /** Worker を介した操作の失敗。メッセージは種類ごとに固定で、原因の例外や可変の値を含まない。 */
@@ -74,6 +78,12 @@ export interface SessionWorkerOptions {
    * 解錠の鍵導出の実行中は施錠が後回しになるため、鍵導出の所要時間より長くする。
    */
   readonly lockTimeoutMs?: number;
+  /**
+   * 初期化の応答を待つ上限 (ミリ秒)。範囲は `lockTimeoutMs` と同じで、省略した場合は 10,000。
+   *
+   * 超えた場合は Worker を停止し、`startFailed` で失敗する。
+   */
+  readonly startTimeoutMs?: number;
 }
 
 /** 秘密のフィールドの取得の結果。 */
@@ -85,7 +95,36 @@ export interface SecretFieldReply {
 }
 
 /** {@link SessionWorker.createVault} の指定。 */
-export type CreateVaultOptions = Pick<SessionWorkerOptions, "module" | "createWorker">;
+export interface CreateVaultOptions
+  extends Pick<SessionWorkerOptions, "module" | "createWorker" | "startTimeoutMs"> {
+  /**
+   * 作成の応答を待つ上限 (ミリ秒)。範囲は `lockTimeoutMs` と同じで、省略した場合は 10,000。
+   *
+   * 鍵導出の所要時間より長くする。超えた場合は Worker を停止し、`timedOut` で失敗する。
+   */
+  readonly createTimeoutMs?: number;
+}
+
+/** 上限の時間の指定。 */
+export type TimeoutOptions = Pick<SessionWorkerOptions, "lockTimeoutMs" | "startTimeoutMs"> &
+  Pick<CreateVaultOptions, "createTimeoutMs">;
+
+/**
+ * 上限の時間の指定を調べる。いずれも、省略するか 0 以上 2,147,483,647 以下の整数にする。
+ *
+ * @throws {RangeError} 範囲外の指定がある場合。
+ */
+export function assertTimeouts(options: TimeoutOptions): void {
+  for (const [name, message] of TIMEOUT_MESSAGES) {
+    const value: unknown = options[name];
+    if (
+      value !== undefined &&
+      !(Number.isInteger(value) && (value as number) >= 0 && (value as number) <= MAX_TIMER_DELAY_MS)
+    ) {
+      throw new RangeError(message);
+    }
+  }
+}
 
 /** Vault の作成の結果。 */
 export interface CreateVaultReply {
@@ -126,10 +165,19 @@ export interface SealReply {
 }
 
 const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
+const DEFAULT_START_TIMEOUT_MS = 10_000;
+const DEFAULT_CREATE_TIMEOUT_MS = 10_000;
 /** `now` と世代の引数 (`u64`) の上限。 */
 const MAX_U64 = 0xffff_ffff_ffff_ffffn;
 /** タイマーが受け付ける遅延の上限。超える値は、すぐに経過した扱いになる。 */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/** 上限の時間の指定の名前と、範囲外の場合のメッセージ。 */
+const TIMEOUT_MESSAGES: ReadonlyArray<readonly [keyof TimeoutOptions, string]> = [
+  ["lockTimeoutMs", "施錠の上限の指定が範囲外です。"],
+  ["startTimeoutMs", "開始の上限の指定が範囲外です。"],
+  ["createTimeoutMs", "作成の上限の指定が範囲外です。"],
+];
 
 const SUCCESS = 0;
 
@@ -254,29 +302,34 @@ export class SessionWorker {
   /**
    * Worker を起動し、モジュールを初期化する。
    *
-   * @throws {RangeError} `lockTimeoutMs` が範囲外の場合。Worker は起動しない。
-   * @throws {SessionWorkerError} `startFailed`: 起動か初期化に失敗した場合。
+   * 初期化の応答を `startTimeoutMs` まで待つ。超えた場合は Worker を停止して失敗する。
+   *
+   * @throws {TypeError} `options` がオブジェクトでない場合。Worker は起動しない。
+   * @throws {RangeError} `lockTimeoutMs` か `startTimeoutMs` が範囲外の場合。Worker は起動しない。
+   * @throws {SessionWorkerError} `startFailed`: 起動か初期化に失敗した場合と、上限の時間を超えた場合。
    */
   static async start(options: SessionWorkerOptions): Promise<SessionWorker> {
-    const lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
-    if (
-      !Number.isInteger(lockTimeoutMs) ||
-      lockTimeoutMs < 0 ||
-      lockTimeoutMs > MAX_TIMER_DELAY_MS
-    ) {
-      throw new RangeError("施錠の上限の指定が範囲外です。");
-    }
+    assertObject(options);
+    assertTimeouts(options);
     let port: WorkerPort | undefined;
     let session: SessionWorker | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       port = (options.createWorker ?? createModuleWorker)();
-      session = new SessionWorker(port, lockTimeoutMs);
-      const reply = await session.#send({ op: "init", module: options.module }, []);
+      const starting = new SessionWorker(port, options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS);
+      session = starting;
+      timer = setTimeout(
+        () => starting.#dispose("crashed", "crashed"),
+        options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS,
+      );
+      const reply = await starting.#send({ op: "init", module: options.module }, []);
       if (reply.status === SUCCESS) {
-        return session;
+        return starting;
       }
     } catch {
       // 原因の例外は伝えない。
+    } finally {
+      clearTimeout(timer);
     }
     if (session === undefined) {
       terminateQuietly(port);
@@ -291,17 +344,20 @@ export class SessionWorker {
    *
    * 作成のための Worker を起動し、結果によらず停止してから戻る。セッションは開かない。
    * 続けて使う場合は、{@link SessionWorker.start} と {@link SessionWorker.open} で読み込む。
-   * 起動と作成の応答を待つ上限は無い。
+   * 初期化の応答は `startTimeoutMs`、作成の応答は初期化の後から `createTimeoutMs` まで待つ。
    *
    * @param password 正準化前のマスターパスワード (UTF-8)。結果によらず、呼び出しの中でゼロで上書きする。
    * @returns Wasm の状態コードと、成功した場合の Vault とリカバリーコード。
    *   パスワードが正準化で拒否された場合の状態コードは 2。
-   * @throws {SessionWorkerError} `startFailed`, `crashed`, `allocationFailed`。
+   * @throws {TypeError} `options` がオブジェクトでない場合。Worker は起動せず、パスワードは消去する。
+   * @throws {RangeError} 上限の時間の指定が範囲外の場合。Worker は起動せず、パスワードは消去する。
+   * @throws {SessionWorkerError} `startFailed`, `crashed`, `allocationFailed`, `timedOut`。
    */
   static async createVault(
     options: CreateVaultOptions,
     password: Uint8Array,
   ): Promise<CreateVaultReply> {
+    // 指定の検査は `start` が行い、失敗した場合は複製を下で消去する。
     const [secret] = takeSecret(password, () => {});
     let worker: SessionWorker;
     try {
@@ -310,6 +366,10 @@ export class SessionWorker {
       new Uint8Array(secret).fill(0);
       throw error;
     }
+    const timer = setTimeout(
+      () => worker.#dispose("closed", "timedOut"),
+      options.createTimeoutMs ?? DEFAULT_CREATE_TIMEOUT_MS,
+    );
     try {
       const reply = await worker.#send({ op: "createVault", secret }, [secret]);
       const { status, output, recoveryCode } = reply;
@@ -319,6 +379,7 @@ export class SessionWorker {
         ...(recoveryCode === undefined ? {} : { recoveryCode: new Uint8Array(recoveryCode) }),
       };
     } finally {
+      clearTimeout(timer);
       worker.#dispose("closed", "closed");
     }
   }

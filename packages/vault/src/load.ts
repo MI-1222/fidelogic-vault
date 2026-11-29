@@ -14,6 +14,7 @@
  * const session = await SessionWorker.start({ module });
  * ```
  */
+import { assertObject } from "./arguments.ts";
 import type { SessionExports } from "./serve.ts";
 
 /**
@@ -147,10 +148,11 @@ async function compileResponse(response: Response): Promise<WebAssembly.Module> 
  *
  * @param source 読み込みの指定。`module` が `undefined` 以外なら、`url` と `integrity` は使わない。
  * @returns コンパイル済みのモジュール。注入された場合は、同じオブジェクト。
- * @throws {TypeError} `integrity` が無いか、書式が不正な場合。`fetch` を呼ばない。
+ * @throws {TypeError} `source` がオブジェクトでない場合と、`integrity` が無いか書式が不正な場合。`fetch` を呼ばない。
  * @throws {VaultLoadError} `fetchFailed`, `invalidModule`。
  */
 export async function loadVaultModule(source: VaultModuleSource): Promise<WebAssembly.Module> {
+  assertObject(source);
   let module: unknown;
   if ("module" in source && source.module !== undefined) {
     module = source.module;
