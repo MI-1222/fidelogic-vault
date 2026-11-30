@@ -13,3 +13,5 @@ A cryptographic vault and keychain system whose security invariants are not only
 See [Scope of Assurance](docs/assurance-scope.md) (in Japanese) for how each property is checked and where the checks stop.
 
 See the [SDK Integration Guide](docs/sdk-integration.md) (in Japanese) for what an application must do when embedding the SDK in a browser app (CSP, Trusted Types, SRI, COOP / COEP, handling of plaintext, storage and locking).
+
+See [Reproducible Build of Distributed Artifacts](docs/reproducible-build.md) (in Japanese) for how to rebuild the distributed `vault.wasm` from source and compare it.

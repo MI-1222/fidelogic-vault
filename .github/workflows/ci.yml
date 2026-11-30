@@ -146,6 +146,11 @@ jobs:
         working-directory: packages/vault
         run: npm run test:browser
 
+      # 配布する本番ビルドが、場所と `CARGO_HOME` を変えても同じバイナリになることの検査。
+      # 空の `CARGO_HOME` でビルドし直すため、クレートを取得し直す。
+      - name: Verify the production Wasm build is reproducible
+        run: ./scripts/ci/check_reproducible_build.sh
+
       # 整形の違反で前の検査が実行されなくならないように、ジョブの最後に置く。
       - name: Check the TypeScript package formatting
         working-directory: packages/vault

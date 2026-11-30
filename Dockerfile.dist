@@ -1,0 +1,29 @@
+# ==============================================================================
+# 配布する `vault.wasm` の基準のビルド環境 (linux/amd64)。
+# 成果物はビルドする環境のOSとCPUアーキテクチャで変わるため、この環境で作ったものを基準にする。
+# `scripts/docker_build_dist.sh` から使う。ビルドのコンテキストは `scripts/ci` である。
+# ==============================================================================
+# `rust-toolchain.toml` の版を上げる場合は、このタグとダイジェストも更新すること。
+FROM rust:1.100.0-slim-trixie@sha256:6014030547c3168bb80e700b7aaf653fbb92e5ac1e2712c49a1c9ec1beea49d8
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# `rust-toolchain.toml` が指定するコンポーネントとターゲット。
+RUN rustup component add rustfmt clippy \
+    && rustup target add wasm32-unknown-unknown
+
+# CIと同じスクリプトで、版とSHA-256を固定したWasmツールを導入する。
+# スクリプトはGitHub Actionsの変数を使うため、同じ名前の変数を与える。
+COPY install_wasm_tools.sh /opt/wasm-tools/install.sh
+RUN cd /opt/wasm-tools \
+    && RUNNER_TEMP=/opt/wasm-tools GITHUB_PATH=/opt/wasm-tools/path bash install.sh \
+    && chmod -R a+rX /opt/wasm-tools \
+    && while read -r dir; do \
+         find "${dir}" -maxdepth 1 -type f -perm -u+x -exec ln -s {} /usr/local/bin/ ';' ; \
+       done < /opt/wasm-tools/path
+
+# リポジトリは読み取り専用で `/work` に、出力先は `/out` に結び付ける。
+WORKDIR /work
+CMD ["/work/scripts/build_dist_wasm.sh", "/out"]

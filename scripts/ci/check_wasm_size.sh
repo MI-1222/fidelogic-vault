@@ -7,6 +7,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
+# shellcheck source=scripts/ci/lib_wasm_build.sh
+source "${SCRIPT_DIR}/lib_wasm_build.sh"
 
 TARGET_DIR="${REPO_ROOT}/target/wasm-size"
 mkdir -p "${TARGET_DIR}"
@@ -23,49 +25,16 @@ TARGETS=(
   "lite|profile-lite|inspection|profile-lite,ci-inspection|${MAX_LITE_RAW}|${MAX_LITE_WIRE}"
   "vault|profile-vault|inspection|profile-vault,ci-inspection|${MAX_VAULT_RAW}|${MAX_VAULT_WIRE}"
   "lite_prod|profile-lite|production|profile-lite|${MAX_LITE_RAW}|${MAX_LITE_WIRE}"
-  "vault_prod|profile-vault|production|profile-vault|${MAX_VAULT_RAW}|${MAX_VAULT_WIRE}"
+  "vault_prod|profile-vault|production|${DIST_WASM_FEATURES}|${MAX_VAULT_RAW}|${MAX_VAULT_WIRE}"
 )
-
-# 指定した構成のビルド。構成ごとに出力先を分け、成果物の上書きを防ぐ。
-build_wasm() {
-  local name="$1"
-  local features="$2"
-  cargo build -p fidelogic-wasm \
-    --target wasm32-unknown-unknown \
-    --release \
-    --no-default-features \
-    --features "${features}" \
-    --target-dir "${TARGET_DIR}/${name}_build"
-}
-
-# 最適化 (`wasm-opt`) の適用。
-# Rust の wasm32-unknown-unknown ターゲット標準機能セット
-# (bulk-memory, sign-ext, nontrapping-float-to-int)
-# の検証エラーを防ぐため、対応する feature flag を明示指定。
-optimize_wasm() {
-  local name="$1"
-  local raw_bin="${TARGET_DIR}/${name}_build/wasm32-unknown-unknown/release/fidelogic_wasm.wasm"
-  local opt_bin="${TARGET_DIR}/fidelogic_${name}_opt.wasm"
-
-  if command -v wasm-opt >/dev/null 2>&1; then
-    echo "==> Applying wasm-opt -Oz to ${name}..."
-    wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int \
-      --strip-debug --strip-producers --vacuum "${raw_bin}" -o "${opt_bin}"
-  else
-    if [ -n "${CI:-}" ]; then
-      echo "Error: CI環境では 'wasm-opt' (binaryen) が必須です。" >&2
-      exit 1
-    fi
-    echo "Warning: 'wasm-opt' が見つかりません。未最適化Rawバイナリを検査対象とします。" >&2
-    cp "${raw_bin}" "${opt_bin}"
-  fi
-}
 
 for target in "${TARGETS[@]}"; do
   IFS='|' read -r name profile kind features _ _ <<< "${target}"
   echo "==> Building fidelogic-wasm (${profile}, ${kind})..."
-  build_wasm "${name}" "${features}"
-  optimize_wasm "${name}"
+  # 構成ごとに出力先を分け、成果物の上書きを防ぐ。
+  build_wasm "${REPO_ROOT}" "${features}" "${TARGET_DIR}/${name}_build"
+  optimize_wasm "${TARGET_DIR}/${name}_build/wasm32-unknown-unknown/release/fidelogic_wasm.wasm" \
+    "${TARGET_DIR}/fidelogic_${name}_opt.wasm"
 done
 
 # ファイルサイズの取得関数。
