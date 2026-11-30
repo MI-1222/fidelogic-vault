@@ -15,10 +15,10 @@
 //!
 //! | タグ | フィールド   | 値                                              | 保持する型   |
 //! | ---: | :----------- | :---------------------------------------------- | :----------- |
-//! |    1 | `title`      | UTF-8                                           | `String`     |
+//! |    1 | `title`      | UTF-8                                           | `SecretVec`  |
 //! |    2 | `username`   | UTF-8 (PRECIS `UsernameCaseMapped` 済み)        | `SecretVec`  |
 //! |    3 | `password`   | UTF-8 (PRECIS `OpaqueString` 済み)              | `SecretVec`  |
-//! |    4 | `url`        | UTF-8                                           | `String`     |
+//! |    4 | `url`        | UTF-8                                           | `SecretVec`  |
 //! |    5 | `totp`       | UTF-8 (シード、または `otpauth://` URI)         | `SecretVec`  |
 //! |    6 | `notes`      | UTF-8                                           | `SecretVec`  |
 //! |    7 | `created_at` | 8 バイトのビッグエンディアン (Unix 秒)          | `u64`        |
@@ -36,10 +36,10 @@
 //!
 //! ## 秘密情報の扱い
 //!
-//! 秘密のフィールドは [`SecretVec`] で保持し、符号化の結果も [`SecretVec`] で返す。
+//! テキストのフィールドと未知のフィールドは [`SecretVec`] で保持し、符号化の結果も [`SecretVec`] で返す。
+//! タイトルと URL は一覧に含める項目だが、利用者のデータであるため、他のフィールドと同じく破棄時に消去する。
 //! ユーザー名とパスワードは [`Credential::set_username`] / [`Credential::set_password`] が PRECIS で正準化してから格納する。復号側は UTF-8 の妥当性だけを確かめ、PRECIS は再適用しない。
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::entry::{EntryId, MANIFEST_ENTRY_ID, OpenedEntry};
@@ -84,14 +84,14 @@ pub struct UnknownField {
 pub struct Credential {
     /// エントリ識別子。全ゼロ (予約値) は使えない。
     pub entry_id: EntryId,
-    /// タイトル。
-    pub title: Option<String>,
+    /// タイトル (UTF-8)。
+    pub title: Option<SecretVec>,
     /// ユーザー名 (UTF-8)。[`Credential::set_username`] で設定する。
     pub username: Option<SecretVec>,
     /// パスワード (UTF-8)。[`Credential::set_password`] で設定する。
     pub password: Option<SecretVec>,
-    /// URL。
-    pub url: Option<String>,
+    /// URL (UTF-8)。
+    pub url: Option<SecretVec>,
     /// TOTP のシード、または `otpauth://` URI (UTF-8)。
     pub totp: Option<SecretVec>,
     /// メモ (UTF-8)。
@@ -158,6 +158,18 @@ impl Credential {
         Ok(())
     }
 
+    /// タイトルを `&str` として返す。未設定か、UTF-8 でない場合は `None`。
+    #[must_use]
+    pub fn title_str(&self) -> Option<&str> {
+        secret_as_str(self.title.as_ref())
+    }
+
+    /// URL を `&str` として返す。未設定か、UTF-8 でない場合は `None`。
+    #[must_use]
+    pub fn url_str(&self) -> Option<&str> {
+        secret_as_str(self.url.as_ref())
+    }
+
     /// ユーザー名を `&str` として返す。未設定の場合は `None`。
     #[must_use]
     pub fn username_str(&self) -> Option<&str> {
@@ -189,7 +201,7 @@ impl Credential {
     /// # Errors
     /// - `entry_id` が予約値 (全ゼロ) の場合は [`TlvParseError::InvalidFormat`]。
     /// - 未知のフィールドのタグが [`FIRST_UNKNOWN_TAG`] 未満、または昇順でない場合は [`TlvParseError::InvalidFormat`]。
-    /// - `username`, `password`, `totp`, `notes` が UTF-8 でない場合は [`TlvParseError::InvalidFormat`] (復号側が拒否するため)。
+    /// - テキストのフィールド (`title`, `username`, `password`, `url`, `totp`, `notes`) が UTF-8 でない場合は [`TlvParseError::InvalidFormat`] (復号側が拒否するため)。
     /// - 値の長さが `u32` を超える場合は [`TlvParseError::InvalidLength`]。
     ///
     /// 1 件のエントリが収まる大きさには、[`crate::entry::seal_vault`] のチャンク数の上限 (`u16`) による別の制約がある。この関数は `u32` までを受け付ける。
@@ -197,10 +209,15 @@ impl Credential {
         if self.entry_id == MANIFEST_ENTRY_ID {
             return Err(invalid_format());
         }
-        for text in [&self.username, &self.password, &self.totp, &self.notes]
-            .into_iter()
-            .flatten()
-        {
+        let texts = [
+            &self.title,
+            &self.username,
+            &self.password,
+            &self.url,
+            &self.totp,
+            &self.notes,
+        ];
+        for text in texts.into_iter().flatten() {
             utf8(text.as_slice())?;
         }
         let mut previous_tag = FIRST_UNKNOWN_TAG;
@@ -214,7 +231,7 @@ impl Credential {
         let created_at = self.created_at.map(u64::to_be_bytes);
         let updated_at = self.updated_at.map(u64::to_be_bytes);
         let known: [(u8, Option<&[u8]>); 8] = [
-            (TAG_TITLE, self.title.as_deref().map(str::as_bytes)),
+            (TAG_TITLE, self.title.as_ref().map(SecretVec::as_slice)),
             (
                 TAG_USERNAME,
                 self.username.as_ref().map(SecretVec::as_slice),
@@ -223,7 +240,7 @@ impl Credential {
                 TAG_PASSWORD,
                 self.password.as_ref().map(SecretVec::as_slice),
             ),
-            (TAG_URL, self.url.as_deref().map(str::as_bytes)),
+            (TAG_URL, self.url.as_ref().map(SecretVec::as_slice)),
             (TAG_TOTP, self.totp.as_ref().map(SecretVec::as_slice)),
             (TAG_NOTES, self.notes.as_ref().map(SecretVec::as_slice)),
             (TAG_CREATED_AT, created_at.as_ref().map(<[u8; 8]>::as_slice)),
@@ -290,10 +307,10 @@ impl Credential {
             let value = &body[position..end];
             position = end;
             match tag {
-                TAG_TITLE => cred.title = Some(String::from(utf8(value)?)),
+                TAG_TITLE => cred.title = Some(secret_text(value)?),
                 TAG_USERNAME => cred.username = Some(secret_text(value)?),
                 TAG_PASSWORD => cred.password = Some(secret_text(value)?),
-                TAG_URL => cred.url = Some(String::from(utf8(value)?)),
+                TAG_URL => cred.url = Some(secret_text(value)?),
                 TAG_TOTP => cred.totp = Some(secret_text(value)?),
                 TAG_NOTES => cred.notes = Some(secret_text(value)?),
                 TAG_CREATED_AT => cred.created_at = Some(timestamp(value)?),
@@ -396,7 +413,6 @@ mod tests {
     use crate::error::SystemError;
     use crate::tlv::VaultHeader;
     use alloc::format;
-    use alloc::string::ToString;
     use alloc::vec;
 
     const ID_A: EntryId = [0xA1; 16];
@@ -410,10 +426,10 @@ mod tests {
 
     fn full_credential() -> Credential {
         let mut cred = Credential::new(ID_A);
-        cred.title = Some("GitHub".to_string());
+        cred.title = Some(SecretVec::from_slice(b"GitHub"));
         cred.set_username("Alice").unwrap();
         cred.set_password("p@ss word").unwrap();
-        cred.url = Some("https://github.com/login".to_string());
+        cred.url = Some(SecretVec::from_slice(b"https://github.com/login"));
         cred.totp = Some(SecretVec::from_slice(b"otpauth://totp/x?secret=ABC"));
         cred.notes = Some(SecretVec::from_slice("メモ 🔑".as_bytes()));
         cred.created_at = Some(1_700_000_000);
@@ -438,7 +454,11 @@ mod tests {
     fn assert_same(a: &Credential, b: &Credential, label: &str) {
         let secret = |v: &Option<SecretVec>| v.as_ref().map(|s| s.as_slice().to_vec());
         assert_eq!(a.entry_id, b.entry_id, "{label}: entry_id の不一致");
-        assert_eq!(a.title, b.title, "{label}: title の不一致");
+        assert_eq!(
+            secret(&a.title),
+            secret(&b.title),
+            "{label}: title の不一致"
+        );
         assert_eq!(
             secret(&a.username),
             secret(&b.username),
@@ -449,7 +469,7 @@ mod tests {
             secret(&b.password),
             "{label}: password"
         );
-        assert_eq!(a.url, b.url, "{label}: url の不一致");
+        assert_eq!(secret(&a.url), secret(&b.url), "{label}: url の不一致");
         assert_eq!(secret(&a.totp), secret(&b.totp), "{label}: totp");
         assert_eq!(secret(&a.notes), secret(&b.notes), "{label}: notes");
         assert_eq!(a.created_at, b.created_at, "{label}: created_at");
@@ -487,7 +507,7 @@ mod tests {
     #[test]
     fn test_encode_golden_bytes() {
         let mut cred = Credential::new(ID_A);
-        cred.title = Some("a".to_string());
+        cred.title = Some(SecretVec::from_slice(b"a"));
         cred.set_username("Bob").unwrap();
         cred.created_at = Some(1);
         let body = cred.encode().unwrap();
@@ -500,7 +520,7 @@ mod tests {
     #[test]
     fn test_roundtrip_empty_text_values() {
         let mut cred = Credential::new(ID_A);
-        cred.title = Some(String::new());
+        cred.title = Some(SecretVec::new());
         cred.notes = Some(SecretVec::new());
         let body = cred.encode().unwrap();
         assert_eq!(body.as_slice(), &[0x01, 0x00, 0x06, 0x00], "空値の符号化");
@@ -738,7 +758,7 @@ mod tests {
         let mut cred = full_credential();
         cred.notes = Some(SecretVec::from_vec(vec![b'k'; 4096]));
         let mut other = Credential::new([0xB2; 16]);
-        other.title = Some("small".to_string());
+        other.title = Some(SecretVec::from_slice(b"small"));
 
         for suite in [
             CipherSuiteId::XChaCha20Poly1305,
@@ -854,12 +874,21 @@ mod tests {
 
     #[test]
     fn test_encode_rejects_invalid_utf8_in_every_secret_text_field() {
-        for tag in [TAG_USERNAME, TAG_PASSWORD, TAG_TOTP, TAG_NOTES] {
+        for tag in [
+            TAG_TITLE,
+            TAG_USERNAME,
+            TAG_PASSWORD,
+            TAG_URL,
+            TAG_TOTP,
+            TAG_NOTES,
+        ] {
             let mut cred = Credential::new(ID_A);
             let invalid = Some(SecretVec::from_slice(&[0xC3, 0x28]));
             match tag {
+                TAG_TITLE => cred.title = invalid,
                 TAG_USERNAME => cred.username = invalid,
                 TAG_PASSWORD => cred.password = invalid,
+                TAG_URL => cred.url = invalid,
                 TAG_TOTP => cred.totp = invalid,
                 _ => cred.notes = invalid,
             }
@@ -875,6 +904,16 @@ mod tests {
         assert_eq!(cred.password_str(), None, "未設定のパスワード");
         assert_eq!(cred.totp_str(), None, "未設定の TOTP");
         assert_eq!(cred.notes_str(), None, "未設定のメモ");
+        assert_eq!(cred.title_str(), None, "未設定のタイトル");
+        assert_eq!(cred.url_str(), None, "未設定の URL");
+        cred.title = Some(SecretVec::from_slice("銀行".as_bytes()));
+        cred.url = Some(SecretVec::from_slice(b"https://example.com"));
+        assert_eq!(cred.title_str(), Some("銀行"), "タイトルの取得");
+        assert_eq!(cred.url_str(), Some("https://example.com"), "URL の取得");
+        cred.title = Some(SecretVec::from_slice(&[0xC3, 0x28]));
+        cred.url = Some(SecretVec::from_slice(&[0xFF]));
+        assert_eq!(cred.title_str(), None, "不正 UTF-8 のタイトル");
+        assert_eq!(cred.url_str(), None, "不正 UTF-8 の URL");
         cred.totp = Some(SecretVec::from_slice(b"JBSWY3DP"));
         cred.notes = Some(SecretVec::from_slice("メモ".as_bytes()));
         assert_eq!(cred.totp_str(), Some("JBSWY3DP"), "TOTP の取得");

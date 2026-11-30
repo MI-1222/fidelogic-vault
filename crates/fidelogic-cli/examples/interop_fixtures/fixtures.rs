@@ -323,7 +323,7 @@ where
     mail.set_username("Alice@Example.com")?;
     // 分解された入力を、PRECIS の OpaqueString で NFC にして格納する。
     mail.set_password("pa\u{0308}sswo\u{0308}rd-例え")?;
-    mail.url = Some("https://mail.example.com/login".to_owned());
+    mail.url = Some(SecretVec::from_slice(b"https://mail.example.com/login"));
     credentials.push(mail);
 
     let mut notes = new_credential(unused_entry_id(&credentials, fill)?, "長いメモ", TIMESTAMP);
@@ -409,10 +409,10 @@ pub fn export_json(credentials: &[Credential]) -> Result<String, Box<dyn Error>>
             })
         };
         let members = [
-            ("title", credential.title.clone()),
+            ("title", secret(&credential.title)?),
             ("username", secret(&credential.username)?),
             ("password", secret(&credential.password)?),
-            ("url", credential.url.clone()),
+            ("url", secret(&credential.url)?),
             ("totp", secret(&credential.totp)?),
             ("notes", secret(&credential.notes)?),
         ];

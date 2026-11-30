@@ -67,6 +67,10 @@ mod session;
 use fidelogic_core::active_profile;
 #[cfg(feature = "profile-vault")]
 use fidelogic_core::entry::ENTRY_ID_LEN;
+#[cfg(feature = "profile-vault")]
+use fidelogic_core::recovery_code::GROUPED_RECOVERY_CODE_LEN;
+#[cfg(feature = "profile-vault")]
+use fidelogic_core::zeroize::SecretBytes;
 
 #[cfg_attr(doc, aquamarine::aquamarine)]
 /// Wasm C ABI 関数の処理結果を表すステータスコード。
@@ -1111,9 +1115,11 @@ where
         vault_out.write(HostBuffer::EMPTY);
         code_out.write(HostBuffer::EMPTY);
     }
-    let created = session::create(password, params, fill_random)?;
-    let vault = copy_to_host(&created.bytes)?;
-    let code = copy_to_host(created.grouped_code.as_slice()).inspect_err(|_| {
+    // リカバリーコードは、この領域に直接書かせる。破棄時に消去する。
+    let mut grouped_code = SecretBytes::<GROUPED_RECOVERY_CODE_LEN>::zero();
+    let bytes = session::create(password, params, &mut grouped_code, fill_random)?;
+    let vault = copy_to_host(&bytes)?;
+    let code = copy_to_host(grouped_code.as_slice()).inspect_err(|_| {
         release_host_buffer(vault);
     })?;
     // SAFETY: 同上。

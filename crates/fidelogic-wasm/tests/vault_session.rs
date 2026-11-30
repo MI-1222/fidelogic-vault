@@ -464,7 +464,7 @@ fn sample_vault_with_entry() -> Vec<u8> {
         panic!("暗号器の作成に失敗。");
     };
     let mut credential = Credential::new(ENTRY_ID);
-    credential.title = Some("mail".to_owned());
+    credential.title = Some(SecretVec::from_slice(b"mail"));
     credential.password = Some(SecretVec::from_slice(b"entry secret"));
     credential.notes = Some(SecretVec::new());
     let Ok(body) = credential.encode() else {

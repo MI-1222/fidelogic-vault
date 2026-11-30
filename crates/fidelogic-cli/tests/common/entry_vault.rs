@@ -82,7 +82,7 @@ impl EntryVault {
         Ok(self
             .credentials()?
             .into_iter()
-            .find(|credential| credential.title.as_deref() == Some(title))
+            .find(|credential| credential.title_str() == Some(title))
             .ok_or_else(|| format!("{title} がありません。"))?)
     }
 
@@ -176,10 +176,12 @@ fn seal_into(vault: &mut Vault, cipher: &VaultCipher, credentials: &[Credential]
 pub fn credential(id: u8, title: &str) -> Credential {
     let secret = |text: String| Some(SecretVec::from_slice(text.as_bytes()));
     let mut credential = Credential::new([id; 16]);
-    credential.title = Some(title.to_owned());
+    credential.title = Some(SecretVec::from_slice(title.as_bytes()));
     credential.username = secret(format!("user-of-{title}"));
     credential.password = secret(format!("password-of-{title}"));
-    credential.url = Some(format!("https://{id}.example"));
+    credential.url = Some(SecretVec::from_slice(
+        format!("https://{id}.example").as_bytes(),
+    ));
     credential.totp = secret(format!("totp-of-{title}"));
     credential.notes = secret(format!("notes-of-{title}"));
     credential.created_at = Some(100);

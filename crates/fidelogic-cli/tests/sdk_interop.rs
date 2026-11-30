@@ -195,7 +195,7 @@ fn by_title<'a>(
 ) -> Result<&'a Credential, Box<dyn Error>> {
     Ok(credentials
         .iter()
-        .find(|credential| credential.title.as_deref() == Some(title))
+        .find(|credential| credential.title_str() == Some(title))
         .ok_or_else(|| format!("{title} の検索に失敗。"))?)
 }
 
@@ -206,7 +206,7 @@ fn secret(value: &str) -> Option<SecretVec> {
 /// 追加した直後の期待値。作成日時と更新日時は同じである。
 fn added(entry_id: EntryId, title: &str, now: u64) -> Credential {
     let mut credential = Credential::new(entry_id);
-    credential.title = Some(title.to_owned());
+    credential.title = secret(title);
     credential.created_at = Some(now);
     credential.updated_at = Some(now);
     credential
@@ -384,10 +384,10 @@ fn test_cli_opens_fixtures_edited_by_sdk() -> TestResult {
             !updated.unknown_fields.is_empty() && updated.totp.is_some(),
             "更新の対象が未知のフィールドと TOTP を持つことの確認に失敗。"
         );
-        updated.title = Some("SDK で更新したメモ".to_owned());
+        updated.title = secret("SDK で更新したメモ");
         updated.username = secret("carol@example.com");
         updated.password = secret("caf\u{e9} pass");
-        updated.url = Some("https://sdk.example.com/path".to_owned());
+        updated.url = secret("https://sdk.example.com/path");
         updated.totp = None;
         updated.updated_at = Some(1_800_000_000);
 
@@ -404,7 +404,7 @@ fn test_cli_opens_fixtures_edited_by_sdk() -> TestResult {
         let mut appended = added(new_id, "SDK で追加", 1_800_000_001);
         appended.username = secret("dave");
         appended.password = secret("p\u{e4}ss");
-        appended.url = Some("https://added.example.com".to_owned());
+        appended.url = secret("https://added.example.com");
         appended.totp = secret("otpauth://totp/SDK?secret=JBSWY3DPEHPK3PXP");
         appended.notes = secret(&sdk_notes());
         expected.push(appended);
@@ -486,7 +486,7 @@ fn test_cli_edits_and_recovers_vault_created_by_sdk() -> TestResult {
     let mut bank = added(bank_id, "SDK の銀行", 1_800_000_000);
     bank.username = secret("alice@example.com");
     bank.password = secret("caf\u{e9} secret");
-    bank.url = Some("https://bank.example.com".to_owned());
+    bank.url = secret("https://bank.example.com");
     bank.totp = secret("otpauth://totp/Bank?secret=JBSWY3DPEHPK3PXP");
     bank.notes = secret(&sdk_notes());
     let mut removed = added(removed_id, "SDK の削除対象", 1_800_000_001);
@@ -533,7 +533,7 @@ fn test_cli_edits_and_recovers_vault_created_by_sdk() -> TestResult {
     let mut by_cli = added(appended.entry_id, "CLI で追加", added_at);
     by_cli.username = secret("frank");
     by_cli.password = secret("cli secret");
-    by_cli.url = Some("https://cli.example.com".to_owned());
+    by_cli.url = secret("https://cli.example.com");
     by_cli.totp = secret("CLI-SEED");
     by_cli.notes = secret("CLI のメモ");
     let exported = cli_export(&vault_path, &password)?;

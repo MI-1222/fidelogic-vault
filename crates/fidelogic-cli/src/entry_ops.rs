@@ -102,7 +102,7 @@ impl EntryField {
         match self {
             Self::Username => credential.username.as_ref().map(SecretVec::as_slice),
             Self::Password => credential.password.as_ref().map(SecretVec::as_slice),
-            Self::Url => credential.url.as_deref().map(str::as_bytes),
+            Self::Url => credential.url.as_ref().map(SecretVec::as_slice),
             Self::Totp => credential.totp.as_ref().map(SecretVec::as_slice),
             Self::Notes => credential.notes.as_ref().map(SecretVec::as_slice),
         }
@@ -162,7 +162,7 @@ pub fn find_by_title(credentials: &[Credential], title: &str) -> Result<usize, L
     let mut matches = credentials
         .iter()
         .enumerate()
-        .filter(|(_, credential)| credential.title.as_deref() == Some(title))
+        .filter(|(_, credential)| credential.title_str() == Some(title))
         .map(|(index, _)| index);
     let first = matches.next().ok_or(LookupError::NotFound)?;
     match matches.next() {
@@ -197,8 +197,8 @@ pub struct FieldChanges {
     pub username: Option<SecretVec>,
     /// 正準化済みのパスワード。
     pub password: Option<SecretVec>,
-    /// URL。
-    pub url: Option<String>,
+    /// URL (UTF-8)。
+    pub url: Option<SecretVec>,
     /// TOTP のシード、または `otpauth://` URI (UTF-8)。
     pub totp: Option<SecretVec>,
     /// メモ (UTF-8)。
@@ -235,7 +235,7 @@ impl fmt::Debug for FieldChanges {
 #[must_use]
 pub fn new_credential(entry_id: EntryId, title: &str, now: u64) -> Credential {
     let mut credential = Credential::new(entry_id);
-    credential.title = Some(title.to_owned());
+    credential.title = Some(SecretVec::from_slice(title.as_bytes()));
     credential.created_at = Some(now);
     credential.updated_at = Some(now);
     credential
@@ -275,7 +275,7 @@ mod tests {
 
     fn titled(id: u8, title: Option<&str>) -> Credential {
         let mut credential = Credential::new([id; 16]);
-        credential.title = title.map(str::to_owned);
+        credential.title = title.map(secret);
         credential
     }
 
@@ -284,7 +284,7 @@ mod tests {
         let mut credential = titled(1, Some("full"));
         credential.username = Some(secret("alice"));
         credential.password = Some(secret("pw"));
-        credential.url = Some("https://example.com".to_owned());
+        credential.url = Some(secret("https://example.com"));
         credential.totp = Some(secret("seed"));
         credential.notes = Some(secret("memo"));
         credential
@@ -406,7 +406,7 @@ mod tests {
     fn test_new_credential_has_title_and_creation_time_only() {
         let credential = new_credential([9; 16], "new", 100);
         assert_eq!(credential.entry_id, [9; 16]);
-        assert_eq!(credential.title.as_deref(), Some("new"));
+        assert_eq!(credential.title_str(), Some("new"));
         assert_eq!(credential.created_at, Some(100));
         assert_eq!(credential.updated_at, Some(100));
         assert!(
@@ -428,7 +428,7 @@ mod tests {
         });
         let changes = FieldChanges {
             password: Some(secret("next")),
-            url: Some("https://example.org".to_owned()),
+            url: Some(secret("https://example.org")),
             ..FieldChanges::default()
         };
         apply_changes(&mut credential, changes, 30);
@@ -446,7 +446,7 @@ mod tests {
                 "{field:?} の反映に失敗。"
             );
         }
-        assert_eq!(credential.title.as_deref(), Some("full"));
+        assert_eq!(credential.title_str(), Some("full"));
         assert_eq!(credential.created_at, Some(10));
         assert_eq!(credential.updated_at, Some(30));
         assert_eq!(credential.unknown_fields.len(), 1);
@@ -458,7 +458,7 @@ mod tests {
         let changes = FieldChanges {
             username: Some(secret("u")),
             password: Some(secret("p")),
-            url: Some("l".to_owned()),
+            url: Some(secret("l")),
             totp: Some(secret("t")),
             notes: Some(secret("n")),
         };
@@ -486,7 +486,7 @@ mod tests {
                 ..FieldChanges::default()
             },
             FieldChanges {
-                url: Some("l".to_owned()),
+                url: Some(secret("l")),
                 ..FieldChanges::default()
             },
             FieldChanges {

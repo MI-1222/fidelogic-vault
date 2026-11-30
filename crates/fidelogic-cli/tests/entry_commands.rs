@@ -60,7 +60,7 @@ fn field_values(credential: &Credential) -> [Option<String>; 5] {
     [
         secret(&credential.username),
         secret(&credential.password),
-        credential.url.clone(),
+        secret(&credential.url),
         secret(&credential.totp),
         secret(&credential.notes),
     ]
@@ -714,7 +714,7 @@ fn test_delete_removes_one_entry_after_consent() -> TestResult {
     let titles: Vec<_> = target
         .credentials()?
         .into_iter()
-        .map(|credential| credential.title)
+        .map(|credential| credential.title_str().map(str::to_owned))
         .collect();
     assert_eq!(titles, [Some("also keep".to_owned())]);
     Ok(())

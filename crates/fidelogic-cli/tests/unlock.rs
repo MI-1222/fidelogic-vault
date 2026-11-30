@@ -534,7 +534,7 @@ fn test_interactive_session_edits_entries() -> TestResult {
     let titles: Vec<_> = target
         .credentials()?
         .into_iter()
-        .map(|credential| credential.title)
+        .map(|credential| credential.title_str().map(str::to_owned))
         .collect();
     assert_eq!(titles, [Some("added entry".to_owned())]);
     Ok(())

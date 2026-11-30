@@ -60,14 +60,6 @@ pub(crate) const MAX_WASM_SLOT0_M_COST_KIB: u32 = 131_072;
 /// セッションの表。付随データは読み込んだ Vault である。
 pub(crate) type SessionTable = HandleTable<Vault, MAX_SESSIONS>;
 
-/// 作成した Vault と、表示用のリカバリーコード。
-pub(crate) struct CreatedVault {
-    /// 直列化した Vault。秘密を含まない。
-    pub(crate) bytes: Vec<u8>,
-    /// 5 文字ずつ `-` で区切ったリカバリーコード。秘密であり、破棄時に消去する。
-    pub(crate) grouped_code: SecretBytes<GROUPED_RECOVERY_CODE_LEN>,
-}
-
 /// Vault のバイト列を読み込み、施錠状態のセッションを表に登録する。
 ///
 /// # Errors
@@ -136,6 +128,8 @@ pub(crate) fn unlock_with_recovery_code(
 ///
 /// - `input`: 正準化前のパスワード。
 /// - `params`: Slot 0 の鍵導出パラメータ。
+/// - `grouped_code`: 5 文字ずつ `-` で区切ったリカバリーコードの出力先。成功した場合に限り書く。
+///   コードは秘密である。値で返すと移動元の複製がスタックに残るため、呼び出し元の領域に直接書く。
 /// - `fill_random`: リカバリーコードの乱数 (16 バイト) を読み、続けて [`create_vault`] の順に読む。
 ///
 /// # Errors
@@ -147,8 +141,9 @@ pub(crate) fn unlock_with_recovery_code(
 pub(crate) fn create<R>(
     input: &[u8],
     params: &Argon2Params,
+    grouped_code: &mut SecretBytes<GROUPED_RECOVERY_CODE_LEN>,
     mut fill_random: R,
-) -> Result<CreatedVault, WasmStatusCode>
+) -> Result<Vec<u8>, WasmStatusCode>
 where
     R: FnMut(&mut [u8]) -> Result<(), SystemError>,
 {
@@ -165,12 +160,8 @@ where
             _ => WasmStatusCode::ExecutionFailed,
         },
     )?;
-    let mut grouped_code = SecretBytes::<GROUPED_RECOVERY_CODE_LEN>::zero();
     group_recovery_code(code.as_bytes(), grouped_code.as_mut_bytes());
-    Ok(CreatedVault {
-        bytes,
-        grouped_code,
-    })
+    Ok(bytes)
 }
 
 /// 入力を UTF-8 として読み、PRECIS の `OpaqueString` で正準化する。
@@ -649,10 +640,33 @@ mod tests {
         Ok(())
     }
 
+    /// 作成した Vault と、表示用のリカバリーコード。
+    struct Created {
+        bytes: Vec<u8>,
+        grouped_code: SecretBytes<GROUPED_RECOVERY_CODE_LEN>,
+    }
+
+    /// [`create`] を呼び、出力をまとめて返す。
+    fn create_collected<R>(
+        input: &[u8],
+        params: &Argon2Params,
+        fill_random: R,
+    ) -> Result<Created, WasmStatusCode>
+    where
+        R: FnMut(&mut [u8]) -> Result<(), SystemError>,
+    {
+        let mut grouped_code = SecretBytes::zero();
+        let bytes = create(input, params, &mut grouped_code, fill_random)?;
+        Ok(Created {
+            bytes,
+            grouped_code,
+        })
+    }
+
     #[test]
     fn test_create_reads_code_then_vault_randomness() -> TestResult {
         let mut lengths = Vec::new();
-        let created = create(
+        let created = create_collected(
             PASSWORD,
             &Argon2Params::fast_test(),
             counting_source(&mut lengths),
@@ -686,7 +700,7 @@ mod tests {
 
     #[test]
     fn test_created_vault_unlocks_with_both_credentials() -> TestResult {
-        let created = create(
+        let created = create_collected(
             "Passwörd".as_bytes(),
             &Argon2Params::fast_test(),
             counting_source(&mut Vec::new()),
@@ -717,7 +731,7 @@ mod tests {
             ("正準化で拒否されるパスワード", b"tab\tpassword".as_slice()),
         ] {
             let mut lengths = Vec::new();
-            let result = create(
+            let result = create_collected(
                 input,
                 &Argon2Params::fast_test(),
                 counting_source(&mut lengths),
@@ -735,9 +749,11 @@ mod tests {
     fn test_create_reports_entropy_failure_at_any_request() {
         for failing in 0..7 {
             let mut calls = 0;
+            let mut grouped_code = SecretBytes::zero();
             let result = create(
                 PASSWORD,
                 &Argon2Params::fast_test(),
+                &mut grouped_code,
                 |buffer: &mut [u8]| {
                     calls += 1;
                     if calls > failing {
@@ -751,6 +767,12 @@ mod tests {
                 result.err(),
                 Some(WasmStatusCode::SystemError),
                 "{} 回目の乱数の失敗の報告に失敗。",
+                failing + 1
+            );
+            assert_eq!(
+                grouped_code.as_bytes(),
+                &[0u8; GROUPED_RECOVERY_CODE_LEN],
+                "{} 回目の乱数の失敗で出力先が空であることの確認に失敗。",
                 failing + 1
             );
         }

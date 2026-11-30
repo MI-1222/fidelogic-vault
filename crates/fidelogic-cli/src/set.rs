@@ -364,7 +364,8 @@ pub(crate) fn collect_changes(
     let mut ask_field =
         |field: EntryField| ask(field, &format!("{} {hint}: ", field.prompt_label()));
     if let Some(input) = ask_field(EntryField::Url)? {
-        changes.url = Some(utf8(EntryField::Url, input.as_slice())?.to_owned());
+        utf8(EntryField::Url, input.as_slice())?;
+        changes.url = Some(input);
     }
     if let Some(input) = ask_field(EntryField::Totp)? {
         utf8(EntryField::Totp, input.as_slice())?;
@@ -478,7 +479,7 @@ mod tests {
         [
             secret(&changes.username),
             secret(&changes.password),
-            changes.url.as_ref().map(|url| url.as_bytes().to_vec()),
+            secret(&changes.url),
             secret(&changes.totp),
             secret(&changes.notes),
         ]

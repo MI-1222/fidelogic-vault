@@ -181,7 +181,7 @@ mod tests {
 
     fn entry(title: &str) -> Credential {
         let mut credential = Credential::new([1; 16]);
-        credential.title = Some(title.to_owned());
+        credential.title = Some(SecretVec::from_slice(title.as_bytes()));
         credential.username = Some(SecretVec::from_slice(b"alice"));
         credential.password = Some(SecretVec::from_slice(b"PASSWORD-VALUE"));
         credential.notes = Some(SecretVec::from_slice(b"line 1\n\x1b[2J\nline 3\n"));
@@ -307,7 +307,7 @@ mod tests {
     fn test_select_requires_a_unique_title() -> TestResult {
         let selected =
             select(vec![entry("a"), entry("b")], "b").map_err(|error| error.to_string())?;
-        assert_eq!(selected.title.as_deref(), Some("b"));
+        assert_eq!(selected.title_str(), Some("b"));
         for (titles, expected) in [
             (&["a"][..], CliError::EntryNotFound),
             (&["b", "b"], CliError::EntryAmbiguous),

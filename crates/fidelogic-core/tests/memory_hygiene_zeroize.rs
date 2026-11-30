@@ -1587,3 +1587,32 @@ fn test_entry_seal_open_memory_hygiene_success_and_error() {
         assert_eq!(err, VaultError::AuthenticationFailed);
     });
 }
+
+#[cfg(feature = "profile-vault")]
+#[test]
+fn test_credential_title_and_url_memory_hygiene() {
+    use fidelogic_core::credential::{Credential, TAG_TITLE, TAG_URL};
+
+    const TITLE: &[u8] = b"canary-title-9f3a71c2d5e8";
+    const URL: &[u8] = b"https://canary-url-4b8e0d6a.example";
+
+    // 本体は `tag | len | value` の列である。長さは 127 以下のため 1 バイトで書ける。
+    let mut body = Vec::new();
+    for (tag, value) in [(TAG_TITLE, TITLE), (TAG_URL, URL)] {
+        body.push(tag);
+        body.push(u8::try_from(value.len()).expect("長さの変換に成功。"));
+        body.extend_from_slice(value);
+    }
+
+    // 復号した値、その複製、再符号化の結果のいずれを破棄しても、タイトルと URL がヒープに残らないこと。
+    // 解放の下限は、復号した 2 件、その複製 2 件、符号化の結果の 5 回である。
+    run_with_heap_leak_check(&[TITLE, URL], 5, || {
+        let credential = Credential::decode([7u8; 16], &body).expect("本体の復号に成功。");
+        let copy = credential.clone();
+        let encoded = copy.encode().expect("本体の符号化に成功。");
+        assert_eq!(encoded.as_slice(), body.as_slice());
+        drop(encoded);
+        drop(copy);
+        drop(credential);
+    });
+}

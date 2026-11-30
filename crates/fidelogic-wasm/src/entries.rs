@@ -10,7 +10,6 @@
 //!
 //! エントリを読む操作は、呼び出しの中で全エントリを復号して認証し、戻る前に復号した内容を消去する。
 //! セッションは暗号化した Vault だけを保持し、平文を呼び出しをまたいで保持しない。
-//! タイトルと URL は秘密として扱わないため、消去しない。
 //!
 //! ## Pending Changes
 //!
@@ -587,10 +586,10 @@ mod tests {
 
     fn full_credential() -> Credential {
         let mut credential = Credential::new(FULL);
-        credential.title = Some(String::from("mail"));
+        credential.title = Some(secret("mail".as_bytes()));
         credential.username = Some(secret(b"alice"));
         credential.password = Some(secret(b"pw"));
-        credential.url = Some(String::from("https://example.com"));
+        credential.url = Some(secret("https://example.com".as_bytes()));
         credential.totp = Some(secret(b"seed"));
         credential.notes = Some(secret(b"memo"));
         credential.created_at = Some(THEN);
@@ -604,7 +603,7 @@ mod tests {
 
     fn sample_credentials() -> Vec<Credential> {
         let mut titled = Credential::new(TITLED);
-        titled.title = Some(String::from("bank"));
+        titled.title = Some(secret("bank".as_bytes()));
         vec![full_credential(), titled, Credential::new(BARE)]
     }
 
@@ -970,7 +969,7 @@ mod tests {
     fn test_list_encodes_long_fields() -> TestResult {
         // 本体の中の長さ (LEB128) と、本体の長さ (`u32`) の両方が 1 バイトに収まらない。
         let mut credential = Credential::new(FULL);
-        credential.title = Some("t".repeat(300));
+        credential.title = Some(secret("t".repeat(300).as_bytes()));
         let (mut table, handle) = unlocked(&vault_with(&[credential], 1)?)?;
         let mut body = vec![1, 0xAC, 0x02];
         body.extend_from_slice(&[b't'; 300]);
@@ -1085,10 +1084,10 @@ mod tests {
         let added = upsert(&mut table, handle, &[], &fields, NOW, source.fill())
             .map_err(|code| format!("{code:?}"))?;
         let mut expected_added = Credential::new(added);
-        expected_added.title = Some(String::from("new"));
+        expected_added.title = Some(secret("new".as_bytes()));
         expected_added.username = Some(secret(b"bob"));
         expected_added.password = Some(secret("p\u{e4}ss".as_bytes()));
-        expected_added.url = Some(String::from("https://new.example"));
+        expected_added.url = Some(secret("https://new.example".as_bytes()));
         expected_added.totp = Some(secret(b"totp"));
         expected_added.notes = Some(secret(b"note"));
         expected_added.created_at = Some(NOW);
@@ -1153,7 +1152,7 @@ mod tests {
             assert_eq!(*entry_id, added, "{name}: 識別子の確認に失敗。");
             let credential = Credential::decode(added, body).map_err(|error| format!("{error}"))?;
             assert_eq!(
-                credential.title.as_deref(),
+                credential.title_str(),
                 stored,
                 "{name}: タイトルの確認に失敗。"
             );
@@ -1190,7 +1189,7 @@ mod tests {
         assert_eq!(updated, Ok(FULL), "対象の識別子の返却に失敗。");
         let mut expected = sample_credentials();
         expected[0].password = Some(secret(b"next"));
-        expected[0].url = Some(String::from("https://next.example"));
+        expected[0].url = Some(secret("https://next.example".as_bytes()));
         expected[0].updated_at = Some(NOW);
         assert_eq!(
             held_entries(&mut table, handle)?,
