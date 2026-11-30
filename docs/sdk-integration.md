@@ -15,6 +15,38 @@ SDK が守るのは、Wasm の線形メモリと、SDK が受け渡す `Uint8Arr
 | 保存 | `seal` に渡された世代がセッションの世代と違えば、`rollbackDetected` で拒否する | Vault を保管し、タブ間で排他し、保管先を読み直した世代を渡す |
 | ページ | なし | XSS への備え (CSP、Trusted Types、SRI、依存の監査) と、COOP / COEP の設定 |
 
+## 対象の環境
+
+SDK は、次のブラウザの版以降を対象にする。
+
+| ブラウザ | 最低の版 |
+| :-- | :-- |
+| Chrome | 94 |
+| Edge | 94 |
+| Firefox | 114 |
+| Safari | 16.4 |
+| Safari (iOS、iPadOS) | 16.4 |
+
+最低の版は、SDK が必ず使う機能の下限のうち、最も新しいものである。下限の値は MDN の互換性のデータ (`@mdn/browser-compat-data` 8.1.11) による。
+
+| 機能 | Chrome、Edge | Firefox | Safari |
+| :-- | :-- | :-- | :-- |
+| クラスの静的ブロック (配布する JS の構文) | 94 | 93 | 16.4 |
+| モジュールの Worker (`new Worker(url, { type: "module" })`) | 80 | 114 | 15 |
+| `DataView` の `getBigUint64` | 67 | 68 | 15 |
+| Wasm の bulk memory 命令 | 75 | 79 | 15.1 |
+| Wasm の符号拡張命令 | 69 | 62 | 14.1 |
+
+次の機能は、無くても SDK が動く。
+
+- `WebAssembly.compileStreaming`: 無ければ、`arrayBuffer()` と `WebAssembly.compile` でコンパイルする
+- `Symbol.asyncDispose` (Chrome 127、Firefox 141、Safari 27.3 以降): 無ければ、セッションを `await using` で扱えない。`lock()` と `close()` は使える
+- ページの側の `Worker` の `messageerror` イベント: Worker からの通知を復元できなかったことの検出に使う。Chromium には実装が無く (MDN のデータによる)、Safari は 16.4 以降である
+
+実行して確かめたのは、「確かめていること」の節にある 3 つのエンジンの版だけで、表の最低の版では確かめていない。配布する JS の構文が最低の版を超えないことは、`dist/` の JS を最低の版に向けて esbuild で変換し、出力が変わらないことでテストする。API の下限は自動では確かめない。Worker への `WebAssembly.Module` の受け渡しは、MDN のデータに項目が無く、版ごとには確かめていない。
+
+SDK はセッションごとに Worker を起動するため、Worker を起動できない実行環境 (エッジのランタイムなど) では使えない。サーバーの上で利用者の Vault を復号する使い方は対象外である。
+
 同じオリジンで攻撃者のスクリプトが動くと、SDK は秘密を守れない。そのスクリプトは入力欄の値や表示した平文を読めるうえ、ページと Worker の間のメッセージを横取りできるからである。SDK の消去と Worker への分離は、ページの完全性が保たれていることを前提にしている。
 
 ## 配置するファイル

@@ -22,7 +22,9 @@ import { join } from "node:path";
 import { after, before, describe, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { transform } from "esbuild";
 import { buildPackage, copyLicense, DEFAULT_WASM_PATH } from "../scripts/build.ts";
+import { BROWSER_TARGETS, esbuildTargets } from "../scripts/targets.ts";
 import * as source from "../src/index.ts";
 
 const PACKAGE_DIR = fileURLToPath(new URL("..", import.meta.url));
@@ -174,6 +176,44 @@ describe("配布する dist の内容", () => {
     );
 
     assert.deepEqual(await readdir(directory), []);
+  });
+});
+
+/** esbuild で ES モジュールとして変換した結果。 */
+async function lowered(code: string, target: string | string[]): Promise<string> {
+  return (await transform(code, { format: "esm", target, logLevel: "silent" })).code;
+}
+
+describe("対象のブラウザ", () => {
+  test("dist の JS は、最低の版に向けて変換しても変わらない", async () => {
+    for (const name of MODULES) {
+      const code = await readFile(join(packageDir, `dist/${name}.js`), "utf8");
+
+      assert.equal(await lowered(code, esbuildTargets()), await lowered(code, "esnext"), name);
+    }
+  });
+
+  test("最低の版が対応しない構文を含む JS は、変換で変わる", async () => {
+    // 自動アクセサーは、どの最低の版にも無い構文である。
+    const code = "export class Sample { accessor value = 1; }\n";
+
+    assert.notEqual(await lowered(code, esbuildTargets()), await lowered(code, "esnext"));
+  });
+
+  test("手引きの表は、最低の版と一致する", async () => {
+    const guide = await readFile(
+      new URL("../../../docs/sdk-integration.md", import.meta.url),
+      "utf8",
+    );
+    const section = /^## 対象の環境\n([\s\S]*?)^## /m.exec(guide)?.[1] ?? "";
+    const rows = [...section.matchAll(/^\| ([^|]+?) \| ([\d.]+) \|$/gm)].map(
+      ([, name, version]) => ({ name, version }),
+    );
+
+    assert.deepEqual(
+      rows,
+      BROWSER_TARGETS.map(({ name, version }) => ({ name, version })),
+    );
   });
 });
 
