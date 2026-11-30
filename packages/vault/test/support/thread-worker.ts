@@ -1,8 +1,7 @@
 /**
- * `worker_threads` の中で、実際の入口 `worker.ts` を動かすための足場。
+ * `worker_threads` の中で、配布する入口 `node-worker.ts` を動かすための足場。
  *
- * ブラウザの Worker のグローバルスコープ (`self`) のうち、入口が使う部分を模擬する。
- * 捕捉されない例外と処理されない拒否は、入口が登録した `error` と `unhandledrejection` へ渡す。
+ * 入口を読み込む前に、施錠と破棄のエクスポートの結果と、送信の直後の転送元の長さを記録するように包む。
  * 故障を指定した場合は、インスタンス化の結果のエクスポートを置き換える。
  */
 import { type MessagePort, parentPort, workerData } from "node:worker_threads";
@@ -103,36 +102,13 @@ if (port === null) {
   throw new Error("Worker の外での実行が原因で失敗しました。");
 }
 
-/** 入口が登録した、`message` 以外のイベントの処理。 */
-const handlers = new Map<string, (event: unknown) => void>();
-
-/**
- * 例外のイベントを入口へ渡し、既定の伝播を止めた場合に記録する。
- *
- * 記録は `preventDefault` の中で送る。入口が故障を通知した後は、Worker が停止されうるためである。
- */
-function dispatchUncaught(type: "error" | "unhandledrejection"): void {
-  handlers.get(type)?.({ preventDefault: () => report({ event: "prevented", type }) });
-}
-
-process.on("uncaughtException", () => dispatchUncaught("error"));
-process.on("unhandledRejection", () => dispatchUncaught("unhandledrejection"));
-
-Object.defineProperty(globalThis, "self", {
+const post = port.postMessage.bind(port);
+Object.defineProperty(port, "postMessage", {
   configurable: true,
-  value: {
-    addEventListener(type: string, handler: (event: unknown) => void) {
-      if (type === "message") {
-        port.on("message", (data) => handler({ data }));
-      } else {
-        handlers.set(type, handler);
-      }
-    },
-    postMessage(message: unknown, transfer: ArrayBuffer[]) {
-      port.postMessage(message, transfer);
-      report({ event: "posted", byteLengths: transfer.map((buffer) => buffer.byteLength) });
-    },
+  value(message: unknown, transfer: ArrayBuffer[]) {
+    post(message, transfer);
+    report({ event: "posted", byteLengths: transfer.map((buffer) => buffer.byteLength) });
   },
 });
 
-await import("../../src/worker.ts");
+await import("../../src/node-worker.ts");

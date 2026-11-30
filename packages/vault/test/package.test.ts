@@ -24,8 +24,9 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { transform } from "esbuild";
 import { buildPackage, copyLicense, DEFAULT_WASM_PATH } from "../scripts/build.ts";
-import { BROWSER_TARGETS, esbuildTargets } from "../scripts/targets.ts";
+import { BROWSER_TARGETS, esbuildTargets, NODE_MINIMUM_VERSION } from "../scripts/targets.ts";
 import * as source from "../src/index.ts";
+import * as nodeSource from "../src/node.ts";
 
 const PACKAGE_DIR = fileURLToPath(new URL("..", import.meta.url));
 const TSC = join(PACKAGE_DIR, "node_modules/typescript/bin/tsc");
@@ -217,6 +218,48 @@ describe("対象のブラウザ", () => {
   });
 });
 
+describe("対象の Node.js", () => {
+  test("dist の JS は、最低の版に向けて変換しても変わらない", async () => {
+    for (const name of MODULES) {
+      const code = await readFile(join(packageDir, `dist/${name}.js`), "utf8");
+
+      assert.equal(
+        await lowered(code, `node${NODE_MINIMUM_VERSION}`),
+        await lowered(code, "esnext"),
+        name,
+      );
+    }
+  });
+
+  test("最低の版は、engines と、CI で実行するコンテナの版と一致する", async () => {
+    const manifest = JSON.parse(await readFile(join(PACKAGE_DIR, "package.json"), "utf8")) as {
+      engines: { node: string };
+    };
+    const workflow = await readFile(
+      new URL("../../../.github/workflows/ci.yml", import.meta.url),
+      "utf8",
+    );
+    const images = [...workflow.matchAll(/\bnode:(\S+)/g)].map((match) => match[1]);
+
+    assert.equal(manifest.engines.node, `>=${NODE_MINIMUM_VERSION}`);
+    assert.equal(images.length, 1);
+    assert.match(
+      images[0] ?? "",
+      new RegExp(`^${NODE_MINIMUM_VERSION.replaceAll(".", "\\.")}-[a-z-]+@sha256:[0-9a-f]{64}$`),
+    );
+  });
+
+  test("手引きは、最低の版を示す", async () => {
+    const guide = await readFile(
+      new URL("../../../docs/sdk-integration.md", import.meta.url),
+      "utf8",
+    );
+    const section = /^## 対象の環境\n([\s\S]*?)^## /m.exec(guide)?.[1] ?? "";
+
+    assert.ok(section.includes(`Node.js ${NODE_MINIMUM_VERSION} 以降`));
+  });
+});
+
 describe("公開の指定", () => {
   test("公開の指定が指すファイルは、すべて存在する", async () => {
     const manifest = JSON.parse(await readFile(join(packageDir, "package.json"), "utf8")) as {
@@ -245,21 +288,36 @@ describe("公開の指定", () => {
   test("パッケージ名で読み込むと、ソースの入口と同じ名前を公開する", async () => {
     const script = `
       const sdk = await import("@fidelogic/vault");
+      const node = await import("@fidelogic/vault/node");
       const paths = ["worker.js", "vault.wasm", "integrity.json"].map((name) =>
         import.meta.resolve("@fidelogic/vault/" + name));
-      console.log(JSON.stringify({ names: Object.keys(sdk).sort(), paths }));
+      console.log(JSON.stringify({
+        names: Object.keys(sdk).sort(),
+        nodeNames: Object.keys(node).sort(),
+        paths,
+      }));
     `;
 
     const { stdout } = await run(process.execPath, ["--input-type=module", "-e", script], {
       cwd: consumerDir,
     });
-    const result = JSON.parse(stdout) as { names: string[]; paths: string[] };
+    const result = JSON.parse(stdout) as { names: string[]; nodeNames: string[]; paths: string[] };
 
     assert.deepEqual(result.names, Object.keys(source).sort());
+    assert.deepEqual(result.nodeNames, Object.keys(nodeSource).sort());
     assert.deepEqual(
       result.paths.map((path) => path.split("/").slice(-2).join("/")),
       ["dist/worker.js", "dist/vault.wasm", "dist/integrity.json"],
     );
+  });
+
+  test("Node.js で、パッケージ名で読み込んだ配布物による一連の操作に成功する", async () => {
+    const script = join(consumerDir, "check-node.mjs");
+    await copyFile(join(PACKAGE_DIR, "scripts/check-node.mjs"), script);
+
+    const { stdout } = await run(process.execPath, [script], { cwd: consumerDir });
+
+    assert.match(stdout, /での作成、保存、読み込み直しに成功。/);
   });
 
   for (const [name, module, moduleResolution, lib] of [
@@ -272,7 +330,11 @@ describe("公開の指定", () => {
       await writeFile(
         join(consumerDir, "main.ts"),
         `import { readVaultMetadata, VaultClient, type VaultSession, type WorkerPort } from "@fidelogic/vault";
+import { createNodeWorker } from "@fidelogic/vault/node";
 import integrity from "@fidelogic/vault/integrity.json" with { type: "json" };
+
+// Node.js 向けの入口の型は、Node.js の型を読み込まない指定でも解決できる。
+export const nodeWorker: () => WorkerPort = createNodeWorker;
 
 export async function open(bytes: Uint8Array, createWorker: () => WorkerPort): Promise<VaultSession> {
   const client = await VaultClient.load(

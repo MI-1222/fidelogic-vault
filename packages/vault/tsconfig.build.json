@@ -1,7 +1,9 @@
 {
-  // 配布する `dist/` の出力。型検査の指定は `tsconfig.json` に合わせる。
+  // 配布する `dist/` の出力。型検査の指定は `tsconfig.json` に合わせ、Node.js 向けの入口も出力するため Node.js の型を読み込む。
+  // ブラウザ向けのモジュールが Node.js の型を使わないことは、`tsconfig.json` の検査で確かめる。
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    "types": ["node"],
     "noEmit": false,
     "rootDir": "src",
     "outDir": "dist",
@@ -11,5 +13,6 @@
     "rewriteRelativeImportExtensions": true,
     "newLine": "lf"
   },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": []
 }

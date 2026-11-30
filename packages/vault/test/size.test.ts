@@ -17,6 +17,7 @@ import {
   ENTRY_POINTS,
   MAX_WIRE_BYTES,
   measureSize,
+  NODE_ENTRY_POINTS,
   type SizeViolationKind,
 } from "../scripts/size.ts";
 
@@ -29,6 +30,10 @@ const BASE_FILES: Readonly<Record<string, string>> = {
   "package.json": JSON.stringify({ name: "fixture", type: "module" }),
   "dist/index.js": "export const main = 1;\n",
   "dist/worker.js": 'self.postMessage("ready");\n',
+  "dist/node.js":
+    'import { Worker } from "node:worker_threads";\nexport const start = () => new Worker(new URL("./node-worker.js", import.meta.url));\n',
+  "dist/node-worker.js":
+    'import { parentPort } from "node:worker_threads";\nparentPort.postMessage("ready");\n',
 };
 
 /** 仮のパッケージを作る。テストの終了時に削除する。値が `undefined` のファイルは作らない。 */
@@ -73,6 +78,7 @@ describe("サイズの計測", () => {
   test("上限は 8 KiB で、入口はメインスレッドと Worker の 2 つである", () => {
     assert.equal(MAX_WIRE_BYTES, 8192);
     assert.deepEqual(ENTRY_POINTS, ["dist/index.js", "dist/worker.js"]);
+    assert.deepEqual(NODE_ENTRY_POINTS, ["dist/node.js", "dist/node-worker.js"]);
   });
 
   test("入口ごとに束ねて minify し、Brotli の後の和を返す", async (context) => {
@@ -229,10 +235,29 @@ describe("サイズの計測", () => {
     await assert.rejects(measureSize(directory), /dist\/worker\.js/);
   });
 
+  for (const entryPoint of NODE_ENTRY_POINTS) {
+    test(`Node.js の入口 ${entryPoint} が無い場合も失敗する`, async (context) => {
+      const directory = await fixture(context, { [entryPoint]: undefined });
+
+      await assert.rejects(measureSize(directory), new RegExp(entryPoint.replace(".", "\\.")));
+    });
+  }
+
+  test("ブラウザの入口が Node.js の組み込みモジュールを読むと失敗する", async (context) => {
+    const directory = await fixture(context, {
+      "dist/worker.js":
+        'import { parentPort } from "node:worker_threads";\nparentPort.postMessage(1);\n',
+    });
+
+    await assert.rejects(measureSize(directory), /node:worker_threads/);
+  });
+
   test("dist が無い場合は、組み立てを促して失敗する", async (context) => {
     const directory = await fixture(context, {
       "dist/index.js": undefined,
       "dist/worker.js": undefined,
+      "dist/node.js": undefined,
+      "dist/node-worker.js": undefined,
       "src/index.ts": "export const main: number = 1;\n",
     });
 
@@ -245,6 +270,61 @@ describe("サイズの計測", () => {
     });
 
     await assert.rejects(measureSize(directory), /missing-package/);
+  });
+});
+
+describe("Node.js の入口", () => {
+  test("Node.js の入口と、それだけが読むファイルは、サイズの和に含めない", async (context) => {
+    const base = await measureSize(await fixture(context));
+    const directory = await fixture(context, {
+      "dist/node.js": `import { noise } from "./node-helper.js";\nexport const start = () => noise;\n`,
+      "dist/node-helper.js": noise(MAX_WIRE_BYTES * 2),
+    });
+
+    const report = await measureSize(directory);
+
+    assert.deepEqual(report.violations, []);
+    assert.deepEqual(
+      report.bundles.map((bundle) => bundle.entryPoint),
+      ["dist/index.js", "dist/worker.js"],
+    );
+    assert.equal(report.totalWireBytes, base.totalWireBytes);
+  });
+
+  test("Node.js の入口は、node: の組み込みモジュールだけを外部に残せる", async (context) => {
+    const directory = await fixture(context, {
+      "dist/node.js": [
+        'import { Worker } from "node:worker_threads";',
+        'import { readFile } from "fs";',
+        'import { remote } from "https://example.invalid/remote.js";',
+        "export const start = () => [Worker, readFile, remote];",
+        "",
+      ].join("\n"),
+    });
+
+    const report = await measureSize(directory);
+
+    assert.deepEqual(
+      report.violations.map((violation) => violation.kind),
+      ["externalImport", "externalImport"],
+    );
+    assert.match(report.violations[0]?.message ?? "", / fs /);
+    assert.match(report.violations[1]?.message ?? "", /example\.invalid/);
+  });
+
+  test("Node.js の入口が dist の外のファイルを束ねると違反になる", async (context) => {
+    const directory = await fixture(context, {
+      "dist/node-worker.js": 'import { outside } from "../outside.js";\nconsole.log(outside);\n',
+      "outside.js": "export const outside = 1;\n",
+    });
+
+    const report = await measureSize(directory);
+
+    assert.deepEqual(
+      report.violations.map((violation) => violation.kind),
+      ["externalInput"],
+    );
+    assert.match(report.violations[0]?.message ?? "", /outside\.js/);
   });
 });
 

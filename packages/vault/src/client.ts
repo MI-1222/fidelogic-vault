@@ -52,7 +52,10 @@ import { assertTimeouts, SessionWorker } from "./session-worker.ts";
 
 /** {@link VaultClient.load} の指定。 */
 export interface VaultClientOptions {
-  /** Worker の生成。省略した場合は、同じディレクトリの `worker.js` を ES モジュールの Worker として起動する。 */
+  /**
+   * Worker の生成。省略した場合は、同じディレクトリの `worker.js` を ES モジュールの Worker として起動する。
+   * Node.js では、`@fidelogic/vault/node` の `createNodeWorker` を渡す。
+   */
   readonly createWorker?: () => WorkerPort;
   /** Worker の初期化の応答を待つ上限 (ミリ秒)。0 以上 2,147,483,647 以下の整数。省略した場合は 10,000。 */
   readonly startTimeoutMs?: number;

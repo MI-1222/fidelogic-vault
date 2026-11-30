@@ -4,7 +4,10 @@
  * メインスレッドと Worker の入口をそれぞれ 1 つに束ねて minify し、
  * Brotli (品質 11) で圧縮した後のバイト数の和を上限と比べる。
  * あわせて、次の 2 点を確かめる。実行時の依存が無いこと。
- * `dist/` の実行されるコードが、すべて計測の対象に含まれること。
+ * `dist/` の実行されるコードが、すべて計測の対象か、Node.js の入口から読まれるファイルであること。
+ *
+ * Node.js の入口はブラウザが読み込まないため、サイズの和に含めない。束ねた内容が `dist/` の中で完結し、
+ * 外部に残すのが Node.js の組み込みモジュール (`node:` で始まる指定) だけであることを確かめる。
  *
  * 対象は、配布する `dist/` の JS (`scripts/build.ts` の出力) である。配布物は束ねずに出力するため、
  * 計測の値は、利用側が同じ指定で束ねて圧縮した場合の目安になる。
@@ -20,6 +23,9 @@ export const MAX_WIRE_BYTES = 8192;
 
 /** 計測の入口。メインスレッドと Worker で、別々に読み込まれる。 */
 export const ENTRY_POINTS = ["dist/index.js", "dist/worker.js"] as const;
+
+/** Node.js でだけ読み込まれる入口。公開の入口と、その Worker の入口である。サイズは測らない。 */
+export const NODE_ENTRY_POINTS = ["dist/node.js", "dist/node-worker.js"] as const;
 
 /** `package.json` の、配布先に依存を持ち込む指定。 */
 const RUNTIME_DEPENDENCY_FIELDS = [
@@ -50,8 +56,8 @@ const BUILD_OPTIONS = {
  * - `sizeExceeded`: Brotli の後のサイズの和が上限を超えた。
  * - `runtimeDependency`: `package.json` が実行時の依存を指定している。
  * - `externalInput`: `dist/` の外のファイル (依存のパッケージを含む) を束ねている。
- * - `externalImport`: 束ねられずに残るインポート (URL の指定など) がある。
- * - `unmeasuredSource`: 実行されるコードを持つのに、どの入口からも読まれないファイルがある。
+ * - `externalImport`: 束ねられずに残るインポート (URL の指定など) がある。Node.js の入口の `node:` の指定は除く。
+ * - `unmeasuredSource`: 実行されるコードを持つのに、どの入口 (Node.js の入口を含む) からも読まれないファイルがある。
  */
 export type SizeViolationKind =
   "sizeExceeded" | "runtimeDependency" | "externalInput" | "externalImport" | "unmeasuredSource";
@@ -105,8 +111,12 @@ async function checkDependencies(packageDir: string): Promise<SizeViolation[]> {
   }));
 }
 
-/** 束ねた内容が `dist/` の中で完結しているかを調べる。 */
-function checkBundle(metafile: Metafile): SizeViolation[] {
+/**
+ * 束ねた内容が `dist/` の中で完結しているかを調べる。
+ *
+ * @param allowBuiltins `true` なら、Node.js の組み込みモジュール (`node:` で始まる指定) を外部に残してよい。
+ */
+function checkBundle(metafile: Metafile, allowBuiltins: boolean): SizeViolation[] {
   const external: SizeViolation[] = Object.keys(metafile.inputs)
     .filter((input) => !input.startsWith("dist/"))
     .map((input) => ({
@@ -115,7 +125,7 @@ function checkBundle(metafile: Metafile): SizeViolation[] {
     }));
   const unresolved: SizeViolation[] = Object.values(metafile.outputs)
     .flatMap((output) => output.imports)
-    .filter((item) => item.external === true)
+    .filter((item) => item.external === true && !(allowBuiltins && item.path.startsWith("node:")))
     .map((item) => ({
       kind: "externalImport",
       message: `束ねられないインポート ${item.path} が原因で失敗しました。`,
@@ -123,7 +133,7 @@ function checkBundle(metafile: Metafile): SizeViolation[] {
   return [...external, ...unresolved];
 }
 
-/** 束ねの入力に無いファイルのうち、実行されるコードを持つものを調べる。 */
+/** 束ねの入力 (Node.js の入口のものを含む) に無いファイルのうち、実行されるコードを持つものを調べる。 */
 async function checkUnmeasured(
   packageDir: string,
   measured: ReadonlySet<string>,
@@ -158,7 +168,8 @@ async function checkUnmeasured(
  *
  * @param packageDir `package.json` と、組み立て済みの `dist/` を持つディレクトリ。
  * @returns 入口ごとのサイズと、違反の一覧。違反があっても例外にしない。
- * @throws `dist/` か入口が無いか、インポートを解決できないなど、束ねられない場合。
+ * @throws `dist/` か入口 (Node.js の入口を含む) が無いか、インポートを解決できないなど、束ねられない場合。
+ *   ブラウザの入口が Node.js の組み込みモジュールを読む場合も、解決できずに失敗する。
  */
 export async function measureSize(
   packageDir: string,
@@ -195,9 +206,24 @@ export async function measureSize(
     for (const input of Object.keys(result.metafile.inputs)) {
       measured.add(input);
     }
-    found.push(...checkBundle(result.metafile));
+    found.push(...checkBundle(result.metafile, false));
   }
-  // 2 つの入口が同じファイルを読む場合は、同じ違反を 1 件にする。
+  for (const entryPoint of NODE_ENTRY_POINTS) {
+    const result = await build({
+      ...BUILD_OPTIONS,
+      platform: "node",
+      absWorkingDir: resolve(packageDir),
+      entryPoints: [entryPoint],
+      write: false,
+      metafile: true,
+      logLevel: "silent",
+    });
+    for (const input of Object.keys(result.metafile.inputs)) {
+      measured.add(input);
+    }
+    found.push(...checkBundle(result.metafile, true));
+  }
+  // 複数の入口が同じファイルを読む場合は、同じ違反を 1 件にする。
   violations.push(...new Map(found.map((violation) => [violation.message, violation])).values());
   violations.push(...(await checkUnmeasured(packageDir, measured)));
   const totalWireBytes = bundles.reduce((sum, bundle) => sum + bundle.wireBytes, 0);

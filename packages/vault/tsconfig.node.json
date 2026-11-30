@@ -1,0 +1,10 @@
+{
+  // 配布する `src` のうち、Node.js 向けの入口の型検査。Node.js の型を読み込む。
+  // ブラウザ向けのモジュールがこれらを読み込むと、`tsconfig.json` の検査が Node.js の型の不足で失敗する。
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"]
+  },
+  "include": ["src/node.ts", "src/node-port.ts", "src/node-worker.ts"],
+  "exclude": []
+}

@@ -1,6 +1,6 @@
 # SDK の導入の手引き
 
-ブラウザのアプリに `@fidelogic/vault` (`packages/vault`) を組み込むときに、アプリの側で行うことをまとめる。
+ブラウザのアプリに `@fidelogic/vault` (`packages/vault`) を組み込むときに、アプリの側で行うことをまとめる。Node.js で使う場合の違いは「Node.js で使う」の節にある。
 SDK が守るのは、Wasm の線形メモリと、SDK が受け渡す `Uint8Array` の中の秘密までである。ページのスクリプトの完全性、画面に表示した平文、Vault の保管と排他は、アプリの責任になる。
 
 参照実装として、`packages/vault/sample/` にサンプル SPA がある。この手引きの設定はサンプルの配信 (`sample/serve.ts`) と同じで、サンプルの動作は実ブラウザのテスト (Chromium、Firefox、WebKit) で確かめている。保証の範囲と対象外は [保証の範囲](assurance-scope.md) にある。
@@ -45,7 +45,9 @@ SDK は、次のブラウザの版以降を対象にする。
 
 実行して確かめたのは、「確かめていること」の節にある 3 つのエンジンの版だけで、表の最低の版では確かめていない。配布する JS の構文が最低の版を超えないことは、`dist/` の JS を最低の版に向けて esbuild で変換し、出力が変わらないことでテストする。API の下限は自動では確かめない。Worker への `WebAssembly.Module` の受け渡しは、MDN のデータに項目が無く、版ごとには確かめていない。
 
-SDK はセッションごとに Worker を起動するため、Worker を起動できない実行環境 (エッジのランタイムなど) では使えない。サーバーの上で利用者の Vault を復号する使い方は対象外である。
+Node.js は、Node.js 22.0.0 以降を対象にする。保守の期間内にある LTS のうち、最も古い系列 (22) の最初の版である。CI は、検査した `dist/` を Node.js 22.0.0 のコンテナ (linux/amd64) で読み込み、Vault の作成から読み込み直しまでを行う (`packages/vault/scripts/check-node.mjs`)。`dist/` の JS の構文が Node.js 22.0.0 で変換を要しないことも、ブラウザと同じ方法でテストする。ほかのテストは Node.js 24 で実行する。SDK の組み立てとテストには Node.js 24 が要る。
+
+SDK はセッションごとに Worker を起動するため、Worker を起動できない実行環境 (エッジのランタイムなど) では使えない。Node.js では、利用者の端末で動くアプリ (CLI、デスクトップアプリ) とテストでの利用を想定している。サーバーの上で利用者の Vault を復号する使い方は対象外である。
 
 同じオリジンで攻撃者のスクリプトが動くと、SDK は秘密を守れない。そのスクリプトは入力欄の値や表示した平文を読めるうえ、ページと Worker の間のメッセージを横取りできるからである。SDK の消去と Worker への分離は、ページの完全性が保たれていることを前提にしている。
 
@@ -57,10 +59,11 @@ SDK はセッションごとに Worker を起動するため、Worker を起動�
 | :-- | :-- |
 | `index.js` と、ここに挙げていない JS | ページが読み込む SDK のモジュール。型定義 (`.d.ts`) が付く |
 | `worker.js` | セッションの Worker の入口。同じディレクトリのモジュールを読み込むため、単独では動かない |
+| `node.js`、`node-port.js`、`node-worker.js` | Node.js 向けの入口と、`worker_threads` の Worker の入口。ブラウザ向けの入口からは読み込まない |
 | `vault.wasm` | `profile-vault` の本番ビルド |
 | `integrity.json` | `vault.wasm` の SHA-256 (16 進) と、SRI の書式の SHA-384 |
 
-パッケージ名では、入口の `@fidelogic/vault` のほかに、`@fidelogic/vault/worker.js`、`@fidelogic/vault/vault.wasm`、`@fidelogic/vault/integrity.json` を参照できる。
+パッケージ名では、入口の `@fidelogic/vault` のほかに、`@fidelogic/vault/node`、`@fidelogic/vault/worker.js`、`@fidelogic/vault/vault.wasm`、`@fidelogic/vault/integrity.json` を参照できる。
 
 束ねずに配信する場合は、`dist/` をディレクトリごと配置する。既定では、`worker.js` と `vault.wasm` を SDK のモジュールと同じディレクトリから読み込む (`import.meta.url` からの相対の URL)。バンドラーでページのスクリプトに束ねると、この URL は束ねた後のファイルを基準にする。束ねる場合は `worker.js` も入口の 1 つとして束ね、`VaultClient.load` の `url` と `createWorker` で、配置した場所を指定する。
 
@@ -76,6 +79,27 @@ const client = await VaultClient.load(
 ```
 
 `moduleWorkerFactory` は、下の「Trusted Types」の節でアプリが用意する関数である。`integrity` は `sha256-`、`sha384-`、`sha512-` のいずれかで始まる SRI の書式で、無ければ `VaultClient.load` は `TypeError` で失敗し、取得を行わない。
+
+## Node.js で使う
+
+Node.js にはブラウザの `Worker` が無いため、`@fidelogic/vault/node` の `createNodeWorker` を `createWorker` に渡す。`createNodeWorker` は、同じディレクトリの `node-worker.js` を `worker_threads` の Worker として起動する。Node.js の `fetch` は `file:` の URL を取得できないため、Wasm はパッケージの `vault.wasm` を読んでコンパイルし、`module` に渡す。
+
+```ts
+import { readFile } from 'node:fs/promises';
+import { VaultClient } from '@fidelogic/vault';
+import { createNodeWorker } from '@fidelogic/vault/node';
+
+const wasm = await readFile(new URL(import.meta.resolve('@fidelogic/vault/vault.wasm')));
+const client = await VaultClient.load(
+  { module: await WebAssembly.compile(wasm) },
+  { createWorker: createNodeWorker },
+);
+```
+
+- `module` を渡すと、SDK は SRI のハッシュを検証しない。`vault.wasm` の検証は、パッケージマネージャーのロックファイルの `integrity` に頼る。`integrity.json` の `sha256` と照合することもできる
+- セッションの Worker は、施錠するまでプロセスの終了を引き止める。使い終えたセッションは施錠する
+- Worker の中の捕捉されない例外と処理されない拒否は、ブラウザと同じく内容を含まない故障 (`SessionWorkerError` の `crashed`) になる。Worker のスレッドが終了した場合も同じである
+- 上の CSP、Trusted Types、SRI、COOP / COEP の節は、ブラウザだけに当てはまる
 
 ## CSP
 
@@ -228,3 +252,9 @@ SDK とサンプルの挙動は `packages/vault/browser-test/` の実ブラウ�
 - `sample-store.test.ts`: 保管先の世代の照合、OPFS の途中で切れたファイルの読み飛ばし、ロックの取得と解放、保存の手順
 
 モバイルのブラウザ、CDN からの配信、別のオリジンのリソースを使うページでは確かめていない。
+
+Node.js での挙動は、`packages/vault/test/` のテスト (Node.js 24) と、CI の Node.js 22.0.0 での確認で確かめている。
+
+- `session-integration.test.ts`、`client-integration.test.ts`: 配布する `worker_threads` の入口と送受信口で、本番ビルドの Wasm を使った一連の操作、故障 (トラップ、応答しない Worker、非同期の例外、処理されない拒否) の扱い
+- `node.test.ts`: 送受信口が、例外と Worker のスレッドの終了を内容を渡さない故障にすること
+- `package.test.ts`: 組み立てた配布物をパッケージ名で読み込み、`scripts/check-node.mjs` で一連の操作を行う

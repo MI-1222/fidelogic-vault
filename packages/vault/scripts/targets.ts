@@ -24,6 +24,15 @@ export const BROWSER_TARGETS: readonly BrowserTarget[] = [
   { name: "Safari (iOS、iPadOS)", engine: "ios", version: "16.4" },
 ];
 
+/**
+ * 配布する SDK が対象とする Node.js の最低の版。
+ *
+ * 保守の期間内の LTS のうち、最も古い系列の最初の版である。`package.json` の `engines.node` と、
+ * CI でこの版の Node.js のコンテナに配布物を読み込ませて一連の操作を行う手順は、この値に合わせる。
+ * `test/package.test.ts` が、それらとの一致と、`dist/` の JS がこの版で変換を要しないことを確かめる。
+ */
+export const NODE_MINIMUM_VERSION = "22.0.0";
+
 /** esbuild の `target` の指定。 */
 export function esbuildTargets(targets: readonly BrowserTarget[] = BROWSER_TARGETS): string[] {
   return targets.map(({ engine, version }) => `${engine}${version}`);

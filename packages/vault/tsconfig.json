@@ -1,5 +1,6 @@
 {
-  // 配布する `src` の型検査。Node.js の型を読み込まず、Worker で使える API だけを許可する。
+  // 配布する `src` のうち、ブラウザ向けのモジュールの型検査。Node.js の型を読み込まず、Worker で使える API だけを許可する。
+  // Node.js 向けの入口は `tsconfig.node.json` が検査する。
   "compilerOptions": {
     "target": "ES2022",
     "lib": ["ES2022", "ESNext.Disposable", "WebWorker"],
@@ -15,5 +16,6 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": ["src/node.ts", "src/node-port.ts", "src/node-worker.ts"]
 }

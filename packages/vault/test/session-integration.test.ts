@@ -13,7 +13,12 @@ import {
   SessionWorkerError,
   type SessionWorkerErrorCode,
 } from "../src/session-worker.ts";
-import { createThreadPort, type ThreadFault, type ThreadPort } from "./support/thread-port.ts";
+import {
+  createThreadPort,
+  type ThreadFault,
+  type ThreadOptions,
+  type ThreadPort,
+} from "./support/thread-port.ts";
 import { instantiateVault, WASM_URL } from "./support/wasm.ts";
 
 const SUCCESS = 0;
@@ -154,10 +159,10 @@ describe("Worker を介したセッション", { timeout: 60_000 }, () => {
     }
   });
 
-  async function start(fault?: ThreadFault, lockTimeoutMs?: number) {
+  async function start(fault?: ThreadFault, lockTimeoutMs?: number, threadOptions?: ThreadOptions) {
     let created: ThreadPort | undefined;
     const createWorker = () => {
-      created = createThreadPort(fault);
+      created = createThreadPort(fault, threadOptions);
       ports.push(created);
       return created;
     };
@@ -369,23 +374,23 @@ describe("Worker を介したセッション", { timeout: 60_000 }, () => {
     await replacement.port.exited;
   });
 
-  for (const [label, fault, type] of [
-    ["非同期の例外", "asyncThrow", "error"],
-    ["処理されない拒否", "asyncReject", "unhandledrejection"],
+  for (const [label, fault, execArgv] of [
+    ["非同期の例外", "asyncThrow", []],
+    ["処理されない拒否", "asyncReject", []],
+    // 既定の設定では、処理されない拒否は捕捉されない例外に変わる。
+    // 変えない設定で、入口が `unhandledRejection` を受け取ることを確かめる。
+    ["処理されない拒否 (例外に変えない設定)", "asyncReject", ["--unhandled-rejections=none"]],
   ] as const) {
-    test(`Worker の${label}は、内容を含まない crashed になる`, async () => {
-      const { session, port } = await start(fault);
+    // 入口が捕捉しないと Worker が終了しないため、待ち続けずに失敗するように上限を設ける。
+    test(`Worker の${label}は、内容を含まない crashed になる`, { timeout: 10_000 }, async () => {
+      const { session, port } = await start(fault, undefined, { execArgv: [...execArgv] });
       assert.equal(await session.open(seed.vault), SUCCESS);
       assert.equal(await session.unlockPassword(password()), AUTHENTICATION_FAILED);
 
       await port.exited;
       assert.deepEqual(port.received.at(-1), { type: "fatal" });
-      // 入口が受け取り、親への既定の伝播を止める。
-      await until(() => port.reports.some((report) => report.event === "prevented"));
-      assert.deepEqual(
-        port.reports.filter((report) => report.event === "prevented"),
-        [{ event: "prevented", type }],
-      );
+      // 入口が捕捉し、例外は親の `Worker` の `error` イベントへ伝わらない。
+      assert.deepEqual(port.errors, []);
 
       await assert.rejects(session.open(seed.vault), (error: unknown) => {
         assert.ok(error instanceof SessionWorkerError);
