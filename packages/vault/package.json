@@ -7,15 +7,17 @@
     "node": ">=24"
   },
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json && tsc -p test",
+    "typecheck": "tsc -p tsconfig.json && tsc -p test && tsc -p browser-test",
     "lint": "eslint --max-warnings 0 src",
     "size": "node scripts/check-size.ts",
-    "test": "node --test \"test/**/*.test.ts\""
+    "test": "node --test \"test/**/*.test.ts\"",
+    "test:browser": "node --test --test-concurrency=1 \"browser-test/**/*.test.ts\""
   },
   "devDependencies": {
     "@types/node": "24.13.6",
     "esbuild": "0.28.2",
     "eslint": "10.15.0",
+    "playwright-core": "1.65.1",
     "typescript": "6.0.3",
     "typescript-eslint": "8.73.0"
   }

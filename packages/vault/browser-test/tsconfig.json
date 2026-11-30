@@ -1,0 +1,10 @@
+{
+  // 実ブラウザのテストの型検査。Node.js で動くテストと、ページと Worker で動くスクリプトを含む。
+  // ページのスクリプトと Playwright の型のために DOM の型を読み込む。
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "ESNext.Disposable", "DOM"],
+    "types": ["node"]
+  },
+  "include": ["."]
+}
