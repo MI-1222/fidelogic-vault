@@ -96,7 +96,10 @@ describe("本番ビルドの Wasm との受け渡し", () => {
     assert.equal(new TextDecoder().decode(created.vault.subarray(0, 4)), "FVAU");
     assert.equal(created.code.length, 35);
     const handle = openAndUnlock(memory, created.vault);
-    assert.equal(memory.call((e) => e.fidelogic_wasm_vault_destroy, handle), SUCCESS);
+    assert.equal(
+      memory.call((e) => e.fidelogic_wasm_vault_destroy, handle),
+      SUCCESS,
+    );
   });
 
   test("スコープの終了の後は、領域が解放され、内容が残らない", async () => {

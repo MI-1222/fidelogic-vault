@@ -325,7 +325,9 @@ describe("SessionWorker のタイマー", () => {
 describe("SessionWorker の開始", () => {
   test("モジュールを渡す初期化の要求を送り、応答の後にセッションを返す", async () => {
     const port = createFakeWorkerPort();
-    const started = observe(SessionWorker.start({ module: EMPTY_MODULE, createWorker: () => port }));
+    const started = observe(
+      SessionWorker.start({ module: EMPTY_MODULE, createWorker: () => port }),
+    );
     await settle();
     assert.equal(started.outcome, "pending");
     assert.equal(port.sent[0]?.op, "init");
@@ -833,13 +835,13 @@ describe("SessionWorker の Vault の作成", () => {
     const port = createFakeWorkerPort();
     const password = Uint8Array.of(11, 22, 33);
 
-    void SessionWorker.createVault(
-      { module: EMPTY_MODULE, createWorker: () => port },
-      password,
-    );
+    void SessionWorker.createVault({ module: EMPTY_MODULE, createWorker: () => port }, password);
 
     assert.deepEqual([...password], [0, 0, 0]);
-    assert.deepEqual(port.sent.map((message) => message.op), ["init"]);
+    assert.deepEqual(
+      port.sent.map((message) => message.op),
+      ["init"],
+    );
     port.reply("init", 0);
     await settle();
     const sent = port.sent.at(-1);
@@ -1143,7 +1145,10 @@ describe("SessionWorker の開始の上限", () => {
         },
       });
 
-      await assert.rejects(started, { name: "RangeError", message: "開始の上限の指定が範囲外です。" });
+      await assert.rejects(started, {
+        name: "RangeError",
+        message: "開始の上限の指定が範囲外です。",
+      });
       assert.equal(created, 0);
     });
   }
@@ -1237,7 +1242,12 @@ describe("SessionWorker の作成の上限", () => {
     const port = createFakeWorkerPort();
     const state = observe(
       SessionWorker.createVault(
-        { module: EMPTY_MODULE, createWorker: () => port, createTimeoutMs: 100, startTimeoutMs: 500 },
+        {
+          module: EMPTY_MODULE,
+          createWorker: () => port,
+          createTimeoutMs: 100,
+          startTimeoutMs: 500,
+        },
         Uint8Array.of(1),
       ),
     );
@@ -1313,8 +1323,11 @@ describe("SessionWorker の作成の上限", () => {
 
 describe("SessionWorker の作成のタイマー", () => {
   for (const [label, act] of [
-    ["成功の応答", (port: FakeWorkerPort) =>
-      port.reply("createVault", 0, Uint8Array.of(1).buffer, Uint8Array.of(2).buffer)],
+    [
+      "成功の応答",
+      (port: FakeWorkerPort) =>
+        port.reply("createVault", 0, Uint8Array.of(1).buffer, Uint8Array.of(2).buffer),
+    ],
     ["失敗の応答", (port: FakeWorkerPort) => port.reply("createVault", 2)],
     ["故障", (port: FakeWorkerPort) => port.fail()],
   ] as const) {

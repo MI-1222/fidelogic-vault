@@ -50,10 +50,7 @@ export interface HostBufferSlot {
 
 /** 線形メモリの操作の失敗の種類。 */
 export type LinearMemoryErrorCode =
-  | "allocationFailed"
-  | "deallocationFailed"
-  | "instanceDiscarded"
-  | "scopeClosed";
+  "allocationFailed" | "deallocationFailed" | "instanceDiscarded" | "scopeClosed";
 
 const ERROR_MESSAGES: Record<LinearMemoryErrorCode, string> = {
   allocationFailed: "Wasm の領域の確保に失敗しました。",

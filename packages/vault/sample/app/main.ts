@@ -12,21 +12,17 @@ import {
   VaultError,
   VaultLoadError,
   type VaultMetadata,
-} from '../../src/index.ts';
-import { indexedDbTarget, opfsTarget } from './targets.ts';
-import { SampleError } from './errors.ts';
-import {
-  createStoredVault,
-  OpenedVault,
-  type VaultTarget,
-} from './vault-service.ts';
-import { moduleWorkerFactory } from './worker-policy.ts';
+} from "../../src/index.ts";
+import { indexedDbTarget, opfsTarget } from "./targets.ts";
+import { SampleError } from "./errors.ts";
+import { createStoredVault, OpenedVault, type VaultTarget } from "./vault-service.ts";
+import { moduleWorkerFactory } from "./worker-policy.ts";
 
 /** ビルドの工程が埋め込む、`vault.wasm` の SRI のハッシュ。 */
 declare const VAULT_WASM_INTEGRITY: string;
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder('utf-8', { fatal: true });
+const decoder = new TextDecoder("utf-8", { fatal: true });
 
 function element<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -36,26 +32,26 @@ function element<T extends HTMLElement>(id: string): T {
   return found as T;
 }
 
-const status = element<HTMLParagraphElement>('status');
-const storeSelect = element<HTMLSelectElement>('store');
-const lockedView = element<HTMLElement>('locked-view');
-const unlockedView = element<HTMLElement>('unlocked-view');
-const unlockForm = element<HTMLFormElement>('unlock-form');
-const unlockSecret = element<HTMLInputElement>('unlock-secret');
-const createForm = element<HTMLFormElement>('create-form');
-const createPassword = element<HTMLInputElement>('create-password');
-const recoveryPanel = element<HTMLElement>('recovery-panel');
-const recoveryCode = element<HTMLElement>('recovery-code');
-const recoveryConfirm = element<HTMLButtonElement>('recovery-confirm');
-const epochOutput = element<HTMLOutputElement>('epoch');
-const dirtyMark = element<HTMLElement>('dirty');
-const entryList = element<HTMLUListElement>('entries');
-const entryForm = element<HTMLFormElement>('entry-form');
+const status = element<HTMLParagraphElement>("status");
+const storeSelect = element<HTMLSelectElement>("store");
+const lockedView = element<HTMLElement>("locked-view");
+const unlockedView = element<HTMLElement>("unlocked-view");
+const unlockForm = element<HTMLFormElement>("unlock-form");
+const unlockSecret = element<HTMLInputElement>("unlock-secret");
+const createForm = element<HTMLFormElement>("create-form");
+const createPassword = element<HTMLInputElement>("create-password");
+const recoveryPanel = element<HTMLElement>("recovery-panel");
+const recoveryCode = element<HTMLElement>("recovery-code");
+const recoveryConfirm = element<HTMLButtonElement>("recovery-confirm");
+const epochOutput = element<HTMLOutputElement>("epoch");
+const dirtyMark = element<HTMLElement>("dirty");
+const entryList = element<HTMLUListElement>("entries");
+const entryForm = element<HTMLFormElement>("entry-form");
 const entryInputs = {
-  title: element<HTMLInputElement>('entry-title'),
-  username: element<HTMLInputElement>('entry-username'),
-  url: element<HTMLInputElement>('entry-url'),
-  password: element<HTMLInputElement>('entry-password'),
+  title: element<HTMLInputElement>("entry-title"),
+  username: element<HTMLInputElement>("entry-username"),
+  url: element<HTMLInputElement>("entry-url"),
+  password: element<HTMLInputElement>("entry-password"),
 } as const;
 
 let client: VaultClient | undefined;
@@ -64,17 +60,16 @@ let loadFailure: unknown;
 let opened: OpenedVault | undefined;
 
 /** 失敗の固定のメッセージ。 */
-const SAMPLE_MESSAGES: Record<SampleError['code'], string> = {
-  busy: 'この Vault は別のタブで開かれています。',
-  notFound: '保管先に Vault がありません。',
-  alreadyExists: '保管先には既に Vault があります。',
-  conflict:
-    '保管先の Vault が別の書き込みで変わりました。施錠して開き直してください。',
-  corrupted: '保管先の Vault を読めません。',
+const SAMPLE_MESSAGES: Record<SampleError["code"], string> = {
+  busy: "この Vault は別のタブで開かれています。",
+  notFound: "保管先に Vault がありません。",
+  alreadyExists: "保管先には既に Vault があります。",
+  conflict: "保管先の Vault が別の書き込みで変わりました。施錠して開き直してください。",
+  corrupted: "保管先の Vault を読めません。",
   writeFailed:
-    '保管先への書き込みに失敗しました。保管先は変わっていないため、もう一度実行できます。',
-  unavailable: 'この環境では、選んだ保管先を使えません。',
-  closed: '施錠した Vault は操作できません。開き直してください。',
+    "保管先への書き込みに失敗しました。保管先は変わっていないため、もう一度実行できます。",
+  unavailable: "この環境では、選んだ保管先を使えません。",
+  closed: "施錠した Vault は操作できません。開き直してください。",
 };
 
 /** 失敗をメッセージとコードにする。 */
@@ -84,44 +79,41 @@ function describeFailure(error: unknown): { message: string; code: string } {
   }
   if (error instanceof VaultError) {
     switch (error.code) {
-      case 'authenticationFailed':
-        return { message: '解錠に失敗しました。', code: error.code };
-      case 'rollbackDetected':
+      case "authenticationFailed":
+        return { message: "解錠に失敗しました。", code: error.code };
+      case "rollbackDetected":
         return {
-          message:
-            '保管先の Vault の世代がセッションと一致しません。施錠して開き直してください。',
+          message: "保管先の Vault の世代がセッションと一致しません。施錠して開き直してください。",
           code: error.code,
         };
       default:
-        return { message: 'Vault の操作に失敗しました。', code: error.code };
+        return { message: "Vault の操作に失敗しました。", code: error.code };
     }
   }
   if (error instanceof SessionWorkerError || error instanceof VaultLoadError) {
     // SDK のメッセージは種類ごとに固定で、原因の例外や可変の値を含まないため、そのまま表示できる。
     return { message: error.message, code: error.code };
   }
-  return { message: '予期しない失敗が起きました。', code: 'unexpected' };
+  return { message: "予期しない失敗が起きました。", code: "unexpected" };
 }
 
 /** 状態の表示を更新する。`data-sequence` は操作が終わるたびに 1 つ増える。 */
-function report(message: string, code = ''): void {
+function report(message: string, code = ""): void {
   status.textContent = message;
-  status.dataset['code'] = code;
-  status.dataset['state'] = 'ready';
-  status.dataset['sequence'] = String(
-    Number(status.dataset['sequence'] ?? '0') + 1,
-  );
+  status.dataset["code"] = code;
+  status.dataset["state"] = "ready";
+  status.dataset["sequence"] = String(Number(status.dataset["sequence"] ?? "0") + 1);
 }
 
 /** 操作の間はボタンを無効にし、結果を状態の表示に出す。 */
 async function run(operation: () => Promise<string>): Promise<void> {
-  const buttons = [...document.querySelectorAll('button')].filter(
+  const buttons = [...document.querySelectorAll("button")].filter(
     (button) => button !== recoveryConfirm,
   );
   for (const button of buttons) {
     button.disabled = true;
   }
-  status.dataset['state'] = 'busy';
+  status.dataset["state"] = "busy";
   try {
     report(await operation());
   } catch (error) {
@@ -137,18 +129,18 @@ async function run(operation: () => Promise<string>): Promise<void> {
 /** 入力欄の値を UTF-8 のバイト列にし、入力欄を空にする。 */
 function takeInput(input: HTMLInputElement): Uint8Array {
   const bytes = encoder.encode(input.value);
-  input.value = '';
+  input.value = "";
   return bytes;
 }
 
 /** 選んでいる保管先を開く。 */
 function selectedTarget(): Promise<VaultTarget> {
-  return storeSelect.value === 'opfs' ? opfsTarget() : indexedDbTarget();
+  return storeSelect.value === "opfs" ? opfsTarget() : indexedDbTarget();
 }
 
 function requireClient(): VaultClient {
   if (client === undefined) {
-    throw loadFailure ?? new SampleError('unavailable');
+    throw loadFailure ?? new SampleError("unavailable");
   }
   return client;
 }
@@ -157,12 +149,12 @@ function requireClient(): VaultClient {
 function presentRecoveryCode(code: Uint8Array): Promise<void> {
   recoveryCode.textContent = decoder.decode(code);
   recoveryPanel.hidden = false;
-  report('リカバリーコードを控えてください。');
+  report("リカバリーコードを控えてください。");
   return new Promise((resolve) => {
     recoveryConfirm.addEventListener(
-      'click',
+      "click",
       () => {
-        recoveryCode.textContent = '';
+        recoveryCode.textContent = "";
         recoveryPanel.hidden = true;
         resolve();
       },
@@ -177,51 +169,51 @@ function showMetadata(metadata: VaultMetadata, dirty: boolean): void {
 }
 
 function textOf(value: Uint8Array | undefined): string {
-  return value === undefined ? '' : decoder.decode(value);
+  return value === undefined ? "" : decoder.decode(value);
 }
 
 /** 1 件のエントリの行を作る。 */
 function entryRow(session: OpenedVault, entry: EntrySummary): HTMLLIElement {
-  const row = document.createElement('li');
-  row.dataset['entryId'] = entry.entryId;
+  const row = document.createElement("li");
+  row.dataset["entryId"] = entry.entryId;
   for (const [name, value] of [
-    ['title', textOf(entry.title) || '(無題)'],
-    ['username', textOf(entry.username)],
-    ['url', textOf(entry.url)],
+    ["title", textOf(entry.title) || "(無題)"],
+    ["username", textOf(entry.username)],
+    ["url", textOf(entry.url)],
   ] as const) {
-    const cell = document.createElement('span');
+    const cell = document.createElement("span");
     cell.className = name;
     cell.textContent = value;
     row.append(cell);
   }
   if (entry.secretFields.password) {
-    const revealed = document.createElement('output');
-    revealed.className = 'password';
-    const reveal = document.createElement('button');
-    reveal.type = 'button';
-    reveal.textContent = 'パスワードを表示';
-    reveal.addEventListener('click', () =>
+    const revealed = document.createElement("output");
+    revealed.className = "password";
+    const reveal = document.createElement("button");
+    reveal.type = "button";
+    reveal.textContent = "パスワードを表示";
+    reveal.addEventListener("click", () =>
       run(async () => {
         // 表示した文字列は消去できない。施錠で DOM から取り除く。
         revealed.textContent = await session.session.withSecretField(
           entry.entryId,
-          'password',
+          "password",
           (value) => decoder.decode(value),
         );
-        return 'パスワードを表示しました。';
+        return "パスワードを表示しました。";
       }),
     );
     row.append(reveal, revealed);
   }
-  const remove = document.createElement('button');
-  remove.type = 'button';
-  remove.className = 'delete';
-  remove.textContent = '削除';
-  remove.addEventListener('click', () =>
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "delete";
+  remove.textContent = "削除";
+  remove.addEventListener("click", () =>
     run(async () => {
       await session.session.deleteEntry(entry.entryId);
       await render(session, true);
-      return 'エントリを削除しました。保存すると保管先に反映されます。';
+      return "エントリを削除しました。保存すると保管先に反映されます。";
     }),
   );
   row.append(remove);
@@ -238,9 +230,7 @@ async function render(session: OpenedVault, dirty: boolean): Promise<void> {
   if (opened !== session) {
     return;
   }
-  entryList.replaceChildren(
-    ...entries.map((entry) => entryRow(session, entry)),
-  );
+  entryList.replaceChildren(...entries.map((entry) => entryRow(session, entry)));
   showMetadata(session.session.metadata, dirty);
   lockedView.hidden = true;
   unlockedView.hidden = false;
@@ -256,7 +246,7 @@ function showLocked(): void {
   entryForm.reset();
   unlockForm.reset();
   createForm.reset();
-  epochOutput.textContent = '';
+  epochOutput.textContent = "";
   unlockedView.hidden = true;
   lockedView.hidden = false;
   storeSelect.disabled = false;
@@ -270,7 +260,7 @@ async function closeOpened(): Promise<void> {
   await current?.close();
 }
 
-createForm.addEventListener('submit', (event) => {
+createForm.addEventListener("submit", (event) => {
   event.preventDefault();
   const password = takeInput(createPassword);
   void run(async () => {
@@ -289,21 +279,18 @@ createForm.addEventListener('submit', (event) => {
   });
 });
 
-unlockForm.addEventListener('submit', (event) => {
+unlockForm.addEventListener("submit", (event) => {
   event.preventDefault();
   const method = (event.submitter as HTMLButtonElement | null)?.value;
   const secret = takeInput(unlockSecret);
   void run(async () => {
     try {
-      const candidate = await OpenedVault.open(
-        requireClient(),
-        await selectedTarget(),
-      );
+      const candidate = await OpenedVault.open(requireClient(), await selectedTarget());
       // 解錠の途中でページを離れた場合も、`pagehide` で閉じられるようにする。
       opened = candidate;
       storeSelect.disabled = true;
       try {
-        if (method === 'recovery') {
+        if (method === "recovery") {
           await candidate.session.unlockWithRecoveryCode(secret);
         } else {
           await candidate.session.unlockWithPassword(secret);
@@ -317,7 +304,7 @@ unlockForm.addEventListener('submit', (event) => {
         }
         throw error;
       }
-      return '解錠しました。';
+      return "解錠しました。";
     } finally {
       // SDK に渡す前に失敗した場合も、秘密を残さない。
       secret.fill(0);
@@ -325,7 +312,7 @@ unlockForm.addEventListener('submit', (event) => {
   });
 });
 
-entryForm.addEventListener('submit', (event) => {
+entryForm.addEventListener("submit", (event) => {
   event.preventDefault();
   const fields: Record<string, Uint8Array> = {};
   for (const [name, input] of Object.entries(entryInputs)) {
@@ -338,19 +325,19 @@ entryForm.addEventListener('submit', (event) => {
   void run(async () => {
     const session = opened;
     if (session === undefined) {
-      throw new SampleError('notFound');
+      throw new SampleError("notFound");
     }
     await session.session.upsertEntry(fields);
     await render(session, true);
-    return 'エントリを追加しました。保存すると保管先に反映されます。';
+    return "エントリを追加しました。保存すると保管先に反映されます。";
   });
 });
 
-element<HTMLButtonElement>('save').addEventListener('click', () =>
+element<HTMLButtonElement>("save").addEventListener("click", () =>
   run(async () => {
     const session = opened;
     if (session === undefined) {
-      throw new SampleError('notFound');
+      throw new SampleError("notFound");
     }
     const metadata = await session.save();
     showMetadata(metadata, false);
@@ -358,16 +345,16 @@ element<HTMLButtonElement>('save').addEventListener('click', () =>
   }),
 );
 
-element<HTMLButtonElement>('lock').addEventListener('click', () =>
+element<HTMLButtonElement>("lock").addEventListener("click", () =>
   run(async () => {
     await closeOpened();
-    return '施錠しました。';
+    return "施錠しました。";
   }),
 );
 
 // ページを離れるときも、Worker の消去を依頼する。ロックはページの破棄で解放される。
 // ページが破棄されずに戻る場合に備えて、消去の確認の失敗を表示する。
-addEventListener('pagehide', () => {
+addEventListener("pagehide", () => {
   closeOpened().catch((error: unknown) => {
     const { message, code } = describeFailure(error);
     report(message, code);
@@ -379,14 +366,12 @@ void run(async () => {
     client = await VaultClient.load(
       { integrity: VAULT_WASM_INTEGRITY },
       {
-        createWorker: moduleWorkerFactory(
-          new URL('./worker.js', import.meta.url),
-        ),
+        createWorker: moduleWorkerFactory(new URL("./worker.js", import.meta.url)),
       },
     );
   } catch (error) {
     loadFailure = error;
     throw error;
   }
-  return '準備ができました。';
+  return "準備ができました。";
 });

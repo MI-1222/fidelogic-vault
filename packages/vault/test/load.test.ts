@@ -340,10 +340,7 @@ describe("integrity の書式", () => {
     ["省略", undefined],
     ["null", null],
     ["数値", 384],
-    [
-      "split を持つオブジェクト",
-      { split: () => [VAULT_SHA384], toString: () => "garbage" },
-    ],
+    ["split を持つオブジェクト", { split: () => [VAULT_SHA384], toString: () => "garbage" }],
     ["String オブジェクト", new String(VAULT_SHA384)],
     ["空文字列", ""],
     ["空白だけ", " \t\n"],
@@ -652,10 +649,19 @@ describe("モジュールの形の検査", () => {
 
   const wrongImports: Array<[string, ModuleShape["imports"]]> = [
     ["インポートが無い", []],
-    ["余分なインポートがある", [...SESSION_IMPORTS, { module: "env", name: "extra", kind: "function" }]],
+    [
+      "余分なインポートがある",
+      [...SESSION_IMPORTS, { module: "env", name: "extra", kind: "function" }],
+    ],
     ["同じインポートが 2 つある", [...SESSION_IMPORTS, ...SESSION_IMPORTS]],
-    ["インポートのモジュール名が違う", [{ module: "env2", name: "fidelogic_host_random", kind: "function" }]],
-    ["インポートの名前が違う", [{ module: "env", name: "fidelogic_host_random2", kind: "function" }]],
+    [
+      "インポートのモジュール名が違う",
+      [{ module: "env2", name: "fidelogic_host_random", kind: "function" }],
+    ],
+    [
+      "インポートの名前が違う",
+      [{ module: "env", name: "fidelogic_host_random2", kind: "function" }],
+    ],
     ["インポートの種類が違う", [{ module: "env", name: "fidelogic_host_random", kind: "memory" }]],
   ];
 
@@ -671,7 +677,10 @@ describe("モジュールの形の検査", () => {
     ["null", null],
     ["空のオブジェクト", {}],
     ["Wasm のバイト列", VAULT_BYTES.slice().buffer],
-    ["インスタンス", new WebAssembly.Instance(new WebAssembly.Module(buildModule({ imports: [], exports: [] })))],
+    [
+      "インスタンス",
+      new WebAssembly.Instance(new WebAssembly.Module(buildModule({ imports: [], exports: [] }))),
+    ],
   ];
 
   for (const [name, value] of notModules) {
@@ -689,7 +698,11 @@ describe("モジュールの形の検査", () => {
   test("module と integrity の両方がある場合は、module を使い integrity を検査しない", async () => {
     const module = await WebAssembly.compile(VAULT_BYTES);
     const calls = stubFetch(() => wasmResponse(VAULT_BYTES));
-    const source = { module, url: "vault.wasm", integrity: "garbage" } as unknown as VaultModuleSource;
+    const source = {
+      module,
+      url: "vault.wasm",
+      integrity: "garbage",
+    } as unknown as VaultModuleSource;
 
     assert.equal(await loadVaultModule(source), module);
     assert.equal(calls.length, 0);

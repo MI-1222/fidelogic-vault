@@ -4,7 +4,7 @@
  * Node.js の `crypto` に無い計算 (HChaCha20、出力長を指定する BLAKE2b、SHA-256 の中間状態) は、
  * ここで実装する。どの実装も、テストで Node.js の計算か参照値との一致を確かめてから使う。
  */
-import { getHeapSnapshot } from 'node:v8';
+import { getHeapSnapshot } from "node:v8";
 
 /** 走査で探す値。`label` に値の中身を含めない。 */
 export interface Canary {
@@ -65,9 +65,7 @@ export function hchacha20(key: Uint8Array, nonce16: Uint8Array): Uint8Array {
   }
   const out = new Uint8Array(32);
   const view = new DataView(out.buffer);
-  [0, 1, 2, 3, 12, 13, 14, 15].forEach((word, index) =>
-    view.setUint32(index * 4, s[word]!, true),
-  );
+  [0, 1, 2, 3, 12, 13, 14, 15].forEach((word, index) => view.setUint32(index * 4, s[word]!, true));
   return out;
 }
 
@@ -99,12 +97,7 @@ function rotr64(value: bigint, shift: bigint): bigint {
   return ((value >> shift) | (value << (64n - shift))) & MASK64;
 }
 
-function blake2bCompress(
-  h: bigint[],
-  block: Uint8Array,
-  counter: bigint,
-  last: boolean,
-): void {
+function blake2bCompress(h: bigint[], block: Uint8Array, counter: bigint, last: boolean): void {
   const view = new DataView(block.buffer, block.byteOffset, 128);
   const m: bigint[] = [];
   for (let index = 0; index < 16; index += 1) {
@@ -116,14 +109,7 @@ function blake2bCompress(
   if (last) {
     v[14] = v[14]! ^ MASK64;
   }
-  const mix = (
-    a: number,
-    b: number,
-    c: number,
-    d: number,
-    x: bigint,
-    y: bigint,
-  ) => {
+  const mix = (a: number, b: number, c: number, d: number, x: bigint, y: bigint) => {
     v[a] = (v[a]! + v[b]! + x) & MASK64;
     v[d] = rotr64(v[d]! ^ v[a]!, 32n);
     v[c] = (v[c]! + v[d]!) & MASK64;
@@ -156,12 +142,7 @@ export function blake2b(input: Uint8Array, outputLength: number): Uint8Array {
   h[0] = h[0]! ^ 0x01010000n ^ BigInt(outputLength);
   let offset = 0;
   while (input.length - offset > 128) {
-    blake2bCompress(
-      h,
-      input.subarray(offset, offset + 128),
-      BigInt(offset + 128),
-      false,
-    );
+    blake2bCompress(h, input.subarray(offset, offset + 128), BigInt(offset + 128), false);
     offset += 128;
   }
   const lastBlock = new Uint8Array(128);
@@ -174,21 +155,17 @@ export function blake2b(input: Uint8Array, outputLength: number): Uint8Array {
 }
 
 const SHA256_K = [
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
-  0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-  0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-  0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 const SHA256_IV = [
-  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-  0x1f83d9ab, 0x5be0cd19,
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
 function rotr32(value: number, shift: number): number {
@@ -233,9 +210,7 @@ export function sha256Midstate(block: Uint8Array): Uint8Array {
         w[index]!) >>>
       0;
     const t2 =
-      ((rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) +
-        ((a & b) ^ (a & c) ^ (b & c))) >>>
-      0;
+      ((rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
     h = g;
     g = f;
     f = e;
@@ -278,10 +253,8 @@ function reverseWords(value: Uint8Array, size: number): Uint8Array {
  * SHA-256 は入力のブロックをビッグエンディアンの 32 ビットの語として読むため、パディングとの排他的論理和は、
  * 32 ビット単位で反転した形も加える。HMAC の鍵はブロックの先頭に置かれるため、反転の開始位置は先頭だけである。
  */
-export function formsOf(
-  value: Uint8Array,
-): Array<readonly [form: string, bytes: Uint8Array]> {
-  const forms: Array<readonly [string, Uint8Array]> = [['そのまま', value]];
+export function formsOf(value: Uint8Array): Array<readonly [form: string, bytes: Uint8Array]> {
+  const forms: Array<readonly [string, Uint8Array]> = [["そのまま", value]];
   for (const size of [4, 8]) {
     for (let start = 0; start < size; start += 1) {
       forms.push([
@@ -310,23 +283,14 @@ interface WindowEntry {
  * カナリアの各形について、すべての開始位置の 8 バイトの窓を登録する。値の一部だけが残った場合も検出する。
  * すべてゼロの窓は登録しない。
  */
-export function createScanner(
-  canaries: readonly Canary[],
-): (memory: Uint8Array) => Hit[] {
+export function createScanner(canaries: readonly Canary[]): (memory: Uint8Array) => Hit[] {
   const windows = new Map<number, WindowEntry[]>();
-  const keys = new Map<
-    string,
-    { readonly label: string; readonly form: string }
-  >();
+  const keys = new Map<string, { readonly label: string; readonly form: string }>();
   for (const { label, value } of canaries) {
     for (const [form, bytes] of formsOf(value)) {
       const key = `${keys.size}`;
       keys.set(key, { label, form });
-      const view = new DataView(
-        bytes.buffer,
-        bytes.byteOffset,
-        bytes.byteLength,
-      );
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       for (let start = 0; start + WINDOW <= bytes.length; start += 1) {
         const head = view.getUint32(start, true);
         const tail = view.getUint32(start + 4, true);
@@ -341,11 +305,7 @@ export function createScanner(
   }
 
   return (memory) => {
-    const view = new DataView(
-      memory.buffer,
-      memory.byteOffset,
-      memory.byteLength,
-    );
+    const view = new DataView(memory.buffer, memory.byteOffset, memory.byteLength);
     const found = new Map<string, { windows: number; address: number }>();
     const zero = isZeroPage(memory);
     for (let position = 0; position + WINDOW <= memory.length; position += 1) {
@@ -411,10 +371,7 @@ const ARGON2_ALIGN = 64;
  *
  * @returns 一致した区画の位置。無ければ -1。
  */
-export function findRecomputableBlock(
-  memory: Uint8Array,
-  tag: Uint8Array,
-): number {
+export function findRecomputableBlock(memory: Uint8Array, tag: Uint8Array): number {
   const words = new Uint32Array(
     memory.buffer,
     memory.byteOffset,
@@ -423,11 +380,7 @@ export function findRecomputableBlock(
   const input = new Uint8Array(4 + ARGON2_BLOCK);
   new DataView(input.buffer).setUint32(0, tag.length, true);
   const last = memory.length - ARGON2_BLOCK;
-  for (
-    let offset = last - (last % ARGON2_ALIGN);
-    offset >= 0;
-    offset -= ARGON2_ALIGN
-  ) {
+  for (let offset = last - (last % ARGON2_ALIGN); offset >= 0; offset -= ARGON2_ALIGN) {
     let zeroWords = 0;
     for (let index = offset / 4; index < offset / 4 + 16; index += 1) {
       if (words[index] === 0) {
@@ -446,19 +399,12 @@ export function findRecomputableBlock(
 }
 
 export function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
-  return (
-    left.length === right.length &&
-    left.every((byte, index) => byte === right[index])
-  );
+  return left.length === right.length && left.every((byte, index) => byte === right[index]);
 }
 
 /** `needle` が `haystack` に現れる位置。無ければ -1。 */
 export function indexOfBytes(haystack: Uint8Array, needle: Uint8Array): number {
-  return Buffer.from(
-    haystack.buffer,
-    haystack.byteOffset,
-    haystack.byteLength,
-  ).indexOf(needle);
+  return Buffer.from(haystack.buffer, haystack.byteOffset, haystack.byteLength).indexOf(needle);
 }
 
 /** このプロセスのヒープスナップショットを取る。取る前に GC が走る。 */
@@ -475,11 +421,8 @@ export async function takeHeapSnapshot(): Promise<Buffer> {
  *
  * V8 は Wasm のインスタンスと線形メモリを、`Instance` と `Memory` の名前のオブジェクトとして出力する。
  */
-export function countHeapObjects(
-  snapshot: Buffer,
-  names: readonly string[],
-): Map<string, number> {
-  const parsed = JSON.parse(snapshot.toString('utf8')) as {
+export function countHeapObjects(snapshot: Buffer, names: readonly string[]): Map<string, number> {
+  const parsed = JSON.parse(snapshot.toString("utf8")) as {
     snapshot: {
       meta: { node_fields: string[]; node_types: [string[], ...unknown[]] };
     };
@@ -487,9 +430,9 @@ export function countHeapObjects(
     strings: string[];
   };
   const fields = parsed.snapshot.meta.node_fields;
-  const typeIndex = fields.indexOf('type');
-  const nameIndex = fields.indexOf('name');
-  const objectType = parsed.snapshot.meta.node_types[0].indexOf('object');
+  const typeIndex = fields.indexOf("type");
+  const nameIndex = fields.indexOf("name");
+  const objectType = parsed.snapshot.meta.node_types[0].indexOf("object");
   const counts = new Map(names.map((name) => [name, 0]));
   for (let index = 0; index < parsed.nodes.length; index += fields.length) {
     if (parsed.nodes[index + typeIndex] !== objectType) {

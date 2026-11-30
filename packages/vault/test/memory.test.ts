@@ -51,7 +51,11 @@ describe("viewOf", () => {
 
   test("範囲外の指定は RangeError になる", () => {
     const memory = new WebAssembly.Memory({ initial: 1 });
-    for (const [ptr, len] of [[65_535, 2], [-1, 1], [0, -1]] as const) {
+    for (const [ptr, len] of [
+      [65_535, 2],
+      [-1, 1],
+      [0, -1],
+    ] as const) {
       assert.throws(() => viewOf(memory, ptr, len), RangeError, `ptr=${ptr} len=${len}`);
     }
   });
@@ -78,7 +82,10 @@ describe("確保と読み書き", () => {
 
   test("本体の戻り値の返却に成功", () => {
     const { memory } = setup();
-    assert.equal(memory.scope(() => 42), 42);
+    assert.equal(
+      memory.scope(() => 42),
+      42,
+    );
   });
 
   test("スコープの終了で、すべての領域の解放に成功", () => {
@@ -224,7 +231,10 @@ describe("JavaScript 側の例外", () => {
     );
     assert.equal(fake.live.size, 0);
     assert.equal(memory.discarded, false);
-    assert.equal(memory.scope(() => "再利用"), "再利用");
+    assert.equal(
+      memory.scope(() => "再利用"),
+      "再利用",
+    );
   });
 });
 
@@ -233,14 +243,20 @@ describe("エクスポートの呼び出し", () => {
     const { fake, memory } = setup();
     const ptr = memory.call((exports) => exports.fidelogic_wasm_alloc, 8);
     assert.deepEqual(fake.allocCalls, [8]);
-    assert.equal(memory.call((exports) => exports.fidelogic_wasm_dealloc, ptr, 8), 0);
+    assert.equal(
+      memory.call((exports) => exports.fidelogic_wasm_dealloc, ptr, 8),
+      0,
+    );
     assert.equal(memory.discarded, false);
   });
 
   test("例外が出ると、同じ例外を伝えてインスタンスを使えなくする", () => {
     const { memory } = setup();
     const failure = new WebAssembly.RuntimeError("unreachable");
-    assert.throws(() => trap(memory, failure), (error) => error === failure);
+    assert.throws(
+      () => trap(memory, failure),
+      (error) => error === failure,
+    );
     assert.equal(memory.discarded, true);
   });
 

@@ -90,7 +90,8 @@ export const noUnlistedString = {
     messages: {
       unlisted:
         "`{{path}}` の string 型は許可されていません。秘密は Uint8Array で受け渡し、秘密でなければ eslint.config.js の一覧に足してください。",
-      unused: "使われていない string の許可があります: `{{path}}`。eslint.config.js の一覧から削除してください。",
+      unused:
+        "使われていない string の許可があります: `{{path}}`。eslint.config.js の一覧から削除してください。",
     },
   },
   create(context) {

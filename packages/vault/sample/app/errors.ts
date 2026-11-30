@@ -17,14 +17,14 @@
  * - `closed`: 施錠を始めた Vault を保存しようとした。
  */
 export type SampleErrorCode =
-  | 'busy'
-  | 'notFound'
-  | 'alreadyExists'
-  | 'conflict'
-  | 'corrupted'
-  | 'writeFailed'
-  | 'unavailable'
-  | 'closed';
+  | "busy"
+  | "notFound"
+  | "alreadyExists"
+  | "conflict"
+  | "corrupted"
+  | "writeFailed"
+  | "unavailable"
+  | "closed";
 
 /** サンプルが判定した失敗。メッセージは固定で、保管先の内容を含めない。 */
 export class SampleError extends Error {
@@ -36,7 +36,7 @@ export class SampleError extends Error {
    */
   constructor(code: SampleErrorCode, options?: ErrorOptions) {
     super(`サンプルの操作に失敗しました (${code})。`, options);
-    this.name = 'SampleError';
+    this.name = "SampleError";
     this.code = code;
   }
 }

@@ -6,12 +6,12 @@
  * 一方で、`await` で処理を待つと自動でコミットされるため、`VaultSession.seal` の待機をまたいで保持できない。
  * 保存の手順 (`vault-service.ts`) は、Web Locks API の排他の中で読み直し、`seal` の後にこの照合で書き込む。
  */
-import { SampleError } from './errors.ts';
-import { assertReplaceable, storedEpochOf, type VaultStore } from './store.ts';
+import { SampleError } from "./errors.ts";
+import { assertReplaceable, storedEpochOf, type VaultStore } from "./store.ts";
 
 const DATABASE_VERSION = 1;
-const OBJECT_STORE = 'vaults';
-const VAULT_KEY = 'default';
+const OBJECT_STORE = "vaults";
+const VAULT_KEY = "default";
 
 /** 要求の完了を待つ。 */
 function settle<T>(request: IDBRequest<T>): Promise<T> {
@@ -45,27 +45,23 @@ function openDatabase(name: string): Promise<IDBDatabase> {
  * @param databaseName データベースの名前。
  * @throws {SampleError} `unavailable`: IndexedDB を使えない。
  */
-export async function openIndexedDbStore(
-  databaseName: string,
-): Promise<VaultStore> {
+export async function openIndexedDbStore(databaseName: string): Promise<VaultStore> {
   let database: IDBDatabase;
   try {
     database = await openDatabase(databaseName);
   } catch {
-    throw new SampleError('unavailable');
+    throw new SampleError("unavailable");
   }
 
   return {
     async read() {
-      const transaction = database.transaction(OBJECT_STORE, 'readonly');
-      const value: unknown = await settle(
-        transaction.objectStore(OBJECT_STORE).get(VAULT_KEY),
-      );
+      const transaction = database.transaction(OBJECT_STORE, "readonly");
+      const value: unknown = await settle(transaction.objectStore(OBJECT_STORE).get(VAULT_KEY));
       if (value === undefined) {
         return undefined;
       }
-      if (storedEpochOf(value) === 'invalid') {
-        throw new SampleError('corrupted');
+      if (storedEpochOf(value) === "invalid") {
+        throw new SampleError("corrupted");
       }
       return (value as Uint8Array).slice();
     },
@@ -74,8 +70,8 @@ export async function openIndexedDbStore(
       assertReplaceable(next, expectedEpoch);
       const copy = next.slice();
       // 保存した直後にブラウザが終了しても失われないように、書き込みの永続化を待ってから完了させる。
-      const transaction = database.transaction(OBJECT_STORE, 'readwrite', {
-        durability: 'strict',
+      const transaction = database.transaction(OBJECT_STORE, "readwrite", {
+        durability: "strict",
       });
       const done = completion(transaction);
       const store = transaction.objectStore(OBJECT_STORE);
@@ -94,7 +90,7 @@ export async function openIndexedDbStore(
         await done;
       } catch (error) {
         if (conflicted) {
-          throw new SampleError('conflict');
+          throw new SampleError("conflict");
         }
         throw error;
       }

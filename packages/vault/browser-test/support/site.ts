@@ -171,14 +171,19 @@ export async function startSite(): Promise<Site> {
     ["sdk/fault.js", { type: JAVASCRIPT, body: await emitPageScript("fault") }],
     ["sdk/csp-probe.js", { type: JAVASCRIPT, body: await emitPageScript("csp-probe") }],
     ["sdk/vault.wasm", { type: "application/wasm", body: wasm }],
-    ["fixtures/native.fvl", { type: "application/octet-stream", body: await readFile(FIXTURE_URL) }],
+    [
+      "fixtures/native.fvl",
+      { type: "application/octet-stream", body: await readFile(FIXTURE_URL) },
+    ],
   ]);
   for (const [name, body] of await emitSdk()) {
     files.set(`sdk/${name}`, { type: JAVASCRIPT, body });
   }
 
   const server = createServer((request, response) => {
-    const [, name = "", ...rest] = new URL(request.url ?? "/", "http://localhost").pathname.split("/");
+    const [, name = "", ...rest] = new URL(request.url ?? "/", "http://localhost").pathname.split(
+      "/",
+    );
     const scenario: Scenario | undefined = Object.hasOwn(SCENARIOS, name)
       ? SCENARIOS[name as ScenarioName]
       : undefined;

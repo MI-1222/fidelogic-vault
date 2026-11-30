@@ -29,10 +29,10 @@ import {
   type VaultClient,
   type VaultMetadata,
   type VaultSession,
-} from '../../src/index.ts';
-import { SampleError } from './errors.ts';
-import type { VaultStore } from './store.ts';
-import { type HeldLock, tryAcquireLock } from './vault-lock.ts';
+} from "../../src/index.ts";
+import { SampleError } from "./errors.ts";
+import type { VaultStore } from "./store.ts";
+import { type HeldLock, tryAcquireLock } from "./vault-lock.ts";
 
 /** 操作の対象。保管先と、その保管先の排他のロックの名前の組である。 */
 export interface VaultTarget {
@@ -44,7 +44,7 @@ export interface VaultTarget {
 async function acquire(lockName: string): Promise<HeldLock> {
   const lock = await tryAcquireLock(lockName);
   if (lock === undefined) {
-    throw new SampleError('busy');
+    throw new SampleError("busy");
   }
   return lock;
 }
@@ -58,9 +58,7 @@ async function replaceOrFail(
   try {
     await store.replace(next, expectedEpoch);
   } catch (error) {
-    throw error instanceof SampleError
-      ? error
-      : new SampleError('writeFailed', { cause: error });
+    throw error instanceof SampleError ? error : new SampleError("writeFailed", { cause: error });
   }
 }
 
@@ -83,7 +81,7 @@ export async function createStoredVault(
   try {
     lock = await acquire(target.lockName);
     if ((await target.store.read()) !== undefined) {
-      throw new SampleError('alreadyExists');
+      throw new SampleError("alreadyExists");
     }
     const created = await client.createVault(password, presentRecoveryCode);
     await replaceOrFail(target.store, created.vault, null);
@@ -107,11 +105,7 @@ export class OpenedVault {
   #saving: Promise<void> = Promise.resolve();
   #closing: Promise<void> | undefined;
 
-  private constructor(
-    session: VaultSession,
-    store: VaultStore,
-    lock: HeldLock,
-  ) {
+  private constructor(session: VaultSession, store: VaultStore, lock: HeldLock) {
     this.session = session;
     this.#store = store;
     this.#lock = lock;
@@ -124,21 +118,14 @@ export class OpenedVault {
    *
    * @throws {SampleError} `busy`、`notFound`、`corrupted`、`unavailable`。SDK の失敗はそのまま伝える。
    */
-  static async open(
-    client: VaultClient,
-    target: VaultTarget,
-  ): Promise<OpenedVault> {
+  static async open(client: VaultClient, target: VaultTarget): Promise<OpenedVault> {
     const lock = await acquire(target.lockName);
     try {
       const stored = await target.store.read();
       if (stored === undefined) {
-        throw new SampleError('notFound');
+        throw new SampleError("notFound");
       }
-      return new OpenedVault(
-        await client.openVault(stored),
-        target.store,
-        lock,
-      );
+      return new OpenedVault(await client.openVault(stored), target.store, lock);
     } catch (error) {
       await lock.release();
       throw error;
@@ -161,7 +148,7 @@ export class OpenedVault {
    */
   save(): Promise<VaultMetadata> {
     if (this.#closing !== undefined) {
-      return Promise.reject(new SampleError('closed'));
+      return Promise.reject(new SampleError("closed"));
     }
     const saving = this.#saving.then(() => this.#save());
     this.#saving = saving.then(
@@ -174,14 +161,14 @@ export class OpenedVault {
   async #save(): Promise<VaultMetadata> {
     const stored = await this.#store.read();
     if (stored === undefined) {
-      throw new SampleError('conflict');
+      throw new SampleError("conflict");
     }
     const storedEpoch = readVaultMetadata(stored).epoch;
     let sealEpoch = storedEpoch;
     if (this.#unstoredFrom !== undefined) {
       // セッションの世代は、保管先より 1 つ進んでいる。保管先が書き込みの失敗の時のままであることを確かめる。
       if (storedEpoch !== this.#unstoredFrom) {
-        throw new SampleError('conflict');
+        throw new SampleError("conflict");
       }
       sealEpoch = this.session.metadata.epoch;
     }

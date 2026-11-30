@@ -5,21 +5,14 @@
  * 作成と保存の手順 (`createStoredVault`、`OpenedVault`) は、Worker を使わない偽のクライアントで呼び出す。
  * 判定は Node.js のテストが行い、ここでは結果を集めるだけにする。
  */
-import {
-  type VaultClient,
-  VaultError,
-  type VaultMetadata,
-} from '../../src/index.ts';
-import { SampleError } from '../../sample/app/errors.ts';
-import { openIndexedDbStore } from '../../sample/app/indexeddb-store.ts';
-import { OPFS_FACE_NAMES, openOpfsStore } from '../../sample/app/opfs-store.ts';
-import type { VaultStore } from '../../sample/app/store.ts';
-import { STORAGE_NAME } from '../../sample/app/targets.ts';
-import { type HeldLock, tryAcquireLock } from '../../sample/app/vault-lock.ts';
-import {
-  createStoredVault,
-  OpenedVault,
-} from '../../sample/app/vault-service.ts';
+import { type VaultClient, VaultError, type VaultMetadata } from "../../src/index.ts";
+import { SampleError } from "../../sample/app/errors.ts";
+import { openIndexedDbStore } from "../../sample/app/indexeddb-store.ts";
+import { OPFS_FACE_NAMES, openOpfsStore } from "../../sample/app/opfs-store.ts";
+import type { VaultStore } from "../../sample/app/store.ts";
+import { STORAGE_NAME } from "../../sample/app/targets.ts";
+import { type HeldLock, tryAcquireLock } from "../../sample/app/vault-lock.ts";
+import { createStoredVault, OpenedVault } from "../../sample/app/vault-service.ts";
 
 /** 合成の Vault の本体の長さ。 */
 const BODY_LEN = 32;
@@ -41,16 +34,12 @@ async function failureOf(operation: Promise<unknown>): Promise<string | null> {
     await operation;
     return null;
   } catch (error) {
-    return error instanceof SampleError
-      ? error.code
-      : `${(error as Error).name}`;
+    return error instanceof SampleError ? error.code : `${(error as Error).name}`;
   }
 }
 
-function openStore(kind: 'indexeddb' | 'opfs'): Promise<VaultStore> {
-  return kind === 'indexeddb'
-    ? openIndexedDbStore(STORAGE_NAME)
-    : openOpfsStore(STORAGE_NAME);
+function openStore(kind: "indexeddb" | "opfs"): Promise<VaultStore> {
+  return kind === "indexeddb" ? openIndexedDbStore(STORAGE_NAME) : openOpfsStore(STORAGE_NAME);
 }
 
 const heldLocks = new Map<number, HeldLock>();
@@ -68,10 +57,7 @@ interface FakeOptions {
 }
 
 /** 偽のセッションで開いた Vault と、セッションが受けた操作の記録。 */
-const fakeVaults = new Map<
-  number,
-  { vault: OpenedVault; events: string[]; lockName: string }
->();
+const fakeVaults = new Map<number, { vault: OpenedVault; events: string[]; lockName: string }>();
 let nextFakeId = 1;
 
 /** ロックを待たずに取得できるかを確かめる。取得できた場合は、すぐに解放する。 */
@@ -92,15 +78,13 @@ function nextTask(): Promise<void> {
  * `seal` の結果と、施錠の時点の保管先の内容を `events` に記録する。
  */
 function fakeClient(
-  kind: 'indexeddb' | 'opfs',
+  kind: "indexeddb" | "opfs",
   events: string[],
   options: FakeOptions,
 ): VaultClient {
   return {
     async openVault(stored: Uint8Array) {
-      let epoch = new DataView(stored.buffer, stored.byteOffset).getBigUint64(
-        6,
-      );
+      let epoch = new DataView(stored.buffer, stored.byteOffset).getBigUint64(6);
       let interleave = options.interleave;
       const metadata = (): VaultMetadata => ({ version: 1, suiteId: 1, epoch });
       return {
@@ -113,15 +97,12 @@ function fakeClient(
             interleave = undefined;
             await (
               await openStore(kind)
-            ).replace(
-              syntheticVault(next, marker),
-              expected === null ? null : BigInt(expected),
-            );
+            ).replace(syntheticVault(next, marker), expected === null ? null : BigInt(expected));
           }
           await nextTask();
           if (expectedEpoch !== epoch) {
             events.push(`seal:${expectedEpoch}:rollbackDetected`);
-            throw new VaultError('rollbackDetected');
+            throw new VaultError("rollbackDetected");
           }
           epoch += 1n;
           events.push(`seal:${epoch}`);
@@ -133,7 +114,7 @@ function fakeClient(
         async lock() {
           events.push(`lock:${await storeHarness.read(kind)}`);
           if (options.lockFails === true) {
-            throw new Error('施錠の失敗。');
+            throw new Error("施錠の失敗。");
           }
         },
       };
@@ -149,9 +130,7 @@ function fakeCreatingClient(): VaultClient {
   return {
     async createVault(
       _password: Uint8Array,
-      presentRecoveryCode: (
-        recoveryCode: Uint8Array<ArrayBuffer>,
-      ) => Promise<void>,
+      presentRecoveryCode: (recoveryCode: Uint8Array<ArrayBuffer>) => Promise<void>,
     ) {
       await presentRecoveryCode(new Uint8Array(4).fill(0x52));
       return {
@@ -164,7 +143,7 @@ function fakeCreatingClient(): VaultClient {
 
 const storeHarness = {
   /** 保管先を開けるか。開けない場合は失敗のコード。 */
-  async probe(kind: 'indexeddb' | 'opfs'): Promise<string | null> {
+  async probe(kind: "indexeddb" | "opfs"): Promise<string | null> {
     return failureOf(openStore(kind));
   },
 
@@ -174,17 +153,14 @@ const storeHarness = {
    * @param operations `[世代, 印, 期待する世代 (null は空)]` の列。
    */
   async replaceSequence(
-    kind: 'indexeddb' | 'opfs',
+    kind: "indexeddb" | "opfs",
     operations: readonly (readonly [number, number, number | null])[],
   ): Promise<{ failure: string | null; read: string | null }[]> {
     const store = await openStore(kind);
     const results: { failure: string | null; read: string | null }[] = [];
     for (const [epoch, marker, expected] of operations) {
       const failure = await failureOf(
-        store.replace(
-          syntheticVault(epoch, marker),
-          expected === null ? null : BigInt(expected),
-        ),
+        store.replace(syntheticVault(epoch, marker), expected === null ? null : BigInt(expected)),
       );
       results.push({ failure, read: await this.read(kind) });
     }
@@ -192,7 +168,7 @@ const storeHarness = {
   },
 
   /** 保管先を読み、`世代:印` の形で返す。空なら `null`、失敗は `!コード`。 */
-  async read(kind: 'indexeddb' | 'opfs'): Promise<string | null> {
+  async read(kind: "indexeddb" | "opfs"): Promise<string | null> {
     const store = await openStore(kind);
     try {
       const vault = await store.read();
@@ -211,17 +187,14 @@ const storeHarness = {
    * @param operations `[世代, 印, 期待する世代 (null は空)]` の列。
    */
   async replaceConcurrently(
-    kind: 'indexeddb' | 'opfs',
+    kind: "indexeddb" | "opfs",
     operations: readonly (readonly [number, number, number | null])[],
   ): Promise<{ failures: (string | null)[]; read: string | null }> {
     const store = await openStore(kind);
     const failures = await Promise.all(
       operations.map(([epoch, marker, expected]) =>
         failureOf(
-          store.replace(
-            syntheticVault(epoch, marker),
-            expected === null ? null : BigInt(expected),
-          ),
+          store.replace(syntheticVault(epoch, marker), expected === null ? null : BigInt(expected)),
         ),
       ),
     );
@@ -234,16 +207,13 @@ const storeHarness = {
    * @param bytes 置き換える値。Vault として読めない値を渡せる。
    */
   async replaceBytes(
-    kind: 'indexeddb' | 'opfs',
+    kind: "indexeddb" | "opfs",
     bytes: readonly number[],
     expected: number | null,
   ): Promise<{ failure: string | null; read: string | null }> {
     const store = await openStore(kind);
     const failure = await failureOf(
-      store.replace(
-        Uint8Array.from(bytes),
-        expected === null ? null : BigInt(expected),
-      ),
+      store.replace(Uint8Array.from(bytes), expected === null ? null : BigInt(expected)),
     );
     return { failure, read: await this.read(kind) };
   },
@@ -256,7 +226,7 @@ const storeHarness = {
    *   決着の直後に同じページでロックを取得できたか、決着の後に読んだ保管先の内容。
    */
   async createFake(
-    kind: 'indexeddb' | 'opfs',
+    kind: "indexeddb" | "opfs",
     lockName: string,
   ): Promise<{
     failure: string | null;
@@ -287,8 +257,8 @@ const storeHarness = {
   },
 
   /** 保管先を排他を通らずに空にする。 */
-  async clear(kind: 'indexeddb' | 'opfs'): Promise<void> {
-    if (kind === 'indexeddb') {
+  async clear(kind: "indexeddb" | "opfs"): Promise<void> {
+    if (kind === "indexeddb") {
       const database = await new Promise<IDBDatabase>((resolve, reject) => {
         const request = indexedDB.open(STORAGE_NAME);
         request.onsuccess = () => resolve(request.result);
@@ -296,8 +266,8 @@ const storeHarness = {
       });
       try {
         await new Promise<void>((resolve, reject) => {
-          const transaction = database.transaction('vaults', 'readwrite');
-          transaction.objectStore('vaults').delete('default');
+          const transaction = database.transaction("vaults", "readwrite");
+          transaction.objectStore("vaults").delete("default");
           transaction.oncomplete = () => resolve();
           transaction.onerror = () => reject(transaction.error);
         });
@@ -320,7 +290,7 @@ const storeHarness = {
    * @returns 開いた Vault の識別子。失敗した場合はコード。
    */
   async openFake(
-    kind: 'indexeddb' | 'opfs',
+    kind: "indexeddb" | "opfs",
     lockName: string,
     options: FakeOptions = {},
   ): Promise<number | string> {
@@ -335,9 +305,7 @@ const storeHarness = {
       fakeVaults.set(id, { vault, events, lockName });
       return id;
     } catch (error) {
-      return error instanceof SampleError
-        ? error.code
-        : `${(error as Error).name}`;
+      return error instanceof SampleError ? error.code : `${(error as Error).name}`;
     }
   },
 
@@ -357,14 +325,10 @@ const storeHarness = {
     saves: number,
   ): Promise<{ failures: (string | null)[]; reacquired: boolean }> {
     const { vault, lockName } = fakeVaults.get(id)!;
-    const pending: Promise<unknown>[] = Array.from({ length: saves }, () =>
-      vault.save(),
-    );
+    const pending: Promise<unknown>[] = Array.from({ length: saves }, () => vault.save());
     pending.push(vault.close());
     pending.push(vault.save());
-    const failures = await Promise.all(
-      pending.map((operation) => failureOf(operation)),
-    );
+    const failures = await Promise.all(pending.map((operation) => failureOf(operation)));
     return { failures, reacquired: await acquiredNow(lockName) };
   },
 
@@ -373,9 +337,7 @@ const storeHarness = {
    *
    * @returns 失敗のコード (成功は `null`) と、決着の直後に、同じページでロックを取得できたか。
    */
-  async close(
-    id: number,
-  ): Promise<{ failure: string | null; reacquired: boolean }> {
+  async close(id: number): Promise<{ failure: string | null; reacquired: boolean }> {
     const { vault, lockName } = fakeVaults.get(id)!;
     const failure = await failureOf(vault.close());
     return { failure, reacquired: await acquiredNow(lockName) };

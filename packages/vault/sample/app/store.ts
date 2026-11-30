@@ -4,10 +4,10 @@
  * 実装は IndexedDB (`indexeddb-store.ts`) と OPFS (`opfs-store.ts`) の 2 つである。
  * どちらも Vault を 1 件だけ保管し、置き換えは世代の照合を通った場合だけ行う。
  */
-import { readVaultMetadata } from '../../src/index.ts';
+import { readVaultMetadata } from "../../src/index.ts";
 
 /** 保管している Vault の世代。空なら `null`、Vault として読めなければ `"invalid"`。 */
-export type StoredEpoch = bigint | null | 'invalid';
+export type StoredEpoch = bigint | null | "invalid";
 
 /** Vault を 1 件保管する保管先。 */
 export interface VaultStore {
@@ -39,15 +39,10 @@ export interface VaultStore {
  *
  * @throws {RangeError} ヘッダーとして読めないか、世代が進んでいない。
  */
-export function assertReplaceable(
-  next: Uint8Array,
-  expectedEpoch: bigint | null,
-): void {
+export function assertReplaceable(next: Uint8Array, expectedEpoch: bigint | null): void {
   const { epoch } = readVaultMetadata(next);
   if (expectedEpoch !== null && epoch <= expectedEpoch) {
-    throw new RangeError(
-      '置き換える Vault の世代が、置き換える前の世代より大きくありません。',
-    );
+    throw new RangeError("置き換える Vault の世代が、置き換える前の世代より大きくありません。");
   }
 }
 
@@ -61,11 +56,11 @@ export function storedEpochOf(value: unknown): StoredEpoch {
     return null;
   }
   if (!(value instanceof Uint8Array)) {
-    return 'invalid';
+    return "invalid";
   }
   try {
     return readVaultMetadata(value).epoch;
   } catch {
-    return 'invalid';
+    return "invalid";
   }
 }

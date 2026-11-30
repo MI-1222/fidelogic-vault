@@ -6,7 +6,7 @@
  * 解放は非同期に行われ、`release` を呼んだ直後には、同じページからも取得できない。
  * 同じオリジンの、ロックを使わない書き込みは防げない。その場合は保存の世代の照合が検知する。
  */
-import { SampleError } from './errors.ts';
+import { SampleError } from "./errors.ts";
 
 /** 保持しているロック。 */
 export interface HeldLock {
@@ -28,13 +28,13 @@ export interface HeldLock {
 export function tryAcquireLock(name: string): Promise<HeldLock | undefined> {
   const locks = (navigator as { readonly locks?: LockManager }).locks;
   if (locks === undefined) {
-    return Promise.reject(new SampleError('unavailable'));
+    return Promise.reject(new SampleError("unavailable"));
   }
   return new Promise((resolve, reject) => {
     // `request` の約束は、コールバックが返す約束が決着し、ロックが解放された後に決着する。
     const released: Promise<unknown> = locks.request(
       name,
-      { mode: 'exclusive', ifAvailable: true },
+      { mode: "exclusive", ifAvailable: true },
       (lock) => {
         if (lock === null) {
           resolve(undefined);

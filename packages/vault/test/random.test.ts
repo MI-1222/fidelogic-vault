@@ -80,9 +80,7 @@ describe("乱数の書き込み", () => {
 
 describe("乱数の失敗", () => {
   /** 例外を投げずに 1 を返すことと、線形メモリへ書かないことを確かめる。 */
-  function assertFailsWithoutWrite(
-    run: (memory: WebAssembly.Memory) => number,
-  ): void {
+  function assertFailsWithoutWrite(run: (memory: WebAssembly.Memory) => number): void {
     const memory = new WebAssembly.Memory({ initial: 1 });
     assert.equal(run(memory), 1);
     assert.ok(isZero(new Uint8Array(memory.buffer)));
@@ -102,9 +100,7 @@ describe("乱数の失敗", () => {
   });
 
   test("getRandomValues を持たない乱数源は 1 になる", () => {
-    assertFailsWithoutWrite((memory) =>
-      createHostRandom(() => memory, {} as RandomSource)(0, 8),
-    );
+    assertFailsWithoutWrite((memory) => createHostRandom(() => memory, {} as RandomSource)(0, 8));
   });
 
   test("crypto の無い環境は 1 になる", () => {
@@ -133,7 +129,13 @@ describe("乱数の失敗", () => {
     assert.equal(random(0, 8), 1);
   });
 
-  for (const [ptr, len] of [[65_535, 2], [0, 65_537], [-1, 1], [-16, 8], [0, -1]] as const) {
+  for (const [ptr, len] of [
+    [65_535, 2],
+    [0, 65_537],
+    [-1, 1],
+    [-16, 8],
+    [0, -1],
+  ] as const) {
     test(`範囲外の指定 (ptr=${ptr}, len=${len}) は、書き込まずに 1 になる`, () => {
       const { source, lengths } = createRecordingSource();
       assertFailsWithoutWrite((memory) => createHostRandom(() => memory, source)(ptr, len));

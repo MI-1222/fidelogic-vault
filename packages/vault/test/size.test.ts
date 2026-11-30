@@ -12,14 +12,19 @@ import { describe, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, constants } from "node:zlib";
 import { build } from "esbuild";
-import { ENTRY_POINTS, MAX_WIRE_BYTES, measureSize, type SizeViolationKind } from "../scripts/size.ts";
+import {
+  ENTRY_POINTS,
+  MAX_WIRE_BYTES,
+  measureSize,
+  type SizeViolationKind,
+} from "../scripts/size.ts";
 
 const CLI = fileURLToPath(new URL("../scripts/check-size.ts", import.meta.url));
 
 /** 最小の仮のパッケージ。 */
 const BASE_FILES: Readonly<Record<string, string>> = {
   "package.json": JSON.stringify({ name: "fixture", type: "module" }),
-  "src/index.ts": 'export const main: number = 1;\n',
+  "src/index.ts": "export const main: number = 1;\n",
   "src/worker.ts": 'self.postMessage("ready");\n',
 };
 
@@ -364,7 +369,8 @@ describe("計測の対象の漏れの検査", () => {
     const directory = await fixture(context, {
       "src/types.ts": "export interface Shape {\n  readonly size: number;\n}\n",
       "src/global.d.ts": "declare const injected: number;\n",
-      "src/index.ts": 'import type { Shape } from "./types.ts";\nexport const shape: Shape = { size: 1 };\n',
+      "src/index.ts":
+        'import type { Shape } from "./types.ts";\nexport const shape: Shape = { size: 1 };\n',
     });
 
     assert.deepEqual(await violationKinds(directory), []);

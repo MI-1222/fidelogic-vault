@@ -374,10 +374,13 @@ describe("VaultClient の Vault の作成", () => {
   ] as const) {
     test(`${label}のパスワードは TypeError で、Worker を作らない`, async () => {
       const fixture = await harness();
-      await assert.rejects(fixture.client.createVault(value as never, () => {}), {
-        name: "TypeError",
-        message: "バイト列の指定が Uint8Array ではありません。",
-      });
+      await assert.rejects(
+        fixture.client.createVault(value as never, () => {}),
+        {
+          name: "TypeError",
+          message: "バイト列の指定が Uint8Array ではありません。",
+        },
+      );
       assert.equal(fixture.ports.length, 0);
     });
   }
@@ -844,7 +847,10 @@ describe("VaultSession の追加と更新", () => {
 
   test("識別子と現在時刻を指定すると、その値を送る", async () => {
     const { session, port } = await openSession();
-    const result = session.upsertEntry({ notes: new Uint8Array(0) }, { entryId: ENTRY_HEX, now: 5n });
+    const result = session.upsertEntry(
+      { notes: new Uint8Array(0) },
+      { entryId: ENTRY_HEX, now: 5n },
+    );
     await settle();
     const sent = sentOf(port, "upsertEntry");
     assert.deepEqual(bufferOf(sent["entryId"]), [...ENTRY_ID]);
@@ -884,14 +890,22 @@ describe("VaultSession の追加と更新", () => {
 
   for (const [label, call, expected] of [
     ["文字列の値", (s: VaultSession) => s.upsertEntry({ title: "x" } as never), "TypeError"],
-    ["未知のフィールド", (s: VaultSession) => s.upsertEntry({ extra: Uint8Array.of(1) } as never), "TypeError"],
+    [
+      "未知のフィールド",
+      (s: VaultSession) => s.upsertEntry({ extra: Uint8Array.of(1) } as never),
+      "TypeError",
+    ],
     ["null のフィールド", (s: VaultSession) => s.upsertEntry(null as never), "TypeError"],
     ["null の指定", (s: VaultSession) => s.upsertEntry({}, null as never), "TypeError"],
     ["文字列の指定", (s: VaultSession) => s.upsertEntry({}, "id" as never), "TypeError"],
     ["誤った識別子", (s: VaultSession) => s.upsertEntry({}, { entryId: "abc" }), "TypeError"],
     ["負の現在時刻", (s: VaultSession) => s.upsertEntry({}, { now: -1n }), "RangeError"],
     ["数値の現在時刻", (s: VaultSession) => s.upsertEntry({}, { now: 1 as never }), "RangeError"],
-    ["u64 を超える現在時刻", (s: VaultSession) => s.upsertEntry({}, { now: 2n ** 64n }), "RangeError"],
+    [
+      "u64 を超える現在時刻",
+      (s: VaultSession) => s.upsertEntry({}, { now: 2n ** 64n }),
+      "RangeError",
+    ],
   ] as const) {
     test(`${label}は ${expected} で、何も送信しない`, async () => {
       const { session, port } = await openSession();

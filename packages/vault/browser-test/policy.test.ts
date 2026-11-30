@@ -45,7 +45,9 @@ describeEachEngine("CSP の指定ごとの挙動", (open, engine) => {
   const outcome = expected === null ? "成功" : " startFailed で失敗";
   test(`Worker の CSP にだけ 'wasm-unsafe-eval' が無い場合の作成は${outcome}`, async (context) => {
     const page = await open(context, "worker-without-wasm-eval");
-    const result = await page.call("createVault", page.integrity, { startTimeoutMs: START_TIMEOUT_MS });
+    const result = await page.call("createVault", page.integrity, {
+      startTimeoutMs: START_TIMEOUT_MS,
+    });
     assert.deepEqual(result.failure, expected);
     assert.ok(result.elapsedMs < START_TIMEOUT_MS / 2);
     await page.assertWorkersClosed(1);
@@ -53,7 +55,9 @@ describeEachEngine("CSP の指定ごとの挙動", (open, engine) => {
 
   test("Trusted Types を強制する場合は、既定の Worker の生成が startFailed で失敗", async (context) => {
     const page = await open(context, "trusted-types");
-    const result = await page.call("createVault", page.integrity, { startTimeoutMs: START_TIMEOUT_MS });
+    const result = await page.call("createVault", page.integrity, {
+      startTimeoutMs: START_TIMEOUT_MS,
+    });
     assert.deepEqual(result.failure, START_FAILED);
     assert.ok(result.elapsedMs < START_TIMEOUT_MS / 2);
     await page.assertWorkersClosed(0);

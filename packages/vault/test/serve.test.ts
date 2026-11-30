@@ -393,18 +393,30 @@ describe("serveSession の受け渡し", () => {
   };
 
   for (const [label, breakModule] of [
-    ["エクスポートのトラップ", (module: FakeSessionModule) => {
-      module.fidelogic_wasm_vault_unlock_password = trap;
-    }],
-    ["確保のトラップ", (module: FakeSessionModule) => {
-      module.fidelogic_wasm_alloc = trap;
-    }],
-    ["解放の拒否", (module: FakeSessionModule) => {
-      module.fidelogic_wasm_dealloc = () => 1;
-    }],
-    ["線形メモリの範囲外の出力", (module: FakeSessionModule) => {
-      module.fidelogic_wasm_alloc = () => 0x7fff_0000;
-    }],
+    [
+      "エクスポートのトラップ",
+      (module: FakeSessionModule) => {
+        module.fidelogic_wasm_vault_unlock_password = trap;
+      },
+    ],
+    [
+      "確保のトラップ",
+      (module: FakeSessionModule) => {
+        module.fidelogic_wasm_alloc = trap;
+      },
+    ],
+    [
+      "解放の拒否",
+      (module: FakeSessionModule) => {
+        module.fidelogic_wasm_dealloc = () => 1;
+      },
+    ],
+    [
+      "線形メモリの範囲外の出力",
+      (module: FakeSessionModule) => {
+        module.fidelogic_wasm_alloc = () => 0x7fff_0000;
+      },
+    ],
   ] as const) {
     test(`${label}は fatal を 1 回だけ通知し、秘密を消去する`, async () => {
       const { endpoint, module } = await enter("opened");
@@ -541,7 +553,10 @@ describe("serveSession の追加の操作", () => {
 
       assert.deepEqual(endpoint.posted[0], { type: "allocationFailed", id: 5 });
       assert.equal((endpoint.posted[1] as { status: number }).status, 0);
-      assert.deepEqual(module.calls.map(([name]) => name), [exportName]);
+      assert.deepEqual(
+        module.calls.map(([name]) => name),
+        [exportName],
+      );
       assertSecretWiped(message);
     });
 
@@ -628,7 +643,13 @@ describe("serveSession の追加の操作", () => {
 
   for (const [op, inputs] of [
     ["createVault", [[11, 22, 33]]],
-    ["upsertEntry", [[9, 8], [11, 22, 33]]],
+    [
+      "upsertEntry",
+      [
+        [9, 8],
+        [11, 22, 33],
+      ],
+    ],
     ["deleteEntry", [[9, 8]]],
   ] as const) {
     test(`${op} の入力をそのまま線形メモリへ渡し、解放する`, async () => {

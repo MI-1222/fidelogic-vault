@@ -72,7 +72,10 @@ describe("公開の API と本番の Wasm", { timeout: 120_000 }, () => {
     const session = await open(created.vault);
     assert.deepEqual(session.metadata, created.metadata);
     await assert.rejects(session.listEntries(), rejectsVault("invalidState"));
-    await assert.rejects(session.unlockWithPassword(text("wrong")), rejectsVault("authenticationFailed"));
+    await assert.rejects(
+      session.unlockWithPassword(text("wrong")),
+      rejectsVault("authenticationFailed"),
+    );
     await session.unlockWithPassword(text(MASTER_PASSWORD));
     assert.deepEqual(await session.listEntries(), []);
 
@@ -112,10 +115,13 @@ describe("公開の API と本番の Wasm", { timeout: 120_000 }, () => {
       rejectsVault("invalidParameter"),
     );
 
-    await session.upsertEntry({ password: new Uint8Array(0), totp: text("JBSWY3DPEHPK3PXP") }, {
-      entryId,
-      now: 1_700_000_100n,
-    });
+    await session.upsertEntry(
+      { password: new Uint8Array(0), totp: text("JBSWY3DPEHPK3PXP") },
+      {
+        entryId,
+        now: 1_700_000_100n,
+      },
+    );
     const [updated] = await session.listEntries();
     assert.deepEqual(updated?.secretFields, { password: false, totp: true, notes: true });
     assert.equal(updated?.updatedAt, 1_700_000_100n);

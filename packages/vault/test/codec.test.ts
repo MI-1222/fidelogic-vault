@@ -41,7 +41,8 @@ const item = (id: Uint8Array, flags: number, body: number[]) => [
 ];
 
 /** 件数と各件を並べた一覧。 */
-const list = (count: number, ...items: number[][]) => Uint8Array.from([...u32(count), ...items.flat()]);
+const list = (count: number, ...items: number[][]) =>
+  Uint8Array.from([...u32(count), ...items.flat()]);
 
 /** 1 バイトの長さで表せる本体のフィールド。 */
 const field = (tag: number, value: number[]) => [tag, value.length, ...value];
@@ -151,7 +152,10 @@ describe("追加と更新の入力の符号化", () => {
   });
 
   test("値が undefined のフィールドは出力しない", () => {
-    assert.deepEqual([...encodeEntryFields({ title: undefined, url: Uint8Array.of(0x75) })], [4, 1, 0x75]);
+    assert.deepEqual(
+      [...encodeEntryFields({ title: undefined, url: Uint8Array.of(0x75) })],
+      [4, 1, 0x75],
+    );
   });
 
   test("フィールドはタグの昇順に並ぶ", () => {
@@ -303,7 +307,10 @@ describe("追加と更新の入力の符号化", () => {
         return value;
       },
     });
-    assert.deepEqual(returned.map((value) => [...value]), [[0, 0, 0]]);
+    assert.deepEqual(
+      returned.map((value) => [...value]),
+      [[0, 0, 0]],
+    );
     assert.deepEqual([...encoded], [3, 3, 1, 2, 3]);
   });
 
@@ -321,7 +328,10 @@ describe("追加と更新の入力の符号化", () => {
       name: "TypeError",
       message: "フィールドの名前が不正です。",
     });
-    assert.deepEqual(returned.map((value) => [...value]), [[0, 0, 0]]);
+    assert.deepEqual(
+      returned.map((value) => [...value]),
+      [[0, 0, 0]],
+    );
   });
 });
 

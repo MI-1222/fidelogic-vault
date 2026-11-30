@@ -7,36 +7,23 @@
  * 保管先の内容は、テストから `page.evaluate` で直接読み書きする。
  * サンプルの排他を通らない書き込み (ロックに従わない書き込み) を再現するためである。
  */
-import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { after, before, describe, type TestContext } from 'node:test';
-import { build } from 'esbuild';
-import type { Browser, BrowserContext, Page } from 'playwright-core';
-import {
-  decodeFace,
-  encodeFace,
-  OPFS_FACE_NAMES,
-} from '../../sample/app/opfs-store.ts';
-import { STORAGE_NAME } from '../../sample/app/targets.ts';
-import {
-  type SampleFile,
-  type SampleServer,
-  startSampleServer,
-} from '../../sample/serve.ts';
-import {
-  ENGINES,
-  type EngineName,
-  firefoxEnvironment,
-  removeHome,
-} from './engines.ts';
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { after, before, describe, type TestContext } from "node:test";
+import { build } from "esbuild";
+import type { Browser, BrowserContext, Page } from "playwright-core";
+import { decodeFace, encodeFace, OPFS_FACE_NAMES } from "../../sample/app/opfs-store.ts";
+import { STORAGE_NAME } from "../../sample/app/targets.ts";
+import { type SampleFile, type SampleServer, startSampleServer } from "../../sample/serve.ts";
+import { ENGINES, type EngineName, firefoxEnvironment, removeHome } from "./engines.ts";
 
 /** サンプルの保管先の種類。画面の `#store` の値と同じである。 */
-export type StoreKind = 'indexeddb' | 'opfs';
+export type StoreKind = "indexeddb" | "opfs";
 
-export const STORE_KINDS: readonly StoreKind[] = ['indexeddb', 'opfs'];
+export const STORE_KINDS: readonly StoreKind[] = ["indexeddb", "opfs"];
 
 /** 保管先の検査用のページ。 */
 const STORE_PAGE = `<!doctype html>
@@ -50,25 +37,18 @@ const STORE_PAGE = `<!doctype html>
 /** 保管先の検査用のページのスクリプトを束ねる。 */
 async function storeHarnessFiles(): Promise<Map<string, SampleFile>> {
   const result = await build({
-    entryPoints: [
-      fileURLToPath(
-        new URL('../page/sample-store-harness.ts', import.meta.url),
-      ),
-    ],
+    entryPoints: [fileURLToPath(new URL("../page/sample-store-harness.ts", import.meta.url))],
     bundle: true,
-    format: 'esm',
-    target: 'es2022',
+    format: "esm",
+    target: "es2022",
     write: false,
-    logLevel: 'silent',
+    logLevel: "silent",
   });
   const [output] = result.outputFiles;
-  assert.ok(output, '検査用のスクリプトの組み立てに失敗。');
+  assert.ok(output, "検査用のスクリプトの組み立てに失敗。");
   return new Map([
-    ['test/store.html', { type: 'text/html; charset=utf-8', body: STORE_PAGE }],
-    [
-      'test/store-harness.js',
-      { type: 'text/javascript; charset=utf-8', body: output.contents },
-    ],
+    ["test/store.html", { type: "text/html; charset=utf-8", body: STORE_PAGE }],
+    ["test/store-harness.js", { type: "text/javascript; charset=utf-8", body: output.contents }],
   ]);
 }
 
@@ -97,13 +77,11 @@ export function describeSampleEachEngine(
     describe(`${title} (${engine})`, { timeout: 240_000 }, () => {
       let server: SampleServer | undefined;
       let browser: Browser | undefined;
-      let environment:
-        { env: Record<string, string>; home: string } | undefined;
+      let environment: { env: Record<string, string>; home: string } | undefined;
 
       before(async () => {
         server = await startSampleServer(0, await storeHarnessFiles());
-        environment =
-          engine === 'firefox' ? await firefoxEnvironment() : undefined;
+        environment = engine === "firefox" ? await firefoxEnvironment() : undefined;
         browser = await ENGINES[engine].launch(
           environment === undefined ? {} : { env: environment.env },
         );
@@ -120,30 +98,24 @@ export function describeSampleEachEngine(
       body(
         {
           get origin() {
-            assert.ok(server, '配信の準備に失敗。');
+            assert.ok(server, "配信の準備に失敗。");
             return server.origin;
           },
           async persistentContext(context) {
-            const dataDir = await mkdtemp(
-              join(tmpdir(), 'fidelogic-vault-sample-profile-'),
-            );
-            const browserContext = await ENGINES[
-              engine
-            ].launchPersistentContext(
+            const dataDir = await mkdtemp(join(tmpdir(), "fidelogic-vault-sample-profile-"));
+            const browserContext = await ENGINES[engine].launchPersistentContext(
               dataDir,
               environment === undefined ? {} : { env: environment.env },
             );
             // WebKit の永続的なコンテキストは、データのディレクトリを変えても OPFS を共有する (IndexedDB は共有しない)。
             // 前後のテストの内容が混ざらないように、テストの前後でサンプルの OPFS のディレクトリを削除する。
             const clearOpfs = async (): Promise<void> => {
-              assert.ok(server, '配信の準備に失敗。');
+              assert.ok(server, "配信の準備に失敗。");
               const page = await browserContext.newPage();
               await page.goto(`${server.origin}test/store.html`);
               await page.evaluate(async (name) => {
                 const root = await navigator.storage.getDirectory();
-                await root
-                  .removeEntry(name, { recursive: true })
-                  .catch(() => undefined);
+                await root.removeEntry(name, { recursive: true }).catch(() => undefined);
               }, STORAGE_NAME);
               await page.close();
             };
@@ -156,7 +128,7 @@ export function describeSampleEachEngine(
             return browserContext;
           },
           async ephemeralContext(context) {
-            assert.ok(browser, 'ブラウザの準備に失敗。');
+            assert.ok(browser, "ブラウザの準備に失敗。");
             const browserContext = await browser.newContext();
             context.after(() => browserContext.close());
             return browserContext;
@@ -189,7 +161,7 @@ export interface SamplePage {
   create(password: string): Promise<{ status: Status; recoveryCode: string }>;
   /** リカバリーコードの表示より前に失敗する作成を行う。 */
   createFailing(password: string): Promise<Status>;
-  unlock(secret: string, method?: 'password' | 'recovery'): Promise<Status>;
+  unlock(secret: string, method?: "password" | "recovery"): Promise<Status>;
   addEntry(fields: {
     title?: string;
     username?: string;
@@ -216,38 +188,34 @@ export async function openSample(
   const page = await browserContext.newPage();
   const openedWorkers: string[] = [];
   const pageErrors: string[] = [];
-  page.on('worker', (worker) =>
-    openedWorkers.push(new URL(worker.url()).pathname),
-  );
-  page.on('pageerror', (error) => pageErrors.push(error.message));
+  page.on("worker", (worker) => openedWorkers.push(new URL(worker.url()).pathname));
+  page.on("pageerror", (error) => pageErrors.push(error.message));
   await page.addInitScript(() => {
     const recorded: string[] = [];
     (globalThis as { sampleViolations?: string[] }).sampleViolations = recorded;
-    document.addEventListener('securitypolicyviolation', (event) => {
+    document.addEventListener("securitypolicyviolation", (event) => {
       recorded.push(`${event.violatedDirective} ${event.blockedURI}`);
     });
   });
   await page.goto(origin);
   await page.waitForSelector('#status[data-sequence="1"]');
   const sequence = async (): Promise<number> =>
-    Number(await page.getAttribute('#status', 'data-sequence'));
+    Number(await page.getAttribute("#status", "data-sequence"));
   const step = async (action: () => Promise<void>): Promise<Status> => {
     const before = await sequence();
     await action();
     await page.waitForFunction(
-      (previous) =>
-        Number(document.getElementById('status')?.dataset['sequence']) >
-        previous,
+      (previous) => Number(document.getElementById("status")?.dataset["sequence"]) > previous,
       before,
       { timeout: 60_000 },
     );
     return {
-      message: (await page.textContent('#status')) ?? '',
-      code: (await page.getAttribute('#status', 'data-code')) ?? '',
+      message: (await page.textContent("#status")) ?? "",
+      code: (await page.getAttribute("#status", "data-code")) ?? "",
     };
   };
-  const initial = await page.getAttribute('#status', 'data-code');
-  assert.equal(initial, '', `サンプルの準備に失敗 (${initial})。`);
+  const initial = await page.getAttribute("#status", "data-code");
+  assert.equal(initial, "", `サンプルの準備に失敗 (${initial})。`);
 
   return {
     page,
@@ -256,53 +224,52 @@ export async function openSample(
       const violations = await page.evaluate(
         () =>
           (globalThis as { sampleViolations?: string[] }).sampleViolations ?? [
-            '記録の仕組みが無い',
+            "記録の仕組みが無い",
           ],
       );
       return [...violations, ...pageErrors];
     },
     step,
-    selectStore: (kind) =>
-      page.selectOption('#store', kind).then(() => undefined),
+    selectStore: (kind) => page.selectOption("#store", kind).then(() => undefined),
     async create(password) {
       // 属性ではなく、実際に表示されているかを確かめる (スタイルが `hidden` を打ち消す場合がある)。
       assert.equal(
-        await page.isVisible('#recovery-panel'),
+        await page.isVisible("#recovery-panel"),
         false,
-        '作成の前のリカバリーコードの欄の非表示の確認に失敗。',
+        "作成の前のリカバリーコードの欄の非表示の確認に失敗。",
       );
-      await page.fill('#create-password', password);
-      await page.click('#create-form button');
-      await page.waitForSelector('#recovery-panel', { state: 'visible' });
-      const recoveryCode = (await page.textContent('#recovery-code')) ?? '';
-      const status = await step(() => page.click('#recovery-confirm'));
+      await page.fill("#create-password", password);
+      await page.click("#create-form button");
+      await page.waitForSelector("#recovery-panel", { state: "visible" });
+      const recoveryCode = (await page.textContent("#recovery-code")) ?? "";
+      const status = await step(() => page.click("#recovery-confirm"));
       assert.equal(
-        await page.isVisible('#recovery-panel'),
+        await page.isVisible("#recovery-panel"),
         false,
-        '控えた後のリカバリーコードの欄の非表示の確認に失敗。',
+        "控えた後のリカバリーコードの欄の非表示の確認に失敗。",
       );
       return { status, recoveryCode };
     },
     async createFailing(password) {
-      await page.fill('#create-password', password);
-      const status = await step(() => page.click('#create-form button'));
-      assert.equal(await page.isVisible('#recovery-panel'), false);
+      await page.fill("#create-password", password);
+      const status = await step(() => page.click("#create-form button"));
+      assert.equal(await page.isVisible("#recovery-panel"), false);
       return status;
     },
-    async unlock(secret, method = 'password') {
-      await page.fill('#unlock-secret', secret);
+    async unlock(secret, method = "password") {
+      await page.fill("#unlock-secret", secret);
       return step(() => page.click(`#unlock-form button[value="${method}"]`));
     },
     async addEntry(fields) {
       for (const [name, value] of Object.entries(fields)) {
         await page.fill(`#entry-${name}`, value);
       }
-      return step(() => page.click('#entry-form button'));
+      return step(() => page.click("#entry-form button"));
     },
-    save: () => step(() => page.click('#save')),
-    lock: () => step(() => page.click('#lock')),
-    titles: () => page.locator('#entries li .title').allTextContents(),
-    epoch: async () => (await page.textContent('#epoch')) ?? '',
+    save: () => step(() => page.click("#save")),
+    lock: () => step(() => page.click("#lock")),
+    titles: () => page.locator("#entries li .title").allTextContents(),
+    epoch: async () => (await page.textContent("#epoch")) ?? "",
   };
 }
 
@@ -312,27 +279,20 @@ export async function openSample(
 export type RawStorage = (number[] | null)[];
 
 /** 保管先の生の内容を、排他を通らずに読む。 */
-export function readRawStorage(
-  page: Page,
-  kind: StoreKind,
-): Promise<RawStorage> {
+export function readRawStorage(page: Page, kind: StoreKind): Promise<RawStorage> {
   return page.evaluate(
     async ([storeKind, name, faceNames]) => {
-      if (storeKind === 'indexeddb') {
+      if (storeKind === "indexeddb") {
         const database = await new Promise<IDBDatabase>((resolve, reject) => {
           // サンプルより先に開いた場合も、サンプルと同じ版とオブジェクトストアを作る。
           const request = indexedDB.open(name, 1);
-          request.onupgradeneeded = () =>
-            request.result.createObjectStore('vaults');
+          request.onupgradeneeded = () => request.result.createObjectStore("vaults");
           request.onsuccess = () => resolve(request.result);
           request.onerror = () => reject(request.error);
         });
         try {
           const value = await new Promise<unknown>((resolve, reject) => {
-            const request = database
-              .transaction('vaults')
-              .objectStore('vaults')
-              .get('default');
+            const request = database.transaction("vaults").objectStore("vaults").get("default");
             request.onsuccess = () => resolve(request.result);
             request.onerror = () => reject(request.error);
           });
@@ -347,9 +307,7 @@ export function readRawStorage(
       const faces: (number[] | null)[] = [];
       for (const faceName of faceNames) {
         try {
-          const file = await (
-            await directory.getFileHandle(faceName)
-          ).getFile();
+          const file = await (await directory.getFileHandle(faceName)).getFile();
           faces.push(Array.from(new Uint8Array(await file.arrayBuffer())));
         } catch {
           faces.push(null);
@@ -362,30 +320,23 @@ export function readRawStorage(
 }
 
 /** 保管先の生の内容を、排他を通らずに書く。`null` の項目は変えない。 */
-export async function writeRawStorage(
-  page: Page,
-  kind: StoreKind,
-  raw: RawStorage,
-): Promise<void> {
+export async function writeRawStorage(page: Page, kind: StoreKind, raw: RawStorage): Promise<void> {
   await page.evaluate(
     async ([storeKind, name, faceNames, values]) => {
-      if (storeKind === 'indexeddb') {
+      if (storeKind === "indexeddb") {
         const database = await new Promise<IDBDatabase>((resolve, reject) => {
           // サンプルより先に開いた場合も、サンプルと同じ版とオブジェクトストアを作る。
           const request = indexedDB.open(name, 1);
-          request.onupgradeneeded = () =>
-            request.result.createObjectStore('vaults');
+          request.onupgradeneeded = () => request.result.createObjectStore("vaults");
           request.onsuccess = () => resolve(request.result);
           request.onerror = () => reject(request.error);
         });
         try {
           await new Promise<void>((resolve, reject) => {
-            const transaction = database.transaction('vaults', 'readwrite');
+            const transaction = database.transaction("vaults", "readwrite");
             const [value] = values;
             if (value !== null && value !== undefined) {
-              transaction
-                .objectStore('vaults')
-                .put(new Uint8Array(value), 'default');
+              transaction.objectStore("vaults").put(new Uint8Array(value), "default");
             }
             transaction.oncomplete = () => resolve();
             transaction.onerror = () => reject(transaction.error);
@@ -415,21 +366,14 @@ export async function writeRawStorage(
 }
 
 /** 生の内容から、サンプルが読み込む Vault を求める。OPFS は完全な面のうち世代の新しい方である。 */
-export function vaultOf(
-  kind: StoreKind,
-  raw: RawStorage,
-): Uint8Array<ArrayBuffer> | undefined {
-  if (kind === 'indexeddb') {
+export function vaultOf(kind: StoreKind, raw: RawStorage): Uint8Array<ArrayBuffer> | undefined {
+  if (kind === "indexeddb") {
     return raw[0] ? new Uint8Array(raw[0]) : undefined;
   }
   let newest: { vault: Uint8Array<ArrayBuffer>; epoch: bigint } | undefined;
   for (const face of raw) {
-    const decoded =
-      face === null ? undefined : decodeFace(new Uint8Array(face));
-    if (
-      decoded !== undefined &&
-      (newest === undefined || decoded.epoch > newest.epoch)
-    ) {
+    const decoded = face === null ? undefined : decodeFace(new Uint8Array(face));
+    if (decoded !== undefined && (newest === undefined || decoded.epoch > newest.epoch)) {
       newest = decoded;
     }
   }
@@ -442,16 +386,11 @@ export function vaultOf(
  * IndexedDB は `put` の代わりにトランザクションを中止し、OPFS は `write` を `QuotaExceededError` で拒否する。
  * 1 回の失敗の後は、元の関数に戻す。
  */
-export async function injectWriteFailure(
-  page: Page,
-  kind: StoreKind,
-): Promise<void> {
+export async function injectWriteFailure(page: Page, kind: StoreKind): Promise<void> {
   await page.evaluate((storeKind) => {
-    if (storeKind === 'indexeddb') {
+    if (storeKind === "indexeddb") {
       const original = IDBObjectStore.prototype.put;
-      IDBObjectStore.prototype.put = function (
-        this: IDBObjectStore,
-      ): IDBRequest<IDBValidKey> {
+      IDBObjectStore.prototype.put = function (this: IDBObjectStore): IDBRequest<IDBValidKey> {
         IDBObjectStore.prototype.put = original;
         this.transaction.abort();
         return undefined as unknown as IDBRequest<IDBValidKey>;
@@ -462,16 +401,14 @@ export async function injectWriteFailure(
     const original = prototype.write;
     prototype.write = function (): Promise<void> {
       prototype.write = original;
-      return Promise.reject(
-        new DOMException('書き込みの失敗の注入。', 'QuotaExceededError'),
-      );
+      return Promise.reject(new DOMException("書き込みの失敗の注入。", "QuotaExceededError"));
     };
   }, kind);
 }
 
 /** Vault を、ロックに従わない書き込みとして保管先に置く。OPFS は 2 つの面の両方を置き換える。 */
 export function rawStorageOf(kind: StoreKind, vault: Uint8Array): RawStorage {
-  if (kind === 'indexeddb') {
+  if (kind === "indexeddb") {
     return [Array.from(vault)];
   }
   const face = Array.from(encodeFace(vault));

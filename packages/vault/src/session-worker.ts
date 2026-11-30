@@ -39,12 +39,7 @@ import type { SessionRequest, SessionResponse, WorkerPort } from "./protocol.ts"
  * - `timedOut`: Vault の作成の応答が、上限の時間までに無かった。Worker は停止している。
  */
 export type SessionWorkerErrorCode =
-  | "startFailed"
-  | "crashed"
-  | "closed"
-  | "lockNotConfirmed"
-  | "allocationFailed"
-  | "timedOut";
+  "startFailed" | "crashed" | "closed" | "lockNotConfirmed" | "allocationFailed" | "timedOut";
 
 const ERROR_MESSAGES: Record<SessionWorkerErrorCode, string> = {
   startFailed: "Worker の開始に失敗しました。",
@@ -95,8 +90,10 @@ export interface SecretFieldReply {
 }
 
 /** {@link SessionWorker.createVault} の指定。 */
-export interface CreateVaultOptions
-  extends Pick<SessionWorkerOptions, "module" | "createWorker" | "startTimeoutMs"> {
+export interface CreateVaultOptions extends Pick<
+  SessionWorkerOptions,
+  "module" | "createWorker" | "startTimeoutMs"
+> {
   /**
    * 作成の応答を待つ上限 (ミリ秒)。範囲は `lockTimeoutMs` と同じで、省略した場合は 10,000。
    *
@@ -119,7 +116,11 @@ export function assertTimeouts(options: TimeoutOptions): void {
     const value: unknown = options[name];
     if (
       value !== undefined &&
-      !(Number.isInteger(value) && (value as number) >= 0 && (value as number) <= MAX_TIMER_DELAY_MS)
+      !(
+        Number.isInteger(value) &&
+        (value as number) >= 0 &&
+        (value as number) <= MAX_TIMER_DELAY_MS
+      )
     ) {
       throw new RangeError(message);
     }

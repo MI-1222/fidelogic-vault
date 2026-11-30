@@ -4,8 +4,8 @@
  * 線形メモリの残留の検査で使う。停止の直前に線形メモリの全体を複製し、
  * ホストの乱数の関数が書いた値を記録する。本番の `src/` には、この口は無い。
  */
-import type { EndpointListener, WorkerPort } from '../../src/protocol.ts';
-import { serveSession } from '../../src/serve.ts';
+import type { EndpointListener, WorkerPort } from "../../src/protocol.ts";
+import { serveSession } from "../../src/serve.ts";
 
 /** 1 つの Worker のインスタンスの記録。 */
 export interface CapturedWorker {
@@ -27,9 +27,7 @@ type HostRandomImport = (ptr: number, len: number) => number;
  *
  * @param record 作成した Worker の記録を受け取る関数。
  */
-export function createCapturePort(
-  record: (worker: CapturedWorker) => void,
-): WorkerPort {
+export function createCapturePort(record: (worker: CapturedWorker) => void): WorkerPort {
   let toWorker: EndpointListener | undefined;
   let toMain: EndpointListener | undefined;
   let memory: WebAssembly.Memory | undefined;
@@ -62,17 +60,14 @@ export function createCapturePort(
       },
     },
     async (module, imports) => {
-      const hostRandom = (
-        imports.env as { fidelogic_host_random: HostRandomImport }
-      ).fidelogic_host_random;
+      const hostRandom = (imports.env as { fidelogic_host_random: HostRandomImport })
+        .fidelogic_host_random;
       const instance = await WebAssembly.instantiate(module, {
         env: {
           fidelogic_host_random(ptr: number, len: number) {
             const status = hostRandom(ptr, len);
             if (memory !== undefined) {
-              randoms.push(
-                new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0).slice(),
-              );
+              randoms.push(new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0).slice());
             }
             return status;
           },

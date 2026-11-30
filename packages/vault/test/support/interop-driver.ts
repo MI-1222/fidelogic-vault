@@ -123,7 +123,11 @@ async function assertMatchesExport(
     assert.ok(wanted);
     const label = `エントリ ${entry.entryId} の`;
     for (const name of ["title", "username", "url"] as const) {
-      assert.equal(decodeOptional(entry[name]), wanted[name], `${label} ${name} の一致の確認に失敗。`);
+      assert.equal(
+        decodeOptional(entry[name]),
+        wanted[name],
+        `${label} ${name} の一致の確認に失敗。`,
+      );
     }
     assert.equal(
       entry.updatedAt,
@@ -204,7 +208,9 @@ async function editFixture(
 
 /** 複数のチャンクに分かれる長さのメモ。改行を含む。 */
 function longNotes(): string {
-  return Array.from({ length: 8 }, (_, index) => `${index + 1} 行目: SDK で書いたメモ。\n`).join("");
+  return Array.from({ length: 8 }, (_, index) => `${index + 1} 行目: SDK で書いたメモ。\n`).join(
+    "",
+  );
 }
 
 /**

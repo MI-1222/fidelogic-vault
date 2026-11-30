@@ -52,11 +52,7 @@ const BUILD_OPTIONS = {
  * - `unmeasuredSource`: 実行されるコードを持つのに、どの入口からも読まれないソースがある。
  */
 export type SizeViolationKind =
-  | "sizeExceeded"
-  | "runtimeDependency"
-  | "externalInput"
-  | "externalImport"
-  | "unmeasuredSource";
+  "sizeExceeded" | "runtimeDependency" | "externalInput" | "externalImport" | "unmeasuredSource";
 
 /** 検査の違反の 1 件。 */
 export interface SizeViolation {

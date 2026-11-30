@@ -305,12 +305,7 @@ class Session {
     return memory.scope((scope) => {
       const input = scope.input(vault);
       const out = scope.alloc(4);
-      const status = memory.call(
-        (e) => e.fidelogic_wasm_vault_open,
-        input.ptr,
-        input.len,
-        out.ptr,
-      );
+      const status = memory.call((e) => e.fidelogic_wasm_vault_open, input.ptr, input.len, out.ptr);
       if (status === SUCCESS) {
         this.#handle = scope.readU32(out);
       }

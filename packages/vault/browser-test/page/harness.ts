@@ -5,7 +5,12 @@
  * 戻り値は、テストへ渡せるように、文字列、数値、真偽値、配列、オブジェクトで組み立てる。
  * 扱うパスワードとリカバリーコードは、テスト専用で秘密ではない。
  */
-import type { SecretFieldName, VaultClient, VaultClientOptions, VaultSession } from "../../src/index.ts";
+import type {
+  SecretFieldName,
+  VaultClient,
+  VaultClientOptions,
+  VaultSession,
+} from "../../src/index.ts";
 import type { CspProbe } from "./csp-probe.ts";
 
 type Sdk = typeof import("../../src/index.ts");
@@ -140,7 +145,9 @@ interface MonitorProbe {
  *
  * @param operation 監視する操作。`probe.enter` で区間の名前を切り替える。
  */
-async function monitor<T>(operation: (probe: MonitorProbe) => Promise<T>): Promise<[T, Monitoring]> {
+async function monitor<T>(
+  operation: (probe: MonitorProbe) => Promise<T>,
+): Promise<[T, Monitoring]> {
   const longTasks: number[] = [];
   const record = (entries: PerformanceEntryList): void => {
     longTasks.push(...entries.map((entry) => entry.duration));
@@ -266,7 +273,10 @@ const operations = {
       { now: 100n },
     );
     const removed = await session.upsertEntry({ title: text("削除の対象") }, { now: 200n });
-    const updated = await session.upsertEntry({ title: text("改名") }, { entryId: kept, now: 300n });
+    const updated = await session.upsertEntry(
+      { title: text("改名") },
+      { entryId: kept, now: 300n },
+    );
     await session.deleteEntry(removed);
     const entries = await readEntries(session);
     const sealed = await session.seal(created.metadata.epoch);

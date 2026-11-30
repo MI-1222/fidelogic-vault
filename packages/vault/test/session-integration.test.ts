@@ -8,7 +8,11 @@ import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { LinearMemory, type MemoryScope, type Region } from "../src/memory.ts";
 import { createHostRandom } from "../src/random.ts";
-import { SessionWorker, SessionWorkerError, type SessionWorkerErrorCode } from "../src/session-worker.ts";
+import {
+  SessionWorker,
+  SessionWorkerError,
+  type SessionWorkerErrorCode,
+} from "../src/session-worker.ts";
 import { createThreadPort, type ThreadFault, type ThreadPort } from "./support/thread-port.ts";
 import { instantiateVault, WASM_URL } from "./support/wasm.ts";
 
@@ -33,9 +37,7 @@ interface Seed {
 
 /** パスワードとメモを持つエントリ 1 件の Vault を、このプロセスの中で作る。 */
 async function createSeed(): Promise<Seed> {
-  const memory = new LinearMemory(
-    await instantiateVault((resolve) => createHostRandom(resolve)),
-  );
+  const memory = new LinearMemory(await instantiateVault((resolve) => createHostRandom(resolve)));
   const succeed = (status: number) => assert.equal(status, SUCCESS);
   const password = (scope: MemoryScope) => scope.input(encoder.encode(MASTER_PASSWORD));
 
@@ -216,7 +218,10 @@ describe("Worker を介したセッション", { timeout: 60_000 }, () => {
 
     const updated = await session.upsertEntry(added.entryId, encodeFields([[6, NOTES]]), 3n);
     assert.deepEqual(updated, { status: SUCCESS, entryId: added.entryId });
-    assert.equal(decode((await session.getSecretField(added.entryId, FIELD_PASSWORD)).value), SECRET);
+    assert.equal(
+      decode((await session.getSecretField(added.entryId, FIELD_PASSWORD)).value),
+      SECRET,
+    );
     assert.equal(decode((await session.getSecretField(added.entryId, FIELD_NOTES)).value), NOTES);
 
     assert.equal(await session.deleteEntry(other.entryId), SUCCESS);

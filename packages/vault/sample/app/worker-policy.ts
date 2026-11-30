@@ -5,10 +5,10 @@
  * SDK の既定の Worker の生成はこの制限で失敗するため、`VaultClient.load` の `createWorker` に、
  * ポリシーを通した URL で Worker を作る関数を渡す。ポリシーは決まった 1 つの URL だけを許す。
  */
-import type { WorkerPort } from '../../src/index.ts';
+import type { WorkerPort } from "../../src/index.ts";
 
 /** このサンプルが作るポリシーの名前。CSP の `trusted-types` に同じ名前を書く。 */
-export const TRUSTED_TYPES_POLICY = 'fidelogic-vault-sample';
+export const TRUSTED_TYPES_POLICY = "fidelogic-vault-sample";
 
 /** Trusted Types のうち、ここで使う部分。TypeScript の DOM の型に含まれないため、自前で定義する。 */
 interface TrustedTypePolicyFactory {
@@ -28,13 +28,11 @@ interface TrustedTypePolicyFactory {
  */
 export function moduleWorkerFactory(workerUrl: URL): () => WorkerPort {
   const href = workerUrl.href;
-  const factory = (
-    globalThis as { readonly trustedTypes?: TrustedTypePolicyFactory }
-  ).trustedTypes;
+  const factory = (globalThis as { readonly trustedTypes?: TrustedTypePolicyFactory }).trustedTypes;
   const policy = factory?.createPolicy(TRUSTED_TYPES_POLICY, {
     createScriptURL(input) {
       if (input !== href) {
-        throw new TypeError('許可していない Worker の URL です。');
+        throw new TypeError("許可していない Worker の URL です。");
       }
       return input;
     },
@@ -43,7 +41,7 @@ export function moduleWorkerFactory(workerUrl: URL): () => WorkerPort {
   return () => {
     // `TrustedScriptURL` は DOM の型に無いため、`Worker` の引数の型に合わせる。
     const scriptUrl = (policy?.createScriptURL(href) ?? href) as string;
-    const worker = new Worker(scriptUrl, { type: 'module' });
+    const worker = new Worker(scriptUrl, { type: "module" });
     return {
       postMessage: (message, transfer) => worker.postMessage(message, transfer),
       listen(listener): void {

@@ -6,28 +6,19 @@
  * 削除を避ける場合は、環境変数 `PLAYWRIGHT_SKIP_BROWSER_GC=1` を指定する。
  * 起動できないエンジンは、テストの失敗にする。
  */
-import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { after, before, describe, type TestContext } from 'node:test';
-import { promisify } from 'node:util';
-import {
-  type Browser,
-  type BrowserType,
-  chromium,
-  firefox,
-  webkit,
-} from 'playwright-core';
-import type { Harness } from '../page/harness.ts';
-import { type ScenarioName, type Site, startSite } from './site.ts';
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, type TestContext } from "node:test";
+import { promisify } from "node:util";
+import { type Browser, type BrowserType, chromium, firefox, webkit } from "playwright-core";
+import type { Harness } from "../page/harness.ts";
+import { type ScenarioName, type Site, startSite } from "./site.ts";
 
-export const ENGINES = { chromium, firefox, webkit } satisfies Record<
-  string,
-  BrowserType
->;
+export const ENGINES = { chromium, firefox, webkit } satisfies Record<string, BrowserType>;
 
 export type EngineName = keyof typeof ENGINES;
 
@@ -39,25 +30,22 @@ export interface Fixture {
   readonly entries: readonly Record<string, unknown>[];
 }
 
-const FIXTURE_DIR = new URL(
-  '../../../../tests/vectors/interop/',
-  import.meta.url,
-);
+const FIXTURE_DIR = new URL("../../../../tests/vectors/interop/", import.meta.url);
 
 /** CLI の既定の鍵導出のパラメータ (64 MiB、t=3、p=4) で作ったフィクスチャを読む。 */
 export function nativeFixture(): Fixture {
   const read = (name: string): unknown =>
-    JSON.parse(readFileSync(new URL(name, FIXTURE_DIR), 'utf8'));
-  const { fixtures } = read('fixtures.json') as {
+    JSON.parse(readFileSync(new URL(name, FIXTURE_DIR), "utf8"));
+  const { fixtures } = read("fixtures.json") as {
     fixtures: {
       name: string;
       master_password_input: string;
       recovery_code: string;
     }[];
   };
-  const found = fixtures.find((item) => item.name === 'v1-native');
-  assert.ok(found, 'フィクスチャの検索に失敗。');
-  const { entries } = read('v1-native.export.json') as {
+  const found = fixtures.find((item) => item.name === "v1-native");
+  assert.ok(found, "フィクスチャの検索に失敗。");
+  const { entries } = read("v1-native.export.json") as {
     entries: Record<string, unknown>[];
   };
   return {
@@ -89,8 +77,7 @@ const WORKER_CLOSE_TIMEOUT_MS = 10_000;
 /** 想定より多い Worker の起動の通知が届くのを待つ時間 (ミリ秒)。 */
 const WORKER_EVENT_SETTLE_MS = 200;
 
-const sleep = (ms: number) =>
-  new Promise<void>((resolve) => setTimeout(resolve, ms));
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
  * Firefox を起動するための環境変数。
@@ -101,10 +88,10 @@ const sleep = (ms: number) =>
 export async function firefoxEnvironment(): Promise<
   { env: Record<string, string>; home: string } | undefined
 > {
-  if (process.platform !== 'darwin') {
+  if (process.platform !== "darwin") {
     return undefined;
   }
-  const home = await mkdtemp(join(tmpdir(), 'fidelogic-vault-firefox-home-'));
+  const home = await mkdtemp(join(tmpdir(), "fidelogic-vault-firefox-home-"));
   return {
     env: {
       ...(process.env as Record<string, string>),
@@ -117,7 +104,7 @@ export async function firefoxEnvironment(): Promise<
 /** {@link firefoxEnvironment} が作ったホームを削除する。 */
 export async function removeHome(home: string): Promise<void> {
   // macOS がホームの中に作るフォルダーは、削除を拒否する ACL を持つ。先に取り除く。
-  await promisify(execFile)('/bin/chmod', ['-R', '-N', home]);
+  await promisify(execFile)("/bin/chmod", ["-R", "-N", home]);
   await rm(home, { recursive: true, force: true });
 }
 
@@ -141,8 +128,7 @@ export function describeEachEngine(
 
       before(async () => {
         site = await startSite();
-        const environment =
-          engine === 'firefox' ? await firefoxEnvironment() : undefined;
+        const environment = engine === "firefox" ? await firefoxEnvironment() : undefined;
         home = environment?.home;
         browser = await ENGINES[engine].launch(
           environment === undefined ? {} : { env: environment.env },
@@ -158,20 +144,20 @@ export function describeEachEngine(
       });
 
       body(async (context, scenario) => {
-        assert.ok(site && browser, 'ブラウザの準備に失敗。');
+        assert.ok(site && browser, "ブラウザの準備に失敗。");
         const browserContext = await browser.newContext();
         context.after(() => browserContext.close());
         const page = await browserContext.newPage();
         const openedWorkers: string[] = [];
         let closed = 0;
         const pageErrors: string[] = [];
-        page.on('worker', (worker) => {
+        page.on("worker", (worker) => {
           openedWorkers.push(new URL(worker.url()).pathname);
-          worker.on('close', () => {
+          worker.on("close", () => {
             closed += 1;
           });
         });
-        page.on('pageerror', (error) => pageErrors.push(error.message));
+        page.on("pageerror", (error) => pageErrors.push(error.message));
         await page.goto(site.pageUrl(scenario));
         return {
           integrity: site.integrity,
@@ -179,14 +165,11 @@ export function describeEachEngine(
             page.evaluate(
               ([operation, values]) => {
                 const { harness } = globalThis as unknown as {
-                  harness: Record<
-                    string,
-                    (...input: unknown[]) => Promise<unknown>
-                  >;
+                  harness: Record<string, (...input: unknown[]) => Promise<unknown>>;
                 };
                 const run = harness[operation];
                 if (run === undefined) {
-                  throw new Error('ページの操作の検索に失敗しました。');
+                  throw new Error("ページの操作の検索に失敗しました。");
                 }
                 return run(...values);
               },
@@ -196,28 +179,15 @@ export function describeEachEngine(
           async assertWorkersClosed(expected) {
             const deadline = Date.now() + WORKER_CLOSE_TIMEOUT_MS;
             while (
-              (openedWorkers.length < expected ||
-                closed < openedWorkers.length) &&
+              (openedWorkers.length < expected || closed < openedWorkers.length) &&
               Date.now() < deadline
             ) {
               await sleep(20);
             }
             await sleep(WORKER_EVENT_SETTLE_MS);
-            assert.equal(
-              openedWorkers.length,
-              expected,
-              '起動した Worker の数の確認に失敗。',
-            );
-            assert.equal(
-              closed,
-              expected,
-              '終了した Worker の数の確認に失敗。',
-            );
-            assert.equal(
-              page.workers().length,
-              0,
-              '残っている Worker の確認に失敗。',
-            );
+            assert.equal(openedWorkers.length, expected, "起動した Worker の数の確認に失敗。");
+            assert.equal(closed, expected, "終了した Worker の数の確認に失敗。");
+            assert.equal(page.workers().length, 0, "残っている Worker の確認に失敗。");
           },
           pageErrors,
         };

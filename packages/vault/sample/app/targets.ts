@@ -3,12 +3,12 @@
  *
  * 保管先ごとに別の Vault を 1 件保管し、別の名前のロックで排他にする。
  */
-import { openIndexedDbStore } from './indexeddb-store.ts';
-import { openOpfsStore } from './opfs-store.ts';
-import type { VaultTarget } from './vault-service.ts';
+import { openIndexedDbStore } from "./indexeddb-store.ts";
+import { openOpfsStore } from "./opfs-store.ts";
+import type { VaultTarget } from "./vault-service.ts";
 
 /** IndexedDB のデータベースと、OPFS のディレクトリの名前。 */
-export const STORAGE_NAME = 'fidelogic-vault-sample';
+export const STORAGE_NAME = "fidelogic-vault-sample";
 /** IndexedDB の保管先のロックの名前。 */
 export const INDEXEDDB_LOCK_NAME = `${STORAGE_NAME}:indexeddb`;
 /** OPFS の保管先のロックの名前。 */

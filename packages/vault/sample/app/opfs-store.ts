@@ -23,12 +23,12 @@
  * 照合と置き換えは 1 つのトランザクションにならない。照合の後、書き込みの前に別の書き込みが入る余地があるため、
  * Web Locks API の排他の中で使う。Safari のプライベートブラウズなど、OPFS を使えない環境がある。
  */
-import { readVaultMetadata } from '../../src/index.ts';
-import { SampleError } from './errors.ts';
-import { assertReplaceable, type VaultStore } from './store.ts';
+import { readVaultMetadata } from "../../src/index.ts";
+import { SampleError } from "./errors.ts";
+import { assertReplaceable, type VaultStore } from "./store.ts";
 
 /** 2 つの面のファイルの名前。0 番目と 1 番目の面の順である。 */
-export const OPFS_FACE_NAMES = ['vault-0.fvl', 'vault-1.fvl'] as const;
+export const OPFS_FACE_NAMES = ["vault-0.fvl", "vault-1.fvl"] as const;
 const FOOTER_MAGIC = [0x46, 0x56, 0x53, 0x46] as const;
 /** 完了の印の長さ。 */
 export const FOOTER_LEN = 16;
@@ -70,11 +70,7 @@ export function decodeFace(
     return undefined;
   }
   const vaultLength = face.length - FOOTER_LEN;
-  const footer = new DataView(
-    face.buffer,
-    face.byteOffset + vaultLength,
-    FOOTER_LEN,
-  );
+  const footer = new DataView(face.buffer, face.byteOffset + vaultLength, FOOTER_LEN);
   if (FOOTER_MAGIC.some((byte, offset) => footer.getUint8(offset) !== byte)) {
     return undefined;
   }
@@ -100,7 +96,7 @@ async function readFile(
   try {
     handle = await directory.getFileHandle(OPFS_FACE_NAMES[index]);
   } catch (error) {
-    if (error instanceof DOMException && error.name === 'NotFoundError') {
+    if (error instanceof DOMException && error.name === "NotFoundError") {
       return undefined;
     }
     throw error;
@@ -133,21 +129,16 @@ async function readFaces(directory: FileSystemDirectoryHandle): Promise<Faces> {
  * @param directoryName OPFS の根の下に作るディレクトリの名前。
  * @throws {SampleError} `unavailable`: OPFS か `createWritable` を使えない。
  */
-export async function openOpfsStore(
-  directoryName: string,
-): Promise<VaultStore> {
+export async function openOpfsStore(directoryName: string): Promise<VaultStore> {
   let directory: FileSystemDirectoryHandle;
   try {
-    if (
-      typeof globalThis.FileSystemFileHandle?.prototype.createWritable !==
-      'function'
-    ) {
-      throw new SampleError('unavailable');
+    if (typeof globalThis.FileSystemFileHandle?.prototype.createWritable !== "function") {
+      throw new SampleError("unavailable");
     }
     const root = await navigator.storage.getDirectory();
     directory = await root.getDirectoryHandle(directoryName, { create: true });
   } catch {
-    throw new SampleError('unavailable');
+    throw new SampleError("unavailable");
   }
 
   return {
@@ -157,7 +148,7 @@ export async function openOpfsStore(
         return newest.vault;
       }
       if (hasIncomplete) {
-        throw new SampleError('corrupted');
+        throw new SampleError("corrupted");
       }
       return undefined;
     },
@@ -167,13 +158,12 @@ export async function openOpfsStore(
       const face = encodeFace(next);
       const { newest, hasIncomplete } = await readFaces(directory);
       // 完全な面が無く、壊れた面だけがある場合は、空とみなさない。
-      const current = newest?.epoch ?? (hasIncomplete ? 'invalid' : null);
+      const current = newest?.epoch ?? (hasIncomplete ? "invalid" : null);
       if (current !== expectedEpoch) {
-        throw new SampleError('conflict');
+        throw new SampleError("conflict");
       }
       // 新しい方の面を残し、もう一方へ書き込む。
-      const target: FaceIndex =
-        newest === undefined ? 0 : newest.index === 0 ? 1 : 0;
+      const target: FaceIndex = newest === undefined ? 0 : newest.index === 0 ? 1 : 0;
       const handle = await directory.getFileHandle(OPFS_FACE_NAMES[target], {
         create: true,
       });

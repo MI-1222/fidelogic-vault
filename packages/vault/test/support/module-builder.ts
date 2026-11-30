@@ -20,22 +20,23 @@ export interface ModuleShape {
 }
 
 /** `profile-vault` のセッションが使うエクスポート。 */
-export const SESSION_EXPORTS: ReadonlyArray<{ readonly name: string; readonly kind: ExportKind }> = [
-  { name: "memory", kind: "memory" },
-  { name: "fidelogic_wasm_alloc", kind: "function" },
-  { name: "fidelogic_wasm_dealloc", kind: "function" },
-  { name: "fidelogic_wasm_vault_create", kind: "function" },
-  { name: "fidelogic_wasm_vault_open", kind: "function" },
-  { name: "fidelogic_wasm_vault_unlock_password", kind: "function" },
-  { name: "fidelogic_wasm_vault_unlock_recovery_code", kind: "function" },
-  { name: "fidelogic_wasm_vault_get_secret_field", kind: "function" },
-  { name: "fidelogic_wasm_vault_list_entries", kind: "function" },
-  { name: "fidelogic_wasm_vault_upsert_entry", kind: "function" },
-  { name: "fidelogic_wasm_vault_delete_entry", kind: "function" },
-  { name: "fidelogic_wasm_vault_seal", kind: "function" },
-  { name: "fidelogic_wasm_vault_lock", kind: "function" },
-  { name: "fidelogic_wasm_vault_destroy", kind: "function" },
-];
+export const SESSION_EXPORTS: ReadonlyArray<{ readonly name: string; readonly kind: ExportKind }> =
+  [
+    { name: "memory", kind: "memory" },
+    { name: "fidelogic_wasm_alloc", kind: "function" },
+    { name: "fidelogic_wasm_dealloc", kind: "function" },
+    { name: "fidelogic_wasm_vault_create", kind: "function" },
+    { name: "fidelogic_wasm_vault_open", kind: "function" },
+    { name: "fidelogic_wasm_vault_unlock_password", kind: "function" },
+    { name: "fidelogic_wasm_vault_unlock_recovery_code", kind: "function" },
+    { name: "fidelogic_wasm_vault_get_secret_field", kind: "function" },
+    { name: "fidelogic_wasm_vault_list_entries", kind: "function" },
+    { name: "fidelogic_wasm_vault_upsert_entry", kind: "function" },
+    { name: "fidelogic_wasm_vault_delete_entry", kind: "function" },
+    { name: "fidelogic_wasm_vault_seal", kind: "function" },
+    { name: "fidelogic_wasm_vault_lock", kind: "function" },
+    { name: "fidelogic_wasm_vault_destroy", kind: "function" },
+  ];
 
 /** `profile-vault` のインポート。 */
 export const SESSION_IMPORTS: ModuleShape["imports"] = [
