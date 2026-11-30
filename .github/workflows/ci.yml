@@ -145,3 +145,8 @@ jobs:
       - name: Test the TypeScript package in browsers (Chromium, Firefox, WebKit)
         working-directory: packages/vault
         run: npm run test:browser
+
+      # 整形の違反で前の検査が実行されなくならないように、ジョブの最後に置く。
+      - name: Check the TypeScript package formatting
+        working-directory: packages/vault
+        run: npm run format:check
