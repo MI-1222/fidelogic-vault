@@ -7,11 +7,12 @@
     "node": ">=24"
   },
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json && tsc -p test && tsc -p browser-test",
+    "typecheck": "tsc -p tsconfig.json && tsc -p test && tsc -p browser-test && tsc -p sample",
     "lint": "eslint --max-warnings 0 src",
     "size": "node scripts/check-size.ts",
     "test": "node --test \"test/**/*.test.ts\"",
-    "test:browser": "node --test --test-concurrency=1 \"browser-test/**/*.test.ts\""
+    "test:browser": "node --test --test-concurrency=1 \"browser-test/**/*.test.ts\"",
+    "sample": "node sample/serve.ts"
   },
   "devDependencies": {
     "@types/node": "24.13.6",

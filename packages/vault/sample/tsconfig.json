@@ -1,0 +1,9 @@
+{
+  // サンプル SPA の画面のスクリプトの型検査。ページで動くため、DOM の型を読み込み、Node.js の型は読み込まない。
+  // 組み立てと配信の `serve.ts` は Node.js で動くため、`browser-test/tsconfig.json` が検査する。
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "ESNext.Disposable", "DOM", "DOM.Iterable"]
+  },
+  "include": ["app"]
+}
