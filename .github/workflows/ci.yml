@@ -5,18 +5,34 @@ name: CI
     branches: [main]
   pull_request:
     branches: [main]
+  # 公開のワークフロー (`release.yml`) が、公開の前の検査として呼び出す。
+  workflow_call:
+    inputs:
+      disable-cache:
+        description: Cargo のキャッシュを使わずに検査する。
+        type: boolean
+        default: false
+    outputs:
+      package-dist-digest:
+        description: 検査した npm パッケージの `dist/` の要約値 (`scripts/ci/digest_package_dist.sh`)。
+        value: ${{ jobs.wasm-size-and-zeroize-gate.outputs.package-dist-digest }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# CIでは差分の再利用が効きにくいインクリメンタルビルドを無効にし、Cargoの出力に色を付ける。
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
 jobs:
   proofs-audit:
     name: Rocq Proofs & Axiom Audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run proofs and axiom audits in isolated container
         run: |
@@ -25,24 +41,26 @@ jobs:
 
   rust-lint-and-test:
     name: Rust Quality & no_std Guard
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # 版、コンポーネント、ターゲットは `rust-toolchain.toml` の指定に従う。
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-          components: rustfmt, clippy
+        run: |
+          rustup set profile minimal
+          rustup toolchain install --no-self-update
+          rustc --version --verbose
 
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        if: ${{ !inputs.disable-cache }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-audit
+          tool: cargo-audit@0.23.0
 
       - name: Check code formatting
         run: cargo fmt --all -- --check
@@ -61,31 +79,43 @@ jobs:
 
   wasm-size-and-zeroize-gate:
     name: Wasm Size Gate & Zeroize DSE Audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    outputs:
+      package-dist-digest: ${{ steps.package-dist.outputs.digest }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # 版、コンポーネント、ターゲットは `rust-toolchain.toml` の指定に従う。
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
+        run: |
+          rustup set profile minimal
+          rustup toolchain install --no-self-update
+          rustc --version --verbose
 
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        if: ${{ !inputs.disable-cache }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Install system dependencies (wabt, brotli, binaryen)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y wabt brotli binaryen
+      # Brotliの版はWireサイズの値に影響するため、コミットを指定してビルドする。
+      - name: Install pinned Brotli
+        run: ./scripts/ci/install_brotli.sh
 
+      - name: Install pinned Wasm tools (binaryen, wabt, wasm-tools)
+        run: ./scripts/ci/install_wasm_tools.sh
+
+      # サイズゲートが失敗した場合の内訳の表示に使う。依存の版は、クレートに含まれる `Cargo.lock` に従う。
       - name: Install cargo-bloat
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-bloat
+        run: cargo install cargo-bloat --version 0.12.1 --locked
 
       - name: Check Wasm size gates
         run: ./scripts/ci/check_wasm_size.sh
+
+      - name: Verify allowed Wasm features (wasm-tools validate)
+        run: ./scripts/ci/check_wasm_features.sh
+
+      - name: Verify production Wasm exports and imports (allowlist)
+        run: ./scripts/ci/check_wasm_exports.sh
 
       - name: Verify zeroize volatile store preservation (DSE audit)
         run: ./scripts/ci/check_zeroize_dse.sh
@@ -95,3 +125,72 @@ jobs:
 
       - name: Verify constant-time crypto operations (branch-free audit)
         run: ./scripts/ci/check_constant_time.sh
+
+      # TypeScript のテストは、サイズゲートが作る本番ビルドの Wasm を読むため、同じジョブで実行する。
+      - name: Install Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+
+      - name: Install TypeScript package dependencies
+        working-directory: packages/vault
+        run: npm ci
+
+      - name: Type check the TypeScript package
+        working-directory: packages/vault
+        run: npm run typecheck
+
+      - name: Lint the TypeScript package (forbidden string and crypto APIs)
+        working-directory: packages/vault
+        run: npm run lint
+
+      - name: Check the JavaScript size gate and runtime dependencies
+        working-directory: packages/vault
+        run: npm run size
+
+      # 公開のワークフローが公開する tarball と照合するために、検査の対象の `dist/` の要約値を記録する。
+      - name: Record the digest of the checked package output
+        id: package-dist
+        run: |
+          digest="$(./scripts/ci/digest_package_dist.sh packages/vault/dist)"
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
+      # 対象の最低の版の Node.js (`packages/vault/scripts/targets.ts`) で、検査した `dist/` を利用側として読み込み、
+      # 一連の操作を行う。パッケージのディレクトリを、利用側の `node_modules` の位置に読み取り専用で置く。
+      - name: Run the package on the minimum supported Node.js version
+        run: |
+          docker run --rm --platform linux/amd64 --network none \
+            -v "${GITHUB_WORKSPACE}/packages/vault:/consumer/node_modules/@fidelogic/vault:ro" \
+            -v "${GITHUB_WORKSPACE}/packages/vault/scripts/check-node.mjs:/consumer/check-node.mjs:ro" \
+            -w /consumer \
+            node:22.0.0-bookworm-slim@sha256:50c9001eee06b3191944e72d87e3b72fb5380c5a8f70210cb0cbe28b2f708bba \
+            node check-node.mjs
+
+      - name: Test the TypeScript package against the production Wasm
+        working-directory: packages/vault
+        run: npm test
+
+      # CLI と SDK の相互運用テストは、本番ビルドの Wasm と Node.js を使うため、このジョブで実行する。
+      - name: Test interoperability between the CLI and the TypeScript SDK
+        run: cargo test --release -p fidelogic-cli --test sdk_interop -- --ignored
+
+      # 実ブラウザのテストも、本番ビルドの Wasm と Node.js を使うため、このジョブで実行する。
+      # ブラウザの版は、`package-lock.json` が固定する `playwright-core` の版で決まる。
+      - name: Install browsers and their system dependencies
+        working-directory: packages/vault
+        run: npx --no-install playwright-core install --with-deps chromium firefox webkit
+
+      - name: Test the TypeScript package in browsers (Chromium, Firefox, WebKit)
+        working-directory: packages/vault
+        run: npm run test:browser
+
+      # 配布する本番ビルドが、場所と `CARGO_HOME` を変えても同じバイナリになることの検査。
+      # 空の `CARGO_HOME` でビルドし直すため、クレートを取得し直す。
+      - name: Verify the production Wasm build is reproducible
+        run: ./scripts/ci/check_reproducible_build.sh
+
+      # 整形の違反で前の検査が実行されなくならないように、ジョブの最後に置く。
+      - name: Check the TypeScript package formatting
+        working-directory: packages/vault
+        run: npm run format:check

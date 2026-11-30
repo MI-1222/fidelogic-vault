@@ -29,13 +29,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fidelogic_core::{
-    SecretVec, ct_eq_bytes_bool, opaque_string_secret, username_case_mapped_secret,
+    SecretVec, ct_eq_bytes_bool, new_entry_id, opaque_string_secret, username_case_mapped_secret,
 };
 
 use crate::display::escaped;
 use crate::entry_ops::{
     EntryField, FieldChanges, LookupError, apply_changes, find_by_title, is_valid_title,
-    new_credential, new_entry_id,
+    new_credential,
 };
 use crate::entry_session::{EntryKey, open_vault, require_vault};
 use crate::error::CliError;
@@ -104,6 +104,7 @@ pub(crate) enum SetOutcome {
 /// - タイトルが空であるか、制御文字を含む場合は [`CliError::InvalidEntryName`]。
 /// - 制御端末を開けない場合は [`CliError::TerminalRequired`]。
 /// - Vault が無い場合は [`CliError::VaultNotFound`]。
+/// - Vault のフォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`]。
 /// - 誤ったパスワードと改ざんされた Vault は [`CliError::AuthenticationFailed`]。
 /// - タイトルが一致するエントリが複数ある場合は [`CliError::EntryAmbiguous`]。
 /// - メモを読み込めない場合は [`CliError::Terminal`]、
@@ -174,8 +175,11 @@ pub(crate) fn edit_entry(
     let mut credentials = key.credentials(loaded)?;
     let now = unix_time();
     let index = if is_new {
-        let entry_id =
-            new_entry_id(&credentials, fill_random).map_err(|_| CliError::EntropySourceFailed)?;
+        let entry_id = new_entry_id(
+            |id| credentials.iter().any(|existing| existing.entry_id == *id),
+            fill_random,
+        )
+        .map_err(|_| CliError::EntropySourceFailed)?;
         credentials.push(new_credential(entry_id, title, now));
         credentials.len() - 1
     } else {
@@ -360,7 +364,8 @@ pub(crate) fn collect_changes(
     let mut ask_field =
         |field: EntryField| ask(field, &format!("{} {hint}: ", field.prompt_label()));
     if let Some(input) = ask_field(EntryField::Url)? {
-        changes.url = Some(utf8(EntryField::Url, input.as_slice())?.to_owned());
+        utf8(EntryField::Url, input.as_slice())?;
+        changes.url = Some(input);
     }
     if let Some(input) = ask_field(EntryField::Totp)? {
         utf8(EntryField::Totp, input.as_slice())?;
@@ -474,7 +479,7 @@ mod tests {
         [
             secret(&changes.username),
             secret(&changes.password),
-            changes.url.as_ref().map(|url| url.as_bytes().to_vec()),
+            secret(&changes.url),
             secret(&changes.totp),
             secret(&changes.notes),
         ]

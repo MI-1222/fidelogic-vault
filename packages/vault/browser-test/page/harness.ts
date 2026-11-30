@@ -1,0 +1,442 @@
+/**
+ * テストのページで動くスクリプト。公開の API を実ブラウザで操作し、観測した結果を返す。
+ *
+ * 判定は Node.js のテストが行い、ここでは値を集めるだけにする。
+ * 戻り値は、テストへ渡せるように、文字列、数値、真偽値、配列、オブジェクトで組み立てる。
+ * 扱うパスワードとリカバリーコードは、テスト専用で秘密ではない。
+ */
+import type {
+  SecretFieldName,
+  VaultClient,
+  VaultClientOptions,
+  VaultSession,
+} from "../../src/index.ts";
+import type { CspProbe } from "./csp-probe.ts";
+
+type Sdk = typeof import("../../src/index.ts");
+
+/** 送出された例外の名前と、SDK の固定のコード。コードの無い例外は `null`。 */
+export interface Failure {
+  readonly name: string;
+  readonly code: string | null;
+}
+
+/** 一覧の 1 件と、その秘密のフィールドの値。文字列は UTF-8 として復号した値。 */
+export interface ObservedEntry {
+  readonly id: string;
+  readonly title?: string;
+  readonly username?: string;
+  readonly url?: string;
+  readonly updatedAt?: string;
+  readonly password?: string;
+  readonly totp?: string;
+  readonly notes?: string;
+}
+
+/** メインスレッドの監視の結果。 */
+export interface Monitoring {
+  /** タイマーの実行の間隔の最大値 (ミリ秒)。 */
+  readonly maxGapMs: number;
+  /** 最大の間隔の始まりと終わりの区間の名前。区間をまたぐ場合は `始まり → 終わり` の形。 */
+  readonly maxGapPhase: string;
+  /** 監視の全体で、タイマーが実行された回数。 */
+  readonly ticks: number;
+  /** `longtask` の所要時間 (ミリ秒)。対応しないエンジンは `null`。 */
+  readonly longTasks: number[] | null;
+}
+
+const SECRET_FIELDS: readonly SecretFieldName[] = ["password", "totp", "notes"];
+/** 故障を起こす Worker が、実行を続けている間に通知を送るチャンネル。 */
+const LIVENESS_CHANNEL = "fidelogic-fault-liveness";
+/** 監視する操作の前後に置く、操作の無い時間 (ミリ秒)。 */
+const MONITOR_MARGIN_MS = 200;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const text = (value: string) => encoder.encode(value);
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** CSP の違反のイベントが届くのを待つ時間 (ミリ秒)。イベントは、違反した操作より後のタスクで届く。 */
+const VIOLATION_SETTLE_MS = 100;
+
+/**
+ * このページで起きた CSP の違反。Worker の中の違反は含まない。
+ * Wasm のコンパイルの拒否は、WebKit では違反として通知されない。
+ */
+const violations: string[] = [];
+document.addEventListener("securitypolicyviolation", (event) => {
+  violations.push(`${event.violatedDirective} ${event.blockedURI}`);
+});
+
+let livenessCount = 0;
+new BroadcastChannel(LIVENESS_CHANNEL).onmessage = (): void => {
+  livenessCount += 1;
+};
+
+/** 配信された SDK の入口を読み込む。 */
+function loadSdk(): Promise<Sdk> {
+  return import(new URL("./sdk/index.js", import.meta.url).href) as Promise<Sdk>;
+}
+
+/** 既定の URL の `vault.wasm` を読み込み、クライアントを作る。 */
+async function loadClient(integrity: string, options?: VaultClientOptions): Promise<VaultClient> {
+  const sdk = await loadSdk();
+  return sdk.VaultClient.load({ integrity }, options);
+}
+
+/** 失敗を {@link Failure} にする。成功した場合は `null`。 */
+async function failureOf(operation: PromiseLike<unknown>): Promise<Failure | null> {
+  try {
+    await operation;
+    return null;
+  } catch (error) {
+    const { name, code } = error as { name?: unknown; code?: unknown };
+    return { name: String(name), code: typeof code === "string" ? code : null };
+  }
+}
+
+async function fetchFixture(): Promise<Uint8Array<ArrayBuffer>> {
+  const response = await fetch(new URL("./fixtures/native.fvl", import.meta.url));
+  if (!response.ok) {
+    throw new Error("フィクスチャの取得に失敗しました。");
+  }
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+/** 解錠済みのセッションから、全エントリと秘密のフィールドの値を読む。 */
+async function readEntries(session: VaultSession): Promise<ObservedEntry[]> {
+  const entries: ObservedEntry[] = [];
+  for (const summary of await session.listEntries()) {
+    const entry: Record<string, string> = { id: summary.entryId };
+    for (const name of ["title", "username", "url"] as const) {
+      const value = summary[name];
+      if (value !== undefined) {
+        entry[name] = decoder.decode(value);
+      }
+    }
+    if (summary.updatedAt !== undefined) {
+      entry["updatedAt"] = String(summary.updatedAt);
+    }
+    for (const field of SECRET_FIELDS) {
+      if (summary.secretFields[field]) {
+        entry[field] = await session.withSecretField(summary.entryId, field, (value) =>
+          decoder.decode(value),
+        );
+      }
+    }
+    entries.push(entry as unknown as ObservedEntry);
+  }
+  return entries;
+}
+
+/** 監視する操作が使う、監視の状態の口。 */
+interface MonitorProbe {
+  /** これまでにタイマーが実行された回数。 */
+  ticks(): number;
+  /** 以降の処理の区間の名前を切り替える。 */
+  enter(phase: string): void;
+}
+
+/**
+ * `operation` の実行中のメインスレッドを監視する。
+ *
+ * すべてのエンジンで、連続するタイマーの実行の間隔を測る。`longtask` に対応するエンジンでは、あわせて記録する。
+ * タイマーの間隔は SDK の処理に限らず、このページのすべての処理と実行環境の遅れを含む。
+ *
+ * @param operation 監視する操作。`probe.enter` で区間の名前を切り替える。
+ */
+async function monitor<T>(
+  operation: (probe: MonitorProbe) => Promise<T>,
+): Promise<[T, Monitoring]> {
+  const longTasks: number[] = [];
+  const record = (entries: PerformanceEntryList): void => {
+    longTasks.push(...entries.map((entry) => entry.duration));
+  };
+  let observer: PerformanceObserver | undefined;
+  if (PerformanceObserver.supportedEntryTypes.includes("longtask")) {
+    observer = new PerformanceObserver((list) => record(list.getEntries()));
+    observer.observe({ entryTypes: ["longtask"] });
+  }
+  let maxGapMs = 0;
+  let maxGapPhase = "";
+  let phase = "監視の開始";
+  let lastPhase = phase;
+  let ticks = 0;
+  let active = true;
+  let last = performance.now();
+  const tick = (): void => {
+    const now = performance.now();
+    if (now - last > maxGapMs) {
+      maxGapMs = now - last;
+      maxGapPhase = lastPhase === phase ? phase : `${lastPhase} → ${phase}`;
+    }
+    last = now;
+    lastPhase = phase;
+    ticks += 1;
+    if (active) {
+      setTimeout(tick, 0);
+    }
+  };
+  setTimeout(tick, 0);
+  await sleep(MONITOR_MARGIN_MS);
+  const result = await operation({
+    ticks: () => ticks,
+    enter: (name) => {
+      phase = name;
+    },
+  });
+  phase = "監視の終了";
+  await sleep(MONITOR_MARGIN_MS);
+  active = false;
+  if (observer !== undefined) {
+    record(observer.takeRecords());
+    observer.disconnect();
+  }
+  return [
+    result,
+    { maxGapMs, maxGapPhase, ticks, longTasks: observer === undefined ? null : longTasks },
+  ];
+}
+
+/** 故障の前後で同じページの状態を使うための、クライアントとセッション。 */
+let faulted: { client: VaultClient; session: VaultSession } | undefined;
+
+const operations = {
+  /** このページで起きた CSP の違反を返す。 */
+  async violations(): Promise<string[]> {
+    await sleep(VIOLATION_SETTLE_MS);
+    return violations;
+  },
+
+  /** 違反の記録の対照として、CSP が拒否する画像の読み込みを行い、記録された違反を返す。 */
+  async provokeViolation(): Promise<string[]> {
+    new Image().src = new URL("./blocked.png", import.meta.url).href;
+    for (let attempt = 0; attempt < 500 && violations.length === 0; attempt += 1) {
+      await sleep(10);
+    }
+    return violations;
+  },
+
+  /** `worker.js` の URL で Worker を起動し、CSP を調べるスクリプトの通知を受け取る。 */
+  probeWorkerCsp(): Promise<CspProbe> {
+    return new Promise((resolve, reject) => {
+      const worker = new Worker(new URL("./sdk/worker.js", import.meta.url), { type: "module" });
+      worker.onmessage = (event: MessageEvent<CspProbe>): void => {
+        worker.terminate();
+        resolve(event.data);
+      };
+      worker.onerror = (): void => {
+        worker.terminate();
+        reject(new Error("確認用の Worker の起動に失敗しました。"));
+      };
+    });
+  },
+
+  /** モジュールの読み込みと、使われたコンパイルの経路を観測する。 */
+  async load(integrity: string) {
+    const calls = { compileStreaming: 0, compile: 0 };
+    for (const name of ["compileStreaming", "compile"] as const) {
+      const original = WebAssembly[name] as (source: unknown) => Promise<WebAssembly.Module>;
+      Object.defineProperty(WebAssembly, name, {
+        configurable: true,
+        value: (source: unknown) => {
+          calls[name] += 1;
+          return original(source);
+        },
+      });
+    }
+    return { failure: await failureOf(loadClient(integrity)), calls };
+  },
+
+  /** 公開の API で、作成から施錠、保存した Vault の読み込み直しまでを行う。 */
+  async flow(integrity: string, masterPassword: string) {
+    const client = await loadClient(integrity);
+    let recoveryCode = new Uint8Array(0);
+    const created = await client.createVault(text(masterPassword), (code) => {
+      recoveryCode = code.slice();
+    });
+    const recoveryCodeLength = recoveryCode.length;
+
+    const session = await client.openVault(created.vault);
+    const listWhileLocked = await failureOf(session.listEntries());
+    const wrongPassword = await failureOf(session.unlockWithPassword(text("wrong password")));
+    await session.unlockWithPassword(text(masterPassword));
+    const kept = await session.upsertEntry(
+      {
+        title: text("メール"),
+        username: text("alice@example.com"),
+        password: text("pässwörd-例え"),
+        url: text("https://mail.example.com/"),
+        totp: text("otpauth://totp/example?secret=JBSWY3DPEHPK3PXP"),
+        notes: text("1 行目\n2 行目"),
+      },
+      { now: 100n },
+    );
+    const removed = await session.upsertEntry({ title: text("削除の対象") }, { now: 200n });
+    const updated = await session.upsertEntry(
+      { title: text("改名") },
+      { entryId: kept, now: 300n },
+    );
+    await session.deleteEntry(removed);
+    const entries = await readEntries(session);
+    const sealed = await session.seal(created.metadata.epoch);
+    const staleSeal = await failureOf(session.seal(created.metadata.epoch));
+    await session.lock();
+    const listAfterLock = await failureOf(session.listEntries());
+
+    const reopened = await client.openVault(sealed.vault);
+    await reopened.unlockWithRecoveryCode(recoveryCode);
+    const reopenedEntries = await readEntries(reopened);
+    await reopened.lock();
+
+    return {
+      recoveryCodeLength,
+      listWhileLocked,
+      wrongPassword,
+      kept,
+      updated,
+      entries,
+      createdEpoch: String(created.metadata.epoch),
+      sealedEpoch: String(sealed.metadata.epoch),
+      staleSeal,
+      listAfterLock,
+      reopenedEntries,
+    };
+  },
+
+  /** 配信した相互運用フィクスチャを、マスターパスワードで解錠して読む。 */
+  async readFixture(integrity: string, masterPassword: string): Promise<ObservedEntry[]> {
+    const client = await loadClient(integrity);
+    const session = await client.openVault(await fetchFixture());
+    await session.unlockWithPassword(text(masterPassword));
+    const entries = await readEntries(session);
+    await session.lock();
+    return entries;
+  },
+
+  /**
+   * Vault の作成だけを行い、失敗と所要時間を返す。
+   *
+   * @param options 上限の時間の指定と、マスターパスワード。パスワードを省略した場合は、受け付けられる値を使う。
+   */
+  async createVault(
+    integrity: string,
+    options: { startTimeoutMs?: number; createTimeoutMs?: number; password?: string } = {},
+  ) {
+    const { password = "password for creation", ...timeouts } = options;
+    const client = await loadClient(integrity, timeouts);
+    const start = performance.now();
+    const failure = await failureOf(client.createVault(text(password), () => {}));
+    return { failure, elapsedMs: performance.now() - start };
+  },
+
+  /** Vault でないバイト列を開き、失敗を返す。 */
+  async openInvalidVault(integrity: string): Promise<Failure | null> {
+    const client = await loadClient(integrity);
+    return failureOf(client.openVault(text("not a vault")));
+  },
+
+  /**
+   * セッションを開き、故障する解錠を行う。故障が非同期の場合に備えて、
+   * 一覧の失敗が施錠中の拒否 (`invalidState`) でなくなるまで待つ。
+   */
+  async faultUnlock(integrity: string) {
+    const client = await loadClient(integrity);
+    const session = await client.openVault(await fetchFixture());
+    faulted = { client, session };
+    const unlock = await failureOf(session.unlockWithPassword(text("any password")));
+    let next = await failureOf(session.listEntries());
+    for (let attempt = 0; attempt < 200 && next?.code === "invalidState"; attempt += 1) {
+      await sleep(10);
+      next = await failureOf(session.listEntries());
+    }
+    const lock = await failureOf(session.lock());
+    return { unlock, next, lock };
+  },
+
+  /** 故障の後に、同じクライアントで新しいセッションを開き、故障しない経路で解錠する。 */
+  async reopenAfterFault(recoveryCode: string) {
+    if (faulted === undefined) {
+      throw new Error("故障の操作の前に呼び出したことが原因で失敗しました。");
+    }
+    const session = await faulted.client.openVault(await fetchFixture());
+    await session.unlockWithRecoveryCode(text(recoveryCode));
+    const count = (await session.listEntries()).length;
+    await session.lock();
+    return count;
+  },
+
+  /** 応答を返さない解錠の間に施錠し、上限の経過で終わることを観測する。 */
+  async lockWhileHung(integrity: string, lockTimeoutMs: number) {
+    const client = await loadClient(integrity, { lockTimeoutMs });
+    const session = await client.openVault(await fetchFixture());
+    const unlocking = failureOf(session.unlockWithPassword(text("any password")));
+    for (let attempt = 0; attempt < 500 && livenessCount === 0; attempt += 1) {
+      await sleep(10);
+    }
+    const runningBeforeLock = livenessCount > 0;
+    const lock = await failureOf(session.lock());
+    return { runningBeforeLock, lock, unlock: await unlocking };
+  },
+
+  /** 故障を起こす Worker から届いた通知の数を返す。 */
+  async liveness(): Promise<number> {
+    return livenessCount;
+  },
+
+  /**
+   * メインスレッドを監視しながら、相互運用フィクスチャの読み込み、パスワードでの解錠、
+   * 一覧と秘密の取得、施錠を行う。
+   */
+  async monitoredSession(integrity: string, masterPassword: string) {
+    const client = await loadClient(integrity);
+    const vault = await fetchFixture();
+    const password = text(masterPassword);
+    const [result, monitoring] = await monitor(async (probe) => {
+      probe.enter("読み込み");
+      const session = await client.openVault(vault);
+      probe.enter("解錠");
+      const ticksBefore = probe.ticks();
+      const start = performance.now();
+      await session.unlockWithPassword(password);
+      const unlockMs = performance.now() - start;
+      const ticksDuringUnlock = probe.ticks() - ticksBefore;
+      probe.enter("取得");
+      const entries = await readEntries(session);
+      probe.enter("施錠");
+      await session.lock();
+      return { unlockMs, ticksDuringUnlock, entryCount: entries.length };
+    });
+    return { ...result, ...monitoring };
+  },
+
+  /** 監視の対照として、メインスレッドを指定の時間だけ占有する。 */
+  async monitoredBlock(durationMs: number): Promise<Monitoring> {
+    const [, monitoring] = await monitor(async (probe) => {
+      probe.enter("占有");
+      await sleep(0);
+      const end = performance.now() + durationMs;
+      while (performance.now() < end) {
+        // メインスレッドを占有する。
+      }
+      // 区間の名前を切り替える前に、占有の後のタイマーを実行させる。
+      await sleep(20);
+    });
+    return monitoring;
+  },
+};
+
+/** テストから呼び出す操作の一覧の型。 */
+export type Harness = typeof operations;
+
+// テストからの呼び出しの中で同期的に実行するコードは、CSP が禁じる eval を実行できる。
+// 操作はページの別のタスクで始め、CSP が適用される状態で実行する。
+(globalThis as { harness?: unknown }).harness = Object.fromEntries(
+  Object.entries(operations).map(([name, operation]) => [
+    name,
+    async (...args: unknown[]) => {
+      await sleep(0);
+      return (operation as (...values: unknown[]) => Promise<unknown>)(...args);
+    },
+  ]),
+);

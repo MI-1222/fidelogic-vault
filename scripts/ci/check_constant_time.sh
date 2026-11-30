@@ -2,6 +2,7 @@
 # 最適化済みWasmバイナリに対する定数時間暗号照合ブロックの静的検査スクリプト。
 # `wasm2wat` を用いて逆アセンブルし、暗号照合関数内部に条件分岐命令(`br_if`, `if`, `br_table`)が
 # 注入されていないかを機械的・静的に検証する。
+# 対象のエクスポートのコールグラフ全体に、浮動小数点の命令と型 (`f32`, `f64`) が無いことも検証する。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,12 +76,18 @@ if not dh_func_id:
     print(f"Error: [{profile}] WAT内にエクスポートシンボル 'fidelogic_wasm_x25519_dh' が見つかりません。", file=sys.stderr)
     sys.exit(1)
 
-dec_func_id = None
+tag_check_roots = []
 if profile == "profile-vault":
-    dec_func_id = resolve_export("fidelogic_wasm_vault_decrypt")
-    if not dec_func_id:
-        print(f"Error: [{profile}] WAT内にエクスポートシンボル 'fidelogic_wasm_vault_decrypt' が見つかりません。", file=sys.stderr)
-        sys.exit(1)
+    for sym in [
+        "fidelogic_wasm_vault_decrypt",
+        "fidelogic_wasm_vault_unlock_password",
+        "fidelogic_wasm_vault_unlock_recovery_code",
+    ]:
+        root_id = resolve_export(sym)
+        if not root_id:
+            print(f"Error: [{profile}] WAT内にエクスポートシンボル '{sym}' が見つかりません。", file=sys.stderr)
+            sys.exit(1)
+        tag_check_roots.append((sym, root_id))
 
 # 2. 全関数の本体ブロックをパース.
 lines = content.splitlines()
@@ -182,12 +189,12 @@ if not (dh_chain & (ct_callees | barrier_funcs)):
     sys.exit(1)
 print(f"==> [{profile}] [SUCCESS] Verified fidelogic_wasm_x25519_dh reaches verified branch-free comparator/barrier ({sorted(dh_chain & (ct_callees | barrier_funcs))}).")
 
-# 5. 本番 Vault 復号 (fidelogic_wasm_vault_decrypt) におけるタグ定数時間検証の確認.
-if dec_func_id is not None:
-    dec_chain = collect_reachable(dec_func_id)
+# 5. 本番の復号と解錠のエクスポートにおけるタグ定数時間検証の確認.
+def verify_tag_comparison(sym, root_id):
+    dec_chain = collect_reachable(root_id)
     dec_set = set(dec_chain)
     if not (dec_set & barrier_funcs):
-        print(f"Error: [{profile}] 'fidelogic_wasm_vault_decrypt' (func {dec_func_id}) が subtle 定数時間バリアへ到達していません。", file=sys.stderr)
+        print(f"Error: [{profile}] '{sym}' (func {root_id}) が subtle 定数時間バリアへ到達していません。", file=sys.stderr)
         sys.exit(1)
 
     # バリアを呼び出すタグ照合関数のループ内部に秘密依存の早期脱出分岐がないことを検証.
@@ -235,7 +242,7 @@ if dec_func_id is not None:
                         is_single_br_if = len(branches) == 1 and branches[0][2] == "br_if"
                         is_guard_if = len(branches) == 1 and branches[0][2] == "if" and loop_info['has_loop_br']
                         if not (is_single_br_if or is_guard_if):
-                            print(f"Error: [{profile}] fidelogic_wasm_vault_decrypt 配下のタグ照合関数 func {fid} (loop L{loop_info['start']}) に不正な分岐が検出されました: {branches}", file=sys.stderr)
+                            print(f"Error: [{profile}] {sym} 配下のタグ照合関数 func {fid} (loop L{loop_info['start']}) に不正な分岐が検出されました: {branches}", file=sys.stderr)
                             sys.exit(1)
                 block_depth -= 1
             else:
@@ -258,14 +265,47 @@ if dec_func_id is not None:
                     func_branches.append((start_line + rel_idx, line.strip(), m_br.group(1)))
             non_br_if = [b for b in func_branches if b[2] != "br_if"]
             if non_br_if or len(func_branches) > 1:
-                print(f"Error: [{profile}] fidelogic_wasm_vault_decrypt 配下の非ループ展開タグ照合関数 func {fid} に秘密依存の分岐が検出されました: {func_branches}", file=sys.stderr)
+                print(f"Error: [{profile}] {sym} 配下の非ループ展開タグ照合関数 func {fid} に秘密依存の分岐が検出されました: {func_branches}", file=sys.stderr)
                 sys.exit(1)
 
     if not checked_tag_funcs:
-        print(f"Error: [{profile}] 'fidelogic_wasm_vault_decrypt' 配下に subtle バリアを直接呼び出すタグ照合関数が検出されませんでした (checked_tag_funcs is empty)。", file=sys.stderr)
+        print(f"Error: [{profile}] '{sym}' 配下に subtle バリアを直接呼び出すタグ照合関数が検出されませんでした (checked_tag_funcs is empty)。", file=sys.stderr)
         sys.exit(1)
 
-    print(f"==> [{profile}] [SUCCESS] Verified fidelogic_wasm_vault_decrypt tag comparison (funcs {checked_tag_funcs}) preserves subtle barrier without early-exit branches.")
+    print(f"==> [{profile}] [SUCCESS] Verified {sym} tag comparison (funcs {checked_tag_funcs}) preserves subtle barrier without early-exit branches.")
+
+for sym, root_id in tag_check_roots:
+    verify_tag_comparison(sym, root_id)
+
+# 6. 対象のコールグラフ全体に、浮動小数点の命令と型が無いことの確認.
+# 直接の call だけをたどるため、他の形式の呼び出しと本体の無い呼び出し先は、確認できないものとして失敗にする.
+untraceable_pattern = re.compile(r'\b(call_indirect|call_ref|return_call\w*)\b')
+# 変換の命令 (i32.trunc_f32_s など) と、関数の引数、戻り値、ローカル変数の型も一致させる.
+float_pattern = re.compile(r'f32|f64')
+
+def verify_no_float(sym, root_id):
+    chain = collect_reachable(root_id)
+    violations = []
+    for fid in chain:
+        if fid not in funcs:
+            print(f"Error: [{profile}] '{sym}' から到達する func {fid} の本体が無く、浮動小数点の命令の有無を確認できません。", file=sys.stderr)
+            sys.exit(1)
+        start_line, f_lines = funcs[fid]
+        for rel_idx, line in enumerate(f_lines):
+            if untraceable_pattern.search(line):
+                violations.append((fid, start_line + rel_idx, "追跡できない呼び出し", line.strip()))
+            if float_pattern.search(line):
+                violations.append((fid, start_line + rel_idx, "浮動小数点", line.strip()))
+    if violations:
+        print(f"Error: [{profile}] '{sym}' (func {root_id}) のコールグラフに、浮動小数点の命令か型、または追跡できない呼び出しがあります！", file=sys.stderr)
+        for fid, line_no, kind, code in violations:
+            print(f"  Func {fid} Line {line_no}: [{kind}] -> {code}", file=sys.stderr)
+        sys.exit(1)
+    print(f"==> [{profile}] [SUCCESS] Verified {sym} call graph ({len(chain)} funcs) contains no f32/f64 instructions or types.")
+
+float_check_roots = [(target_sym, ct_func_id), ("fidelogic_wasm_x25519_dh", dh_func_id)] + tag_check_roots
+for sym, root_id in float_check_roots:
+    verify_no_float(sym, root_id)
 EOF
 }
 
@@ -283,11 +323,12 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| Profile | Checked Targets | Result |"
     echo "| :--- | :--- | :--- |"
     echo "| \`profile-lite\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\` | **PASS** |"
-    echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_decrypt\` (tag ct_eq) | **PASS** |"
+    echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\` (tag ct_eq) | **PASS** |"
     echo ""
-    echo "WebAssembly逆アセンブル解析により、暗号照合ブロックの呼び出しチェーン全体の無分岐性および本番復号・鍵共有での定数時間比較保持を確認しました。"
+    echo "WebAssembly逆アセンブル解析により、暗号照合ブロックの呼び出しチェーン全体の無分岐性および本番復号・解錠・鍵共有での定数時間比較保持を確認しました。"
+    echo "上の表の対象は、コールグラフ全体に浮動小数点の命令と型 (f32 / f64) が無いことも確認しました。"
   } >> "${GITHUB_STEP_SUMMARY}"
 fi
 
 echo ""
-echo "==> [SUCCESS] All target Wasm binaries verified branch-free for constant-time operations."
+echo "==> [SUCCESS] All target Wasm binaries passed constant-time and floating-point inspection."

@@ -687,6 +687,9 @@ type HkdfSlotAadBuffer = AadBuffer<HKDF_SLOT_AAD_STACK_CAP>;
 ///
 /// 通常時はスタック上の固定長配列バッファを使用し、指定された `total_len` が
 /// `STACK_CAP` を超過する場合のみヒープ ([`alloc::vec::Vec`]) にフォールバックする。
+///
+/// `total_len` は容量の見積もりにだけ使う。見積もりを超えて書き込んだ場合も、
+/// スタック版はヒープ版へ移って書き込みを続けるため、パニックせず全バイトを保持する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AadBuffer<const STACK_CAP: usize> {
     Stack { buf: [u8; STACK_CAP], len: usize },
@@ -708,32 +711,42 @@ impl<const STACK_CAP: usize> AadBuffer<STACK_CAP> {
 
     #[inline]
     fn push(&mut self, byte: u8) {
-        match self {
-            Self::Stack { buf, len } => {
-                buf[*len] = byte;
-                *len += 1;
-            }
-            Self::Heap(vec) => vec.push(byte),
-        }
+        self.extend_from_slice(core::slice::from_ref(&byte));
     }
 
+    /// `data` を末尾に追加する。スタック版の容量に収まらない場合は、ヒープ版へ移してから追加する。
     #[inline]
     fn extend_from_slice(&mut self, data: &[u8]) {
-        match self {
+        let spilled = match self {
             Self::Stack { buf, len } => {
-                let end = *len + data.len();
-                buf[*len..end].copy_from_slice(data);
-                *len = end;
+                if let Some(end) = len.checked_add(data.len())
+                    && let Some(dest) = buf.get_mut(*len..end)
+                {
+                    dest.copy_from_slice(data);
+                    *len = end;
+                    return;
+                }
+                let filled = buf.get(..*len).unwrap_or_default();
+                let mut vec =
+                    alloc::vec::Vec::with_capacity(filled.len().saturating_add(data.len()));
+                vec.extend_from_slice(filled);
+                vec.extend_from_slice(data);
+                vec
             }
-            Self::Heap(vec) => vec.extend_from_slice(data),
-        }
+            Self::Heap(vec) => {
+                vec.extend_from_slice(data);
+                return;
+            }
+        };
+        *self = Self::Heap(spilled);
     }
 
     #[inline]
     #[must_use]
     fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Stack { buf, len } => &buf[..*len],
+            // `len` は `extend_from_slice` が容量の範囲に保つ。
+            Self::Stack { buf, len } => buf.get(..*len).unwrap_or_default(),
             Self::Heap(vec) => vec.as_slice(),
         }
     }
@@ -4786,6 +4799,42 @@ mod tests {
         let default_buf: AadBuffer<16> = AadBuffer::default();
         assert!(default_buf.is_stack());
         assert!(default_buf.is_empty());
+    }
+
+    #[test]
+    fn test_aad_buffer_keeps_bytes_beyond_declared_length() {
+        // 宣言した長さとスタック容量を超えて書き込んでも、書き込んだ全バイトを順に保持する。
+        let mut buf: AadBuffer<4> = AadBuffer::new(3);
+        assert!(buf.is_stack());
+        buf.extend_from_slice(&[0x01, 0x02, 0x03]);
+        buf.push(0x04);
+        // 容量ちょうどまで埋めた状態で空の書き込みをしても、スタック版のまま変わらない。
+        buf.extend_from_slice(&[]);
+        assert!(buf.is_stack(), "容量ちょうどでのスタック版の維持に失敗。");
+        buf.push(0x05);
+        assert!(
+            !buf.is_stack(),
+            "容量を超えたときのヒープ版への移行に失敗。"
+        );
+        buf.extend_from_slice(&[0x06, 0x07]);
+        assert_eq!(
+            buf.as_slice(),
+            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07],
+            "容量を超えた書き込みの保持に失敗。"
+        );
+
+        // 1 回の書き込みで容量を超える場合も同じ。
+        let mut buf: AadBuffer<4> = AadBuffer::new(0);
+        buf.extend_from_slice(&[0x11, 0x12, 0x13, 0x14, 0x15]);
+        assert!(
+            !buf.is_stack(),
+            "1 回で容量を超えたときのヒープ版への移行に失敗。"
+        );
+        assert_eq!(
+            buf.as_slice(),
+            &[0x11, 0x12, 0x13, 0x14, 0x15],
+            "1 回で容量を超える書き込みの保持に失敗。"
+        );
     }
 
     #[test]

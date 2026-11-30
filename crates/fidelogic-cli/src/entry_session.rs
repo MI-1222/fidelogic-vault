@@ -30,7 +30,8 @@ const PASSWORD_PROMPT: &str = "マスターパスワード: ";
 /// # Errors
 ///
 /// - Vault が無い場合は [`CliError::VaultNotFound`]。
-/// - 解析できない場合は [`CliError::AuthenticationFailed`]。
+/// - フォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`]、
+///   その他の理由で解析できない場合は [`CliError::AuthenticationFailed`]。
 /// - ロックの取得と読み込みの失敗は、対応する [`CliError`]。
 pub(crate) fn load_locked(path: VaultPath) -> Result<(VaultLock, LoadedVault), CliError> {
     let lock = VaultLock::try_acquire(path)?;
@@ -99,7 +100,7 @@ impl EntryKey {
     /// - 復号したエントリをクレデンシャルとして解釈できない場合は [`CliError::MalformedEntry`]。
     pub(crate) fn credentials(&self, loaded: &LoadedVault) -> Result<Vec<Credential>, CliError> {
         let cipher = self.cipher(loaded)?;
-        open_entries(&cipher, loaded.header(), loaded.records())
+        open_entries(&cipher, loaded.vault())
             .map_err(CliError::from_unlock_error)?
             .into_iter()
             .map(|entry| Credential::decode_opened(&entry).map_err(|_| CliError::MalformedEntry))

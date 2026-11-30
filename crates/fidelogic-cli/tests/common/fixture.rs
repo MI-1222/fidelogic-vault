@@ -8,14 +8,12 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use fidelogic_cli::init::build_new_vault;
 use fidelogic_cli::recovery_code::RecoveryCode;
-use fidelogic_cli::rekey::{new_password_slot, new_recovery_slot};
 use fidelogic_cli::sys::random::fill_random;
 use fidelogic_core::{
     Argon2Params, CipherSuiteId, DEK_LEN, EntrySource, KekSlotEntry, SecretBytes, TlvRecord, Vault,
-    VaultCipher, VaultEngine, open_entries, seal_entries, serialize, unwrap_dek_slot0_for_header,
-    wrap_dek_slot1_for_header,
+    VaultCipher, VaultEngine, create_vault, new_password_slot, new_recovery_slot, open_entries,
+    seal_vault, serialize, unwrap_dek_slot0_for_header, wrap_dek_slot1_for_header,
 };
 
 use super::{PASSWORD, TestResult, read_vault};
@@ -35,8 +33,34 @@ pub const PRF_SECRET: [u8; 32] = [0x5a; 32];
 /// 解釈できないスロットの識別子。
 pub const UNKNOWN_SLOT_ID: u8 = 7;
 
-/// 解釈できないレコードのタグ。
-pub const UNKNOWN_TAG: u8 = 0x7e;
+/// 解釈できない種別のスロット。ラップ済み DEK は `fill` で埋める。
+pub fn unknown_slot(slot_id: u8, fill: u8) -> Result<KekSlotEntry, Box<dyn Error>> {
+    Ok(KekSlotEntry::new(slot_id, 9, vec![fill; 40]).map_err(|error| format!("{error}"))?)
+}
+
+/// テスト用の Vault が持つ、解釈できないレコード列。保存の前後で、内容と順序を比べる。
+pub fn unknown_records() -> Result<[TlvRecord; 2], Box<dyn Error>> {
+    let record = |tag, body: &[u8]| {
+        TlvRecord::new_unknown(tag, body.to_vec()).map_err(|error| format!("{error}"))
+    };
+    // 2 件目は、本体が空で、上位ビットが立つタグである。
+    Ok([record(0x7e, b"future record")?, record(0x80, b"")?])
+}
+
+/// 未知のレコードが、[`unknown_records`] の内容と順序のまま、末尾にだけあること。
+pub fn assert_unknown_records_kept(vault: &Vault) -> TestResult {
+    let expected = unknown_records()?;
+    let count = vault
+        .records
+        .iter()
+        .filter(|record| matches!(record, TlvRecord::Unknown { .. }))
+        .count();
+    assert!(
+        count == expected.len() && vault.records.ends_with(&expected),
+        "未知のレコードの内容と順序の保持の確認に失敗。"
+    );
+    Ok(())
+}
 
 /// 作成する Vault の世代。
 pub const FIXTURE_EPOCH: u64 = 1;
@@ -59,9 +83,9 @@ pub fn write_fixture_with_suite(
     suite: CipherSuiteId,
 ) -> Result<Vault, Box<dyn Error>> {
     let code = RecoveryCode::parse(OLD_CODE.as_bytes())?;
-    let contents = build_new_vault(
+    let contents = create_vault(
         PASSWORD.as_bytes(),
-        &code,
+        code.as_bytes(),
         &Argon2Params::fast_test(),
         fill_random,
     )
@@ -84,7 +108,7 @@ pub fn write_fixture_with_suite(
             &mut source,
         )
         .map_err(|error| format!("{error}"))?,
-        new_recovery_slot(&dek, &vault.header, &code, &mut source)
+        new_recovery_slot(&dek, &vault.header, code.as_bytes(), &mut source)
             .map_err(|error| format!("{error}"))?,
     ];
 
@@ -93,10 +117,7 @@ pub fn write_fixture_with_suite(
             .map_err(|error| format!("{error}"))?;
         vault.slots.insert(1, slot);
     }
-    vault.slots.push(
-        KekSlotEntry::new(UNKNOWN_SLOT_ID, 9, vec![0xC3; 40])
-            .map_err(|error| format!("{error}"))?,
-    );
+    vault.slots.push(unknown_slot(UNKNOWN_SLOT_ID, 0xC3)?);
 
     let entries = entries();
     let sources: Vec<EntrySource<'_>> = entries
@@ -107,12 +128,15 @@ pub fn write_fixture_with_suite(
         })
         .collect();
     let cipher = VaultCipher::new(suite, dek.as_bytes());
-    vault.records = seal_entries(&cipher, &vault.header, &sources, fill_random)
-        .map_err(|error| format!("{error}"))?;
-    vault.records.push(
-        TlvRecord::new_unknown(UNKNOWN_TAG, b"future record".to_vec())
-            .map_err(|error| format!("{error}"))?,
-    );
+    let vault = seal_vault(
+        &cipher,
+        vault.header,
+        vault.slots,
+        &unknown_records()?,
+        &sources,
+        fill_random,
+    )
+    .map_err(|error| format!("{error}"))?;
     write_vault(path, &vault)?;
     Ok(vault)
 }
@@ -174,21 +198,14 @@ pub fn assert_updated(path: &Path, dek: &[u8; DEK_LEN]) -> Result<Vault, Box<dyn
     let suite =
         CipherSuiteId::from_u8(vault.header.suite_id).map_err(|error| format!("{error}"))?;
     let cipher = VaultCipher::new(suite, dek);
-    let opened = open_entries(&cipher, &vault.header, &vault.records)
+    let opened = open_entries(&cipher, &vault)
         .map_err(|error| format!("更新後のエントリの復号に失敗: {error}"))?;
     let opened: Vec<([u8; 16], Vec<u8>)> = opened
         .iter()
         .map(|entry| (entry.entry_id, entry.data.as_slice().to_vec()))
         .collect();
     assert!(opened == entries(), "更新後のエントリの内容の確認に失敗。");
-    assert!(
-        matches!(
-            vault.records.last(),
-            Some(TlvRecord::Unknown { tag: UNKNOWN_TAG, raw_bytes })
-                if raw_bytes.as_slice() == b"future record"
-        ),
-        "未知のレコードの保持の確認に失敗。"
-    );
+    assert_unknown_records_kept(&vault)?;
     assert_eq!(
         fs::symlink_metadata(path)?.permissions().mode() & 0o7777,
         0o600

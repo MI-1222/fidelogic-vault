@@ -1,5 +1,6 @@
 # Fidelogic Rocq 形式検証証明 (Alectryon) ドキュメント生成用コンテナ。
-FROM rocq/rocq-prover:latest
+# 証明のHTMLに使うRocqの版。版を上げる場合は `Dockerfile.proofs` と同じ指定にすること。
+FROM rocq/rocq-prover:9.3.0@sha256:97a68f230e785726c3bab4ba17e1d416fdd630de4af4548eb49b08712f29af93
 
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -16,11 +17,18 @@ WORKDIR /workspace
 ENV PATH="/home/rocq/.local/bin:${PATH}"
 
 # Rocq >= 9 対応 Alectryon バックエンド (VsRocq) の導入。
-RUN opam update && opam install -y vsrocq-language-server || true
+# `opam update` はしない。依存の版を、ベースのイメージに含まれるパッケージの一覧で定める。
+RUN opam install -y vsrocq-language-server.2.5.1 || true
 
-# Alectryon 公式最新版の導入。
+# Alectryonと、その依存の導入。依存は版とSHA-256を固定し、本体はコミットを指定する。
+# 本体のビルドが固定外のパッケージを取得しないように、ビルドの分離を使わない。
+COPY scripts/alectryon-requirements.txt /tmp/alectryon-requirements.txt
 RUN python3 -m pip install --no-cache-dir --break-system-packages \
-    git+https://github.com/cpitclaudel/alectryon.git
+        --require-hashes --only-binary=:all: -r /tmp/alectryon-requirements.txt \
+    && python3 -m pip install --no-cache-dir --break-system-packages \
+        --no-deps --no-build-isolation \
+        git+https://github.com/cpitclaudel/alectryon.git@a6f19454a4a8756c51c6c4413544ad09d188e006 \
+    && python3 -m pip check
 
 COPY --chown=rocq:rocq . /workspace
 

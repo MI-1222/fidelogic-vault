@@ -4,6 +4,12 @@
 # mac
 .DS_Store
 
+# node
+node_modules/
+/packages/*/dist/
+# パッケージの組み立てが、リポジトリの直下から複製する。
+/packages/*/LICENSE
+
 # distribution
 /dist
 /public

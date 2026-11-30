@@ -1,0 +1,10 @@
+{
+  // テストの型検査。テストは Node.js で実行する。
+  // `test/` に置き、エディタの TS サーバーがテストのファイルにこの設定を自動で適用するようにする。
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"]
+  },
+  "include": ["../src", "../scripts", "."],
+  "exclude": []
+}

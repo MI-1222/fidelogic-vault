@@ -20,6 +20,7 @@ on:
       - "scripts/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "_RocqProject"
       - "Dockerfile.docs"
       - ".github/pages/**"
@@ -33,6 +34,7 @@ on:
       - "scripts/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "_RocqProject"
       - "Dockerfile.docs"
       - ".github/pages/**"
@@ -48,22 +50,31 @@ concurrency:
   group: pages
   cancel-in-progress: false
 
+# CIでは差分の再利用が効きにくいインクリメンタルビルドを無効にし、Cargoの出力に色を付ける。
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
 jobs:
   build:
     name: Build Documentation
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # ------------------------------------------------------------------------
       # 1. Rust API ドキュメント (Rustdoc) の生成
       # ------------------------------------------------------------------------
+      # 版、コンポーネント、ターゲットは `rust-toolchain.toml` の指定に従う。
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        run: |
+          rustup set profile minimal
+          rustup toolchain install --no-self-update
+          rustc --version --verbose
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build Rustdoc
         run: |
@@ -94,11 +105,11 @@ jobs:
       # ------------------------------------------------------------------------
       - name: Setup Pages
         if: github.event_name != 'pull_request'
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Upload Pages Artifact
         if: github.event_name != 'pull_request'
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: "./public"
 
@@ -109,8 +120,8 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

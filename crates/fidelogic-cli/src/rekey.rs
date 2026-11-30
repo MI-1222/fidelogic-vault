@@ -1,7 +1,8 @@
-//! # スロットの作成と鍵の更新 (`rekey`)
+//! # 鍵の更新 (`rekey`)
 //!
-//! Vault の KEK スロットを作り、鍵の更新後のスロットの一覧と暗号器を組み立てる。
-//! `init`、`recover`、`rotate-key` が使う。このモジュールは OS に依存せず、ファイルと端末を扱わない。
+//! 鍵の更新後の KEK スロットの一覧と暗号器を組み立てる。
+//! 個々のスロットはコアの `fidelogic_core::new_password_slot` と `fidelogic_core::new_recovery_slot` で作る。
+//! `recover` と `rotate-key` が使う。このモジュールは OS に依存せず、ファイルと端末を扱わない。
 //! 乱数源と鍵導出パラメータは呼び出し側が渡す。
 //!
 //! ## 更新の種類
@@ -24,9 +25,8 @@
 //! 前方互換のために内容を解釈せずに保持するためで、そのスロットでは更新後の内容を復号できない。
 
 use fidelogic_core::{
-    Argon2Params, CipherSuiteId, DEK_LEN, KekSlotEntry, SLOT_ID_PRF, SLOT0_NONCE_LEN,
-    SLOT0_SALT_LEN, SLOT2_NONCE_LEN, SLOT2_SALT_LEN, SecretBytes, SystemError, VaultCipher,
-    VaultError, VaultHeader, wrap_dek_slot0_for_header, wrap_dek_slot2_for_header,
+    Argon2Params, CipherSuiteId, DEK_LEN, KekSlotEntry, SLOT_ID_PRF, SecretBytes, SystemError,
+    VaultCipher, VaultError, VaultHeader, new_password_slot, new_recovery_slot,
 };
 
 use crate::recovery_code::RecoveryCode;
@@ -58,63 +58,6 @@ pub struct UpdatedKeys {
 #[must_use]
 pub fn has_prf_slot(slots: &[KekSlotEntry]) -> bool {
     slots.iter().any(|slot| slot.slot_id() == SLOT_ID_PRF)
-}
-
-/// DEK をマスターパスワードで包んだ、新しい Slot 0 を作る。
-///
-/// # Args
-///
-/// - `password`: 正準化済みのパスワード ([`crate::password::canonicalize_password`])。
-/// - `fill_random`: ソルト、ノンスの順に乱数を読む。
-///
-/// # Errors
-///
-/// - 乱数源が失敗した場合は [`VaultError::System`]。
-/// - 鍵導出または暗号化に失敗した場合は、対応する [`VaultError`]。
-pub fn new_password_slot<R>(
-    dek: &SecretBytes<DEK_LEN>,
-    header: &VaultHeader,
-    password: &[u8],
-    params: &Argon2Params,
-    fill_random: &mut R,
-) -> Result<KekSlotEntry, VaultError>
-where
-    R: FnMut(&mut [u8]) -> Result<(), SystemError>,
-{
-    // ソルトとノンスは秘密ではない。
-    let mut salt = [0u8; SLOT0_SALT_LEN];
-    let mut nonce = [0u8; SLOT0_NONCE_LEN];
-    fill_random(&mut salt)?;
-    fill_random(&mut nonce)?;
-    wrap_dek_slot0_for_header(dek, password, &salt, &nonce, params, header)
-}
-
-/// DEK をリカバリーコードで包んだ、新しい Slot 2 を作る。
-///
-/// # Args
-///
-/// - `fill_random`: ソルト、ノンスの順に乱数を読む。
-///
-/// # Errors
-///
-/// [`new_password_slot`] と同じ。
-pub fn new_recovery_slot<R>(
-    dek: &SecretBytes<DEK_LEN>,
-    header: &VaultHeader,
-    recovery_code: &RecoveryCode,
-    fill_random: &mut R,
-) -> Result<KekSlotEntry, VaultError>
-where
-    R: FnMut(&mut [u8]) -> Result<(), SystemError>,
-{
-    // ソルトとノンスは秘密ではない。
-    let mut salt = [0u8; SLOT2_SALT_LEN];
-    let mut nonce = [0u8; SLOT2_NONCE_LEN];
-    fill_random(&mut salt)?;
-    fill_random(&mut nonce)?;
-    // 正準化を伴う `wrap_dek_slot2_code_for_header` は、コードを `mlock` しないヒープに複写するため使わない。
-    // 正準形はコアの正準化で変化しないため、正準化を伴わない関数に渡しても同じ結果になる。
-    wrap_dek_slot2_for_header(dek, recovery_code.as_bytes(), &salt, &nonce, header)
 }
 
 /// 鍵の更新後のスロットの一覧と暗号器を作る。扱いはモジュール doc の表のとおりである。
@@ -165,7 +108,8 @@ where
     let password_slot = new_password_slot(dek, header, password, params, &mut fill_random)?;
     replace_slot(&mut updated, password_slot);
     if let Some(recovery_code) = recovery_code {
-        let recovery_slot = new_recovery_slot(dek, header, recovery_code, &mut fill_random)?;
+        let recovery_slot =
+            new_recovery_slot(dek, header, recovery_code.as_bytes(), &mut fill_random)?;
         replace_slot(&mut updated, recovery_slot);
     }
     Ok(UpdatedKeys {
@@ -192,7 +136,7 @@ mod tests {
 
     use fidelogic_core::{
         Argon2Params, Argon2idSlotPayload, CipherSuiteId, DEK_LEN, EntrySource, KekSlotEntry,
-        SecretBytes, SystemError, VaultCipher, VaultError, VaultHeader, open_entries, seal_entries,
+        SecretBytes, SystemError, VaultCipher, VaultError, VaultHeader, open_entries, seal_vault,
         unwrap_dek_slot0_for_header, unwrap_dek_slot2_for_header,
     };
 
@@ -271,13 +215,20 @@ mod tests {
             entry_id: [1; 16],
             data: b"data",
         };
-        let records = seal_entries(cipher, &header(), &[entry], |nonce: &mut [u8]| {
-            nonce.fill(0x42);
-            Ok(())
-        })
+        let vault = seal_vault(
+            cipher,
+            header(),
+            Vec::new(),
+            &[],
+            &[entry],
+            |nonce: &mut [u8]| {
+                nonce.fill(0x42);
+                Ok(())
+            },
+        )
         .map_err(|error| format!("{error}"))?;
         let expected = VaultCipher::new(CipherSuiteId::XChaCha20Poly1305, dek);
-        let opened = open_entries(&expected, &header(), &records)
+        let opened = open_entries(&expected, &vault)
             .map_err(|error| format!("暗号器の鍵の確認に失敗: {error}"))?;
         assert_eq!(opened.len(), 1);
         Ok(())

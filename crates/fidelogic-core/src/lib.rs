@@ -5,8 +5,8 @@
 //!
 //! ## Architecture
 //!
-//! 本クレートは、厳格なメモリ隔離 (ゼロ消去・ページロック)、定数時間比較によるサイドチャネル攻撃耐性、
-//! ならびに形式検証 (Rocq) に裏打ちされたエンベロープ状態機械を基盤とする。
+//! 本クレートは、メモリの保護 (ゼロ消去・ページロック)、定数時間の比較、
+//! ならびに形式検証 (Rocq) でモデル化したエンベロープ状態機械を基盤とする。
 //! アプリケーションの要件およびリソース制約に応じて、フィーチャーフラグによる二重プロファイル構成を提供する。
 //!
 //! - **profile-lite**: エッジ環境およびブラウザ初期認証向けの極小バイナリプロファイル。
@@ -18,12 +18,15 @@
 //!
 //! ## Security
 //!
-//! - **確定的なメモリ消去**: 機密データ構造体 ([`SecretBytes`], [`SecretVec`]) は、ドロップ時および
-//!   エラー発生時に `volatile` 書き込みとコンパイラフェンスを用いて確実にゼロクリアされる。
-//! - **サイドチャネル攻撃防御**: 鍵比較や認証タグ検証は、ビット論理演算に基づく定数時間演算関数群
-//!   ([`ct_eq_bytes`], [`ct_eq_32`] 等) により分岐を排除して実行される。
-//! - **形式仕様との対応**: エンベロープ暗号化状態機械 (`VaultEngine`) の安全性不変条件 (`SafeState`)
-//!   および鍵非干渉性 (`NonInterference`) は、Rocq による厳密な機械検証仕様に整合する。
+//! 確認の方法は性質ごとに異なる。範囲と限界は、リポジトリの `docs/assurance-scope.md` にまとめる。
+//!
+//! - **メモリ消去**: 秘密を持つ型 ([`SecretBytes`], [`SecretVec`]) は、破棄の際に内容をゼロ消去する。
+//!   依存クレートの内部やコンパイラが作る複製の消去は、対象に含まない。
+//! - **サイドチャネル対策**: 鍵や認証タグの比較には、`subtle` クレートや [`ct_eq_32`] など、
+//!   内容に依存する分岐を避ける演算を使う。
+//!   Wasm では一部の経路を最適化後のバイトコードで検査するが、実行時間は保証しない。
+//! - **形式仕様との対応**: 状態機械 (`EnvelopeFsm.v`) と非干渉性 (`NonInterference.v`) の定理は、
+//!   手書きのモデルについての事実である。実装との対応はテストで確かめる。
 
 #![no_std]
 
@@ -56,10 +59,17 @@ pub mod envelope;
 pub mod error;
 #[cfg(feature = "profile-vault")]
 pub mod kdf;
+pub mod nfc;
 pub mod precis;
+#[cfg(feature = "profile-vault")]
+pub mod recovery_code;
 #[cfg(feature = "profile-vault")]
 pub mod slots;
 pub mod tlv;
+#[cfg(feature = "profile-vault")]
+pub mod vault_create;
+#[cfg(feature = "profile-vault")]
+pub mod vault_load;
 pub mod zeroize;
 
 #[cfg(feature = "profile-vault")]
@@ -110,10 +120,14 @@ pub use memlock::LockedBuffer;
 ///         }
 ///         state "profile-lite （極小フットプリント）" as Lite {
 ///             precis
+///             nfc
 ///             curve25519
 ///         }
 ///         state "profile-vault （完全機能Vault）" as Vault {
 ///             tlv
+///             vault_load
+///             vault_create
+///             recovery_code
 ///             cipher
 ///             kdf
 ///             entry

@@ -1,0 +1,8 @@
+# ビルドと検査に使う Rust ツールチェーンの固定。
+# コンパイラの更新は Wasm の命令列とサイズを変えうる。版を上げる場合は、サイズゲートと逆アセンブル検査の結果を確認すること。
+# ワークフローはこのファイルを読んで導入する。版を上げる場合は、ルートの `Cargo.toml` の `rust-version` と、
+# `Dockerfile.dist` のベースのイメージも同じ版にそろえること。
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]

@@ -125,7 +125,7 @@ fn test_concurrent_writers_advance_the_epoch_one_by_one() -> TestResult {
     let remaining: Vec<_> = target
         .credentials()?
         .into_iter()
-        .map(|credential| credential.title)
+        .map(|credential| credential.title_str().map(str::to_owned))
         .collect();
     assert_eq!(
         remaining,

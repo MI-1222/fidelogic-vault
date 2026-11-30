@@ -1,10 +1,15 @@
 //! 誤った秘密、未設定のスロット、改ざんが、理由とサブコマンドによらず同じ出力になることを、
 //! 実行ファイルで確かめる統合テスト。
 //!
+//! 改ざんは、エントリのレコードと世代に加えて、KEK スロットと未知のレコードも対象にする。
+//!
 //! 出力の違いは、攻撃者が改ざんの結果やスロットの有無を調べる手掛かり (オラクル) になる。
 //! 比較するのは、終了コード、標準出力、標準エラー出力である。
 //! 画面の入力の案内は比較しない。ファイル形式として解析できない Vault は、秘密を尋ねる前に拒否するためである。
 //! 形式は公開されており、解析できるかどうかは秘密を使わずに調べられる。
+//!
+//! 対応していないフォーマットバージョンの Vault だけは、専用のメッセージと終了コードで拒否する。
+//! バージョンは平文で、秘密を尋ねる前に調べるため、秘密やスロットの有無は出力に現れない。
 
 mod common;
 
@@ -12,21 +17,25 @@ use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
 
 use common::entry_vault::{
-    EntryVault, credential, run_without_terminal, spawn_without_terminal, write_private,
+    EntryVault, credential, reseal, run_without_terminal, spawn_without_terminal, write_private,
 };
-use common::fixture::{OLD_CODE, PRF_SECRET};
+use common::fixture::{
+    OLD_CODE, PRF_SECRET, UNKNOWN_SLOT_ID, dek_by_code, dek_by_password, unknown_records,
+    unknown_slot,
+};
 use common::{Options, PASSWORD, Session, TestResult, text};
 use fidelogic_cli::recovery_code::RecoveryCode;
 use fidelogic_cli::sys::random::fill_random;
 use fidelogic_core::{
-    CipherSuiteId, Credential, SecretVec, TlvRecord, VAULT_HEADER_LEN, Vault, chunk_data_capacity,
-    deserialize, record_serialized_len, serialize, unwrap_dek_slot0_for_header,
-    wrap_dek_slot1_for_header,
+    CipherSuiteId, Credential, KekSlotEntry, SecretVec, TlvRecord, VAULT_HEADER_LEN, Vault,
+    chunk_data_capacity, deserialize, record_serialized_len, serialize,
+    unwrap_dek_slot0_for_header, wrap_dek_slot1_for_header,
 };
 
 const AUTHENTICATION_FAILED_LINE: &str = "fidelogic-cli: Vault の解錠に失敗しました。\n";
 const ROLLBACK_LINE: &str =
     "fidelogic-cli: Vault の世代が以前に読み込んだものより古いため、処理を中止しました。\n";
+const UNSUPPORTED_VERSION_LINE: &str = "fidelogic-cli: この Vault のフォーマットバージョンには対応していないため、処理を中止しました。\n";
 
 const UNLOCKED: &str = "解錠しました。";
 const PASSWORD_PROMPT: &str = "マスターパスワード: ";
@@ -120,6 +129,14 @@ impl Observation {
             stderr: AUTHENTICATION_FAILED_LINE.to_owned(),
         }
     }
+
+    fn unsupported_version() -> Self {
+        Self {
+            status: Some(1),
+            stdout: String::new(),
+            stderr: UNSUPPORTED_VERSION_LINE.to_owned(),
+        }
+    }
 }
 
 /// 改ざんした Vault ファイルの内容。
@@ -139,8 +156,9 @@ struct Target {
 impl Target {
     /// エントリが、1 レコード、複数のレコード、1 レコードの順に並ぶ Vault を作る。
     ///
-    /// レコードの並びは、マニフェスト (位置 0)、`first` (位置 1)、`large`、`last`、未知のレコードになる。
+    /// レコードの並びは、マニフェスト (位置 0)、`first` (位置 1)、`large`、`last`、未知のレコード 2 件になる。
     /// `large` は、位置 2 から `large_records` 件を占める。
+    /// スロットは、Slot 0、Slot 2、解釈できないスロットの順に並ぶ。
     fn new() -> Result<Self, Box<dyn Error>> {
         let mut large = credential(2, "large");
         large.notes = Some(SecretVec::from_slice(
@@ -178,7 +196,10 @@ impl Target {
             3 + large_records,
             "レコードの並びの確認に失敗。"
         );
-        assert_eq!(vault.records.len(), entry_records + 1);
+        assert_eq!(
+            vault.records.len(),
+            entry_records + unknown_records()?.len()
+        );
         Ok(Self {
             files,
             original,
@@ -202,10 +223,46 @@ impl Target {
         let prf_slot =
             wrap_dek_slot1_for_header(&dek, &PRF_SECRET, &[3; 32], &[4; 24], &vault.header)
                 .map_err(|error| format!("{error}"))?;
-        self.rewrite(|vault| vault.slots.insert(1, prf_slot))
+
+        // スロットの一覧はマニフェストで認証するため、追加した一覧で暗号化し直す。
+        let resealed = reseal(vault, |vault| vault.slots.insert(1, prf_slot))?;
+        Ok(serialize(&resealed).map_err(|error| format!("{error}"))?)
     }
 
-    /// チャンクの入れ替え、切り詰め、エントリ単位の削除、世代の改ざんを加えた内容を返す。
+    /// スロット `slot_id` を削除した内容と、書き換えた内容を返す。
+    fn with_tampered_slot(&self, slot_id: u8) -> Result<[Tampered; 2], Box<dyn Error>> {
+        let removed = self.rewrite(|vault| {
+            vault.slots.retain(|slot| slot.slot_id() != slot_id);
+        })?;
+        let mut vault = parse(&self.original)?;
+        let slot = vault
+            .slots
+            .iter_mut()
+            .find(|slot| slot.slot_id() == slot_id)
+            .ok_or("対象のスロットがありません。")?;
+        // 構造は保ち、ラップ済み DEK の末尾 (認証タグ) だけを変える。
+        let mut wrapped = slot.wrapped_dek().to_vec();
+        *wrapped.last_mut().ok_or("ラップ済み DEK がありません。")? ^= 1;
+        *slot = KekSlotEntry::new(slot_id, slot.kdf_kind(), wrapped)
+            .map_err(|error| format!("{error}"))?;
+        let rewritten = serialize(&vault).map_err(|error| format!("{error}"))?;
+        assert!(removed != self.original && rewritten != self.original);
+        Ok([
+            Tampered {
+                name: "スロットの削除",
+                contents: removed,
+            },
+            Tampered {
+                name: "スロットの書き換え",
+                contents: rewritten,
+            },
+        ])
+    }
+
+    /// チャンクの入れ替え、切り詰め、エントリ単位の削除、世代の改ざんと、
+    /// 未知のレコードとスロットの改ざんを加えた内容を返す。
+    ///
+    /// スロットの改ざんは、Slot 0 と Slot 2 を変えない。
     fn tampered(&self) -> Result<Vec<Tampered>, Box<dyn Error>> {
         let large_first = 2;
         let large_last = 1 + self.large_records;
@@ -294,6 +351,98 @@ impl Target {
         ] {
             add(name, self.rewrite(|vault| vault.header.epoch_id = epoch)?);
         }
+
+        // 未知のレコードは、末尾の 2 件である。
+        let first_unknown = last + 1;
+        let second_unknown = first_unknown + 1;
+        add(
+            "未知のレコードの削除",
+            self.rewrite(|vault| {
+                vault.records.remove(first_unknown);
+            })?,
+        );
+        add(
+            "全未知レコードの削除",
+            self.rewrite(|vault| vault.records.truncate(first_unknown))?,
+        );
+        add(
+            "未知のレコードの追加",
+            self.rewrite(|vault| {
+                vault.records.push(TlvRecord::Unknown {
+                    tag: 0x81,
+                    raw_bytes: b"injected".to_vec(),
+                });
+            })?,
+        );
+        add(
+            "未知のレコードの複製",
+            self.rewrite(|vault| {
+                let copies = vault.records.get(first_unknown).cloned();
+                vault.records.extend(copies);
+            })?,
+        );
+        add(
+            "未知のレコードの並べ替え",
+            self.rewrite(|vault| vault.records.swap(first_unknown, second_unknown))?,
+        );
+        add(
+            "未知のレコードのタグの書き換え",
+            self.rewrite(|vault| {
+                if let Some(TlvRecord::Unknown { tag, .. }) = vault.records.get_mut(first_unknown) {
+                    *tag ^= 1;
+                }
+            })?,
+        );
+        add(
+            "未知のレコードの本体の書き換え",
+            self.rewrite(|vault| {
+                if let Some(TlvRecord::Unknown { raw_bytes, .. }) =
+                    vault.records.get_mut(first_unknown)
+                    && let Some(byte) = raw_bytes.first_mut()
+                {
+                    *byte ^= 1;
+                }
+            })?,
+        );
+        for (name, position) in [
+            ("未知のレコードの先頭への移動", 0),
+            ("未知のレコードのエントリの間への移動", large_first),
+        ] {
+            add(
+                name,
+                self.rewrite(|vault| {
+                    let moved = vault.records.remove(first_unknown);
+                    vault.records.insert(position, moved);
+                })?,
+            );
+        }
+
+        let added_slot = unknown_slot(UNKNOWN_SLOT_ID + 1, 0x5A)?;
+        let replaced_slot = unknown_slot(UNKNOWN_SLOT_ID, 0x3C)?;
+        add(
+            "解釈できないスロットの削除",
+            self.rewrite(|vault| {
+                vault.slots.retain(|slot| slot.slot_id() != UNKNOWN_SLOT_ID);
+            })?,
+        );
+        add(
+            "解釈できないスロットの追加",
+            self.rewrite(|vault| vault.slots.push(added_slot))?,
+        );
+        add(
+            "解釈できないスロットの書き換え",
+            self.rewrite(|vault| {
+                for slot in &mut vault.slots {
+                    if slot.slot_id() == UNKNOWN_SLOT_ID {
+                        *slot = replaced_slot.clone();
+                    }
+                }
+            })?,
+        );
+        add(
+            "スロットの並べ替え",
+            self.rewrite(|vault| vault.slots.swap(0, 1))?,
+        );
 
         for case in &cases {
             assert!(
@@ -636,10 +785,53 @@ fn test_wrong_secrets_and_missing_slots_fail_like_tampering() -> TestResult {
     Ok(())
 }
 
+/// 解錠に使わないスロットの改ざんは、使うスロットで DEK を取り出せても、認証の失敗になること。
+///
+/// パスワードの経路は Slot 2 を、リカバリーコードの経路は Slot 0 を使わない。
+/// 対話モードは解錠をやり直さないため、解錠に使った Slot 0 の改ざんも、同じ検査で拒否する。
+#[test]
+fn test_tampered_unused_slot_fails_alike() -> TestResult {
+    let target = Target::new()?;
+    let password = target.files.password_file_text()?;
+    for case in target.with_tampered_slot(2)? {
+        assert!(
+            dek_by_password(&parse(&case.contents)?, PASSWORD).is_some(),
+            "Slot 2 の{}: パスワードで DEK を取り出せることの確認に失敗。",
+            case.name
+        );
+        target.assert_password_commands_fail(case.name, &case.contents, password, PASSWORD)?;
+    }
+    for case in target.with_tampered_slot(0)? {
+        assert!(
+            dek_by_code(&parse(&case.contents)?, OLD_CODE).is_some(),
+            "Slot 0 の{}: リカバリーコードで DEK を取り出せることの確認に失敗。",
+            case.name
+        );
+        target.assert_recover_fails(case.name, &case.contents, OLD_CODE)?;
+    }
+    for slot_id in [0, 2] {
+        for case in target.with_tampered_slot(slot_id)? {
+            for command in SESSION_COMMANDS {
+                target.write(&target.original)?;
+                let observed = observe_session(&target, password, &case.contents, command)?;
+                assert_eq!(
+                    observed,
+                    Observation::authentication_failure(),
+                    "Slot {slot_id} の{}: 対話モードの {command} の出力の確認に失敗。",
+                    case.name
+                );
+                target.assert_untouched(case.name, &case.contents)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// WebAuthn PRF のスロットがあることは、認証に成功するまで出力に現れないこと。
 ///
 /// 非対話の `rotate-key --full-dek` は、`--drop-prf-slot` の指定が無ければ中止する。
 /// この中止は解錠の後で、誤ったパスワードと改ざんでは認証の失敗になる。
+/// PRF のスロットを削除しても中止は回避できず、認証の失敗になる。
 /// 端末からパスワードを入力する場合の同意の案内は、`rotate-key` の統合テストが確かめる。
 #[test]
 fn test_prf_slot_is_not_revealed_before_authentication() -> TestResult {
@@ -668,7 +860,8 @@ fn test_prf_slot_is_not_revealed_before_authentication() -> TestResult {
     );
     target.assert_untouched("誤ったパスワード", &target.original)?;
 
-    for case in target.tampered()? {
+    let prf_cases = target.with_tampered_slot(1)?;
+    for case in prf_cases.into_iter().chain(target.tampered()?) {
         target.write(&case.contents)?;
         assert_eq!(
             target.with_terminal(&command, password)?,
@@ -707,6 +900,126 @@ fn test_tampering_during_a_session_ends_it_alike() -> TestResult {
             );
             target.assert_untouched(case.name, &case.contents)?;
         }
+    }
+    Ok(())
+}
+
+/// 対応していないバージョンの Vault は、全サブコマンドが秘密を読む前に、同じ出力で中止すること。
+///
+/// 存在しないパスワードファイルを指定し、読み込みの失敗より先に中止することで、順序を確かめる。
+#[test]
+fn test_unsupported_version_is_rejected_before_reading_secrets() -> TestResult {
+    let target = Target::new()?;
+    let missing = target.files.directory.path("missing");
+    let missing = text(&missing)?;
+    let contents = target.rewrite(|vault| vault.header.version = 2)?;
+    target.write(&contents)?;
+    let expected = Observation::unsupported_version();
+
+    for (command, _) in WITHOUT_TERMINAL {
+        let observed = target.without_terminal(command, missing)?;
+        assert_eq!(observed, expected, "{command:?} の出力の確認に失敗。");
+    }
+    for (command, _) in WITH_TERMINAL {
+        let observed = target.with_terminal(command, missing)?;
+        assert_eq!(observed, expected, "{command:?} の出力の確認に失敗。");
+    }
+    let typed = WITH_TYPED_PASSWORD
+        .iter()
+        .map(|(command, _)| *command)
+        .chain([&["recover"][..]]);
+    for command in typed {
+        let outcome = target.spawn_interactive(command)?.finish()?;
+        for prompt in [
+            PASSWORD_PROMPT,
+            CODE_PROMPT,
+            NEW_PASSWORD_PROMPT,
+            USERNAME_PROMPT,
+            CONSENT_PROMPT,
+        ] {
+            assert!(
+                !outcome.screen.contains(prompt),
+                "{command:?} が入力を求めないことの確認に失敗: {}",
+                outcome.screen
+            );
+        }
+        let observed = Observation {
+            status: Some(outcome.status),
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        };
+        assert_eq!(
+            observed, expected,
+            "端末から入力する {command:?} の出力の確認に失敗。"
+        );
+    }
+    target.assert_untouched("バージョン 2", &contents)
+}
+
+/// 1 以外のバージョンは、値によらず同じ出力で中止すること。
+#[test]
+fn test_every_other_version_is_reported_alike() -> TestResult {
+    let target = Target::new()?;
+    let password = target.files.password_file_text()?;
+    for version in [0, 2, u8::MAX] {
+        let contents = target.rewrite(|vault| vault.header.version = version)?;
+        target.write(&contents)?;
+        assert_eq!(
+            target.without_terminal(&["list"], password)?,
+            Observation::unsupported_version(),
+            "バージョン {version} の出力の確認に失敗。"
+        );
+    }
+    Ok(())
+}
+
+/// 対応していないバージョンの Vault は、本体を解析できない場合も、同じ出力で中止すること。
+#[test]
+fn test_unsupported_version_is_reported_before_parsing_the_body() -> TestResult {
+    let target = Target::new()?;
+    let password = target.files.password_file_text()?;
+    let versioned = target.rewrite(|vault| vault.header.version = 2)?;
+    let (header, body) = versioned
+        .split_at_checked(VAULT_HEADER_LEN)
+        .ok_or("ヘッダーがありません。")?;
+    let (_, truncated) = body.split_last().ok_or("本体がありません。")?;
+    let cases = [
+        ("本体が無い", header.to_vec()),
+        ("本体の構造が異なる", [header, &[0xFF; 32]].concat()),
+        ("本体が途中で切れている", [header, truncated].concat()),
+        ("末尾に余分なバイトがある", [header, body, &[0]].concat()),
+    ];
+    for (name, contents) in cases {
+        assert!(
+            parse(&contents).is_err(),
+            "{name}場合に解析できないことの確認に失敗。"
+        );
+        target.write(&contents)?;
+        assert_eq!(
+            target.without_terminal(&["list"], password)?,
+            Observation::unsupported_version(),
+            "{name}場合の出力の確認に失敗。"
+        );
+        target.assert_untouched(name, &contents)?;
+    }
+    Ok(())
+}
+
+/// 対話モードで解錠した後に、対応していないバージョンへ置き換わった場合は、中止すること。
+#[test]
+fn test_unsupported_version_during_a_session_ends_it() -> TestResult {
+    let target = Target::new()?;
+    let password = target.files.password_file_text()?;
+    let contents = target.rewrite(|vault| vault.header.version = 2)?;
+    for command in SESSION_COMMANDS {
+        target.write(&target.original)?;
+        let observed = observe_session(&target, password, &contents, command)?;
+        assert_eq!(
+            observed,
+            Observation::unsupported_version(),
+            "{command} の出力の確認に失敗。"
+        );
+        target.assert_untouched(command, &contents)?;
     }
     Ok(())
 }

@@ -3,12 +3,26 @@
 //! 形式仕様 `proofs/Theories/PrecisProfile.v` に対応し、
 //! 禁止コードポイント判定、純粋関数型 Case Folding、正準合成 (NFC)、
 //! `UsernameCaseMapped` および `OpaqueString` プロファイル正準化を提供する。
+//!
+//! ## Normalization
+//!
+//! 正規化の範囲は、プロファイルによって異なる。
+//!
+//! - `UsernameCaseMapped`: `PrecisProfile.v` のモデルと同じ有界な合成 ([`PrecisNfcIter`]) を使う。
+//!   合成する組は [`compose_pair`] に定義した組に限られる。
+//! - `OpaqueString`: [`crate::nfc`] の完全な NFC (Unicode 18.0.0) を使う。
+//!   合成済みの文字で入力した場合と、分解された文字で入力した場合は、同じ結果になる。
+//!
+//! `OpaqueString` の結果がモデル (`precis_opaque_string`) と一致するのは、入力がモデルの合成の範囲に収まる場合である。
+//! その範囲を超える入力では、モデルの定理は Rust の実装を裏付けない。
 
 #[cfg(feature = "alloc")]
 use alloc::{string::String, vec::Vec};
 
 #[cfg(feature = "alloc")]
 use crate::error::PrecisError;
+#[cfg(feature = "alloc")]
+use crate::nfc;
 #[cfg(feature = "alloc")]
 use crate::zeroize::{SecretVec, volatile_zeroize};
 #[cfg(feature = "alloc")]
@@ -358,7 +372,9 @@ pub const fn compose_pair(c1: u32, c2: u32) -> Option<u32> {
     }
 }
 
-/// PRECIS 用の Unicode 正準合成 (NFC) を適用するイテレータアダプタ。
+/// `PrecisProfile.v` のモデルと同じ有界な正準合成を適用するイテレータアダプタ。
+///
+/// `UsernameCaseMapped` の正規化に使う。完全な NFC ではない ([`crate::nfc`] を参照)。
 ///
 /// コードポイント列のイテレータをラップし、最大 3 要素のスライド窓 (`queue: [u32; 3]`) を用いて
 /// [`compose_pair`] に基づくハングル `L + V + T` および Latin 基底 + ダイアクリティカルマークの合成を行う。
@@ -466,9 +482,9 @@ where
     }
 }
 
-/// コードポイント列に対して Unicode 正準合成 (NFC) を適用する。
+/// コードポイント列に対して、`PrecisProfile.v` のモデルと同じ有界な正準合成を適用する。
 ///
-/// `PrecisProfile.v` (`precis_nfc_normalize`) に一致する。
+/// `PrecisProfile.v` (`precis_nfc_normalize`) に一致する。完全な NFC は [`crate::nfc::to_nfc`] である。
 /// 対象となる合成ペアは [`compose_pair`] 定義分に限定され、
 /// 連続する結合文字の正準結合クラス (CCC) 順による並べ替えや NFD 再分解は、
 /// 有界モデルの対象外であり未実装である。
@@ -480,44 +496,62 @@ pub fn precis_nfc_normalize(cps: &[u32]) -> Vec<u32> {
     core::mem::take(&mut *out)
 }
 
-/// UTF-8 文字列に対して PRECIS プロファイル正準化を適用し、中間ヒープアロケーションなしで [`Zeroizing<String>`] を生成する。
+/// `&str` の入力から作る NFC の作業領域の最初の容量を返す。
+///
+/// 1 文字の完全な正準分解は、その文字の UTF-8 のバイト数の 1.5 倍を超えない (Unicode 18.0.0 で確認)。
+/// この容量があれば、作業領域の再割り当ては起きない。
 #[cfg(feature = "alloc")]
-fn enforce_str_to_string(
+const fn nfc_work_capacity(input_len: usize) -> usize {
+    input_len.saturating_add(input_len / 2)
+}
+
+/// コードポイント列を UTF-8 にしたときのバイト数を返す。スカラー値でない値は数えない。
+#[cfg(feature = "alloc")]
+fn utf8_len(cps: &[u32]) -> usize {
+    cps.iter()
+        .filter_map(|&cp| char::from_u32(cp))
+        .map(char::len_utf8)
+        .sum()
+}
+
+/// 正規化済みのコードポイント列の禁止文字を検査しながら、[`Zeroizing<String>`] に書き込む。
+///
+/// `capacity` は出力の UTF-8 のバイト数以上でなければならない。足りないと、再割り当てで旧領域が残る。
+#[cfg(feature = "alloc")]
+fn collect_string<I>(
     profile: PrecisProfile,
-    input: &str,
-) -> Result<Zeroizing<String>, PrecisError> {
-    if input.is_empty() {
-        return Err(PrecisError::EmptyInput);
-    }
-
-    let mapped = input.chars().map(|ch| profile.map_cp(ch as u32));
-    let nfc = PrecisNfcIter::new(mapped);
-
-    let mut out = Zeroizing::new(String::with_capacity(input.len()));
-    for cp in nfc {
+    cps: I,
+    capacity: usize,
+) -> Result<Zeroizing<String>, PrecisError>
+where
+    I: Iterator<Item = u32>,
+{
+    let mut out = Zeroizing::new(String::with_capacity(capacity));
+    for cp in cps {
         if profile.is_disallowed_cp(cp) {
             return Err(PrecisError::DisallowedCodePoint(cp));
         }
         let ch = char::from_u32(cp).ok_or(PrecisError::DisallowedCodePoint(cp))?;
         out.push(ch);
     }
-
     Ok(out)
 }
 
-/// UTF-8 文字列に対して PRECIS プロファイル正準化を適用し、中間ヒープアロケーションなしで [`SecretVec`] を生成する。
+/// 正規化済みのコードポイント列の禁止文字を検査しながら、[`SecretVec`] に UTF-8 で書き込む。
+///
+/// [`SecretVec`] は拡張のときに旧領域を消去するため、`capacity` は目安でよい。
 #[cfg(feature = "alloc")]
-fn enforce_str_to_secret(profile: PrecisProfile, input: &str) -> Result<SecretVec, PrecisError> {
-    if input.is_empty() {
-        return Err(PrecisError::EmptyInput);
-    }
-
-    let mapped = input.chars().map(|ch| profile.map_cp(ch as u32));
-    let nfc = PrecisNfcIter::new(mapped);
-
-    let mut secret_out = SecretVec::with_capacity(input.len());
+fn collect_secret<I>(
+    profile: PrecisProfile,
+    cps: I,
+    capacity: usize,
+) -> Result<SecretVec, PrecisError>
+where
+    I: Iterator<Item = u32>,
+{
+    let mut secret_out = SecretVec::with_capacity(capacity);
     let mut utf8_buf = [0u8; 4];
-    for cp in nfc {
+    for cp in cps {
         if profile.is_disallowed_cp(cp) {
             secret_out.clear();
             volatile_zeroize(&mut utf8_buf);
@@ -539,7 +573,78 @@ fn enforce_str_to_secret(profile: PrecisProfile, input: &str) -> Result<SecretVe
     Ok(secret_out)
 }
 
-/// コードポイント列に対して PRECIS プロファイル正準化を適用し、中間ヒープアロケーションなしで [`Vec<u32>`] を生成する。
+/// 正規化済みのコードポイント列の禁止文字を検査しながら、[`Vec<u32>`] に書き込む。
+///
+/// `capacity` は出力の要素数以上でなければならない。足りないと、再割り当てで旧領域が残る。
+#[cfg(feature = "alloc")]
+fn collect_cps<I>(profile: PrecisProfile, cps: I, capacity: usize) -> Result<Vec<u32>, PrecisError>
+where
+    I: Iterator<Item = u32>,
+{
+    let mut out = Zeroizing::new(Vec::with_capacity(capacity));
+    for cp in cps {
+        if profile.is_disallowed_cp(cp) {
+            return Err(PrecisError::DisallowedCodePoint(cp));
+        }
+        out.push(cp);
+    }
+    Ok(core::mem::take(&mut *out))
+}
+
+/// UTF-8 文字列に対して PRECIS プロファイル正準化を適用し、[`Zeroizing<String>`] を生成する。
+///
+/// `UsernameCaseMapped` は中間のコードポイント列を確保しない。
+/// `OpaqueString` は完全な NFC のために、消去される作業領域を 1 つ確保する。
+#[cfg(feature = "alloc")]
+fn enforce_str_to_string(
+    profile: PrecisProfile,
+    input: &str,
+) -> Result<Zeroizing<String>, PrecisError> {
+    if input.is_empty() {
+        return Err(PrecisError::EmptyInput);
+    }
+
+    let mapped = input.chars().map(|ch| profile.map_cp(ch as u32));
+    match profile {
+        // 有界な合成は文字列を伸ばさないため、入力のバイト数の容量で足りる。
+        PrecisProfile::UsernameCaseMapped => {
+            collect_string(profile, PrecisNfcIter::new(mapped), input.len())
+        }
+        PrecisProfile::OpaqueString => {
+            let normalized = nfc::normalize_to_buffer(mapped, nfc_work_capacity(input.len()));
+            let cps = normalized.as_slice();
+            collect_string(profile, cps.iter().copied(), utf8_len(cps))
+        }
+    }
+}
+
+/// UTF-8 文字列に対して PRECIS プロファイル正準化を適用し、[`SecretVec`] を生成する。
+///
+/// `UsernameCaseMapped` は中間のコードポイント列を確保しない。
+/// `OpaqueString` は完全な NFC のために、消去される作業領域を 1 つ確保する。
+#[cfg(feature = "alloc")]
+fn enforce_str_to_secret(profile: PrecisProfile, input: &str) -> Result<SecretVec, PrecisError> {
+    if input.is_empty() {
+        return Err(PrecisError::EmptyInput);
+    }
+
+    let mapped = input.chars().map(|ch| profile.map_cp(ch as u32));
+    match profile {
+        PrecisProfile::UsernameCaseMapped => {
+            collect_secret(profile, PrecisNfcIter::new(mapped), input.len())
+        }
+        PrecisProfile::OpaqueString => {
+            let normalized = nfc::normalize_to_buffer(mapped, nfc_work_capacity(input.len()));
+            let cps = normalized.as_slice();
+            collect_secret(profile, cps.iter().copied(), utf8_len(cps))
+        }
+    }
+}
+
+/// コードポイント列に対して PRECIS プロファイル正準化を適用し、[`Vec<u32>`] を生成する。
+///
+/// `UsernameCaseMapped` は中間のコードポイント列を確保しない。
+/// `OpaqueString` は完全な NFC のために、消去される作業領域を 1 つ確保する。
 #[cfg(feature = "alloc")]
 fn enforce_cps_to_vec(profile: PrecisProfile, cps: &[u32]) -> Result<Vec<u32>, PrecisError> {
     if cps.is_empty() {
@@ -547,17 +652,20 @@ fn enforce_cps_to_vec(profile: PrecisProfile, cps: &[u32]) -> Result<Vec<u32>, P
     }
 
     let mapped = cps.iter().copied().map(|cp| profile.map_cp(cp));
-    let nfc = PrecisNfcIter::new(mapped);
-
-    let mut out = Zeroizing::new(Vec::with_capacity(cps.len()));
-    for cp in nfc {
-        if profile.is_disallowed_cp(cp) {
-            return Err(PrecisError::DisallowedCodePoint(cp));
+    match profile {
+        PrecisProfile::UsernameCaseMapped => {
+            collect_cps(profile, PrecisNfcIter::new(mapped), cps.len())
         }
-        out.push(cp);
+        PrecisProfile::OpaqueString => {
+            let normalized = nfc::normalize_to_buffer(mapped, cps.len());
+            let normalized_cps = normalized.as_slice();
+            collect_cps(
+                profile,
+                normalized_cps.iter().copied(),
+                normalized_cps.len(),
+            )
+        }
     }
-
-    Ok(core::mem::take(&mut *out))
 }
 
 /// コードポイント列に対して `UsernameCaseMapped` プロファイル正準化 (RFC 8265 Section 3.3 形式モデル) を適用する。
@@ -616,7 +724,7 @@ pub fn username_case_mapped_secret(input: &str) -> Result<SecretVec, PrecisError
 /// 処理手順を以下に示す。
 /// 1. 空入力を拒絶 ([`PrecisError::EmptyInput`])。
 /// 2. RFC 8265 Section 4.2.2 に従い、Unicode `Zs` カテゴリ文字を ASCII 空白 (`0x0020`) にマッピング (`map_zs_to_space`)。
-/// 3. Case Folding を行わずに Unicode NFC 正規化 (`PrecisNfcIter`) を適用。
+/// 3. Case Folding を行わずに、[`crate::nfc`] の完全な NFC を適用。
 /// 4. `FreeformClass` 禁止コードポイント検査 (`is_opaque_disallowed_cp`) を実施し、
 ///    ASCII 空白 (`0x20`) を許可しつつ制御文字・サロゲート・私用領域・非文字等を
 ///    [`PrecisError::DisallowedCodePoint`] として拒絶する。
@@ -630,6 +738,8 @@ pub fn enforce_opaque_string_cps(cps: &[u32]) -> Result<Vec<u32>, PrecisError> {
 }
 
 /// `PrecisProfile.v` (`precis_opaque_string`) に対応する `Option` 返却ラッパー。
+///
+/// モデルは有界な合成で、この関数は完全な NFC を行う。結果が一致するのは、入力がモデルの合成の範囲に収まる場合である。
 #[cfg(feature = "alloc")]
 #[must_use]
 pub fn precis_opaque_string(cps: &[u32]) -> Option<Vec<u32>> {
@@ -639,8 +749,8 @@ pub fn precis_opaque_string(cps: &[u32]) -> Option<Vec<u32>> {
 /// UTF-8 文字列に対して `OpaqueString` プロファイル正準化 (RFC 8265 Section 4.2) を適用する。
 ///
 /// 大文字・小文字の区別を保持し、非 ASCII 空白 (Unicode `Zs` カテゴリ) を ASCII 空白 (`0x20`) へマッピングしたうえで
-/// Unicode NFC 正規化を適用し、制御文字・サロゲート・私用領域・非文字等の禁止コードポイントを拒絶する。
-/// 中間コードポイント列のヒープアロケーションを行わず、イテレータパイプラインから直接 [`Zeroizing<String>`] を生成する。
+/// [`crate::nfc`] の完全な NFC を適用し、制御文字・サロゲート・私用領域・非文字等の禁止コードポイントを拒絶する。
+/// NFC の作業領域としてコードポイント列を 1 つ確保する。作業領域は破棄時に消去する。
 ///
 /// # Errors
 ///
@@ -653,7 +763,7 @@ pub fn opaque_string(input: &str) -> Result<Zeroizing<String>, PrecisError> {
 /// UTF-8 文字列に対して `OpaqueString` プロファイル正準化 (RFC 8265 Section 4.2) を適用し、
 /// メモリ残留を防ぐセキュアバッファ [`SecretVec`] として正準化済み UTF-8 バイト列を返却する。
 ///
-/// 中間コードポイント列のアロケーションを行わず、直接セキュアバッファへ書き込むことでヒープ残留を防止する。
+/// NFC の作業領域としてコードポイント列を 1 つ確保する。作業領域は破棄時に消去する。
 ///
 /// # Errors
 ///
@@ -674,18 +784,19 @@ pub fn opaque_string_secret(input: &str) -> Result<SecretVec, PrecisError> {
 ///   Input["入力文字列 / コードポイント"] --> Profile{"プロファイル選択"}
 ///   Profile -->|UsernameCaseMapped| Map1["Case Folding （小文字化）"]
 ///   Profile -->|OpaqueString| Map2["Zs空白マッピング （U+0020統一）"]
-///   Map1 --> NFC["PrecisNfcIter （有界NFC正準合成）"]
-///   Map2 --> NFC
-///   NFC --> Check{"禁止文字検査"}
+///   Map1 --> Bounded["PrecisNfcIter （有界な正準合成）"]
+///   Map2 --> Full["nfc （完全なNFC）"]
+///   Bounded --> Check{"禁止文字検査"}
+///   Full --> Check
 ///   Check -->|合格| Out["Zeroizing （保護文字列） / SecretVec"]
 ///   Check -->|違反| Err["PrecisError::DisallowedCodePoint"]
 /// ```
 #[cfg_attr(doc, aquamarine::aquamarine)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PrecisProfile {
-    /// ユーザー名用プロファイル (`IdentifierClass` + Case Folding + NFC)。
+    /// ユーザー名用プロファイル (`IdentifierClass` + Case Folding + 有界な正準合成)。
     UsernameCaseMapped,
-    /// パスワード・暗号シークレット用プロファイル (`FreeformClass` + 大小文字維持 + NFC)。
+    /// パスワード・暗号シークレット用プロファイル (`FreeformClass` + 大小文字維持 + 完全な NFC)。
     OpaqueString,
 }
 
@@ -1579,7 +1690,146 @@ mod tests {
         }
     }
 
+    /// `OpaqueString` は完全な NFC を適用する。合成済みの入力と分解された入力は同じ結果になる。
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn test_opaque_string_applies_full_nfc() {
+        let cases = [
+            ("かなと結合濁点", "\u{304b}\u{3099}", "\u{304c}"),
+            ("オングストローム記号", "\u{212b}", "\u{00c5}"),
+            ("ケルビン記号", "\u{212a}", "K"),
+            ("合成の除外", "\u{0958}", "\u{0915}\u{093c}"),
+            (
+                "並べ替えてから合成",
+                "a\u{0301}\u{0323}",
+                "\u{1ea1}\u{0301}",
+            ),
+            ("空白の置換の後の結合文字", "\u{3000}\u{0301}", " \u{0301}"),
+            // U+2000 は NFC で U+2002 に分解されるが、その前に ASCII の空白へ置き換える。
+            ("分解を持つ Zs の文字", "\u{2000}", " "),
+            (
+                "分解を持つ Zs の文字の後の結合文字",
+                "\u{2001}\u{0301}",
+                " \u{0301}",
+            ),
+            // UTF-8 の 1 バイトあたりの分解後の文字数が最大 (1.5) になる文字の連続。
+            (
+                "分解で最も伸びる文字の連続",
+                "\u{01d5}\u{01d5}\u{01d5}\u{01d5}",
+                "\u{01d5}\u{01d5}\u{01d5}\u{01d5}",
+            ),
+            (
+                "分解で 4 文字に伸びる文字の連続",
+                "\u{1f82}\u{1f82}\u{1f82}",
+                "\u{1f82}\u{1f82}\u{1f82}",
+            ),
+            ("ハングル字母", "\u{1100}\u{1161}\u{11a8}", "\u{ac01}"),
+        ];
+        for (name, input, expected) in cases {
+            assert_eq!(
+                opaque_string(input).as_deref().map(String::as_str),
+                Ok(expected),
+                "{name}の opaque_string に失敗。"
+            );
+            assert_eq!(
+                opaque_string_secret(input).map(|secret| secret.as_slice().to_vec()),
+                Ok(expected.as_bytes().to_vec()),
+                "{name}の opaque_string_secret に失敗。"
+            );
+            let cps: Vec<u32> = input.chars().map(|ch| ch as u32).collect();
+            let expected_cps: Vec<u32> = expected.chars().map(|ch| ch as u32).collect();
+            assert_eq!(
+                enforce_opaque_string_cps(&cps),
+                Ok(expected_cps),
+                "{name}の enforce_opaque_string_cps に失敗。"
+            );
+        }
+    }
+
+    /// `OpaqueString` の禁止文字の検査は、NFC の後に行う。
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn test_opaque_string_rejects_after_full_nfc() {
+        let cases: [(&str, &str, u32); 3] = [
+            ("合成の後の制御文字", "\u{304b}\u{3099}\u{0000}", 0x0000),
+            ("結合文字の前の私用領域", "\u{e000}\u{0301}", 0xE000),
+            ("分解される文字の後の改行", "\u{212b}\n", 0x000A),
+        ];
+        for (name, input, code_point) in cases {
+            assert_eq!(
+                opaque_string(input),
+                Err(PrecisError::DisallowedCodePoint(code_point)),
+                "{name}の拒否に失敗。"
+            );
+            assert_eq!(
+                opaque_string_secret(input).map(|secret| secret.as_slice().to_vec()),
+                Err(PrecisError::DisallowedCodePoint(code_point)),
+                "{name}の opaque_string_secret での拒否に失敗。"
+            );
+        }
+        assert_eq!(
+            enforce_opaque_string_cps(&[0x0061, 0x0301, 0xD800]),
+            Err(PrecisError::DisallowedCodePoint(0xD800)),
+            "サロゲートの拒否に失敗。"
+        );
+    }
+
+    /// `UsernameCaseMapped` は、形式検証モデルと同じ有界な合成のままである。
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn test_username_case_mapped_keeps_bounded_composition() {
+        let cases = [
+            ("かなと結合濁点", "\u{304b}\u{3099}", "\u{304b}\u{3099}"),
+            ("オングストローム記号", "\u{212b}", "\u{212b}"),
+            ("モデルの範囲の合成", "A\u{0308}", "\u{00e4}"),
+        ];
+        for (name, input, expected) in cases {
+            assert_eq!(
+                username_case_mapped(input).as_deref().map(String::as_str),
+                Ok(expected),
+                "{name}の username_case_mapped に失敗。"
+            );
+        }
+    }
+
+    /// 分解・合成・並べ替え・`Zs` の置換が起きやすい、`OpaqueString` で許される文字の候補。
+    #[cfg(feature = "alloc")]
+    const OPAQUE_NFC_CANDIDATES: [u32; 26] = [
+        0x0020, 0x0041, 0x0061, 0x00A0, 0x00C5, 0x01D5, 0x0300, 0x0301, 0x0308, 0x0323, 0x0344,
+        0x0345, 0x0958, 0x1100, 0x1161, 0x11A8, 0x1F82, 0x2000, 0x2001, 0x202F, 0x212B, 0x3000,
+        0x304B, 0x3099, 0xAC00, 0xFB2C,
+    ];
+
     proptest! {
+        /// `OpaqueString` の結果は、`Zs` を空白に置換してから完全な NFC を行った値に等しく、
+        /// 文字列の経路とコードポイント列の経路で一致する。
+        #[cfg(feature = "alloc")]
+        #[test]
+        fn prop_opaque_string_matches_full_nfc(
+            picks in proptest::collection::vec(0usize..OPAQUE_NFC_CANDIDATES.len(), 1..32)
+        ) {
+            let cps: Vec<u32> = picks.iter().map(|&index| OPAQUE_NFC_CANDIDATES[index]).collect();
+            let mapped: Vec<u32> = cps.iter().map(|&cp| map_zs_to_space(cp)).collect();
+            let expected = crate::nfc::to_nfc(&mapped);
+
+            let normalized = precis_opaque_string(&cps);
+            prop_assert_eq!(normalized.as_deref(), Some(expected.as_slice()));
+            prop_assert!(expected.len() <= cps.len().saturating_mul(3));
+            prop_assert!(all_opaque_allowed(&expected));
+            let re_normalized = precis_opaque_string(&expected);
+            prop_assert_eq!(re_normalized.as_deref(), Some(expected.as_slice()));
+
+            let input: String = cps.iter().map(|&cp| char::from_u32(cp).unwrap()).collect();
+            let expected_str: String = expected.iter().map(|&cp| char::from_u32(cp).unwrap()).collect();
+            let string_result = opaque_string(&input);
+            prop_assert_eq!(
+                string_result.as_deref().map(String::as_str),
+                Ok(expected_str.as_str())
+            );
+            let secret_result = opaque_string_secret(&input).map(|secret| secret.as_slice().to_vec());
+            prop_assert_eq!(secret_result, Ok(expected_str.into_bytes()));
+        }
+
         #[test]
         fn prop_case_fold_idempotent_and_preserves_allowed(cp in 0u32..=0x12_0000u32) {
             let folded = precis_fold_cp(cp);
@@ -1617,7 +1867,8 @@ mod tests {
         fn prop_opaque_string_invariants(cps in proptest::collection::vec(0u32..=0x12_0000u32, 0..64)) {
             if let Some(normalized) = precis_opaque_string(&cps) {
                 prop_assert!(!normalized.is_empty());
-                prop_assert!(normalized.len() <= cps.len());
+                // 完全な NFC は単独の分解や合成の除外で伸びうる。UAX #15 の上限は入力の 3 倍である。
+                prop_assert!(normalized.len() <= cps.len().saturating_mul(3));
                 prop_assert!(all_opaque_allowed(&normalized));
                 let re_normalized = precis_opaque_string(&normalized);
                 prop_assert_eq!(re_normalized.as_deref(), Some(normalized.as_slice()));

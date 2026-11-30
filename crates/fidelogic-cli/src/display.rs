@@ -71,13 +71,13 @@ pub(crate) fn write_list(
 ) -> io::Result<()> {
     let mut sorted: Vec<&Credential> = credentials.iter().collect();
     // 同じタイトルは、Vault の記録順を保つ。
-    sorted.sort_by(|left, right| left.title.cmp(&right.title));
+    sorted.sort_by(|left, right| left.title_str().cmp(&right.title_str()));
     for credential in sorted {
-        write_escaped(out, credential.title.as_deref().unwrap_or(UNTITLED))?;
+        write_escaped(out, credential.title_str().unwrap_or(UNTITLED))?;
         out.write_all(b"\t")?;
         write_escaped(out, credential.username_str().unwrap_or_default())?;
         out.write_all(b"\t")?;
-        write_escaped(out, credential.url.as_deref().unwrap_or_default())?;
+        write_escaped(out, credential.url_str().unwrap_or_default())?;
         out.write_all(b"\n")?;
     }
     Ok(())
@@ -93,7 +93,7 @@ pub(crate) fn write_summary(
     credential: &Credential,
 ) -> io::Result<()> {
     out.write_all("タイトル: ".as_bytes())?;
-    write_escaped(out, credential.title.as_deref().unwrap_or(UNTITLED))?;
+    write_escaped(out, credential.title_str().unwrap_or(UNTITLED))?;
     out.write_all(b"\n")?;
     for field in EntryField::ALL {
         write!(out, "{}: ", field.label())?;
@@ -135,9 +135,9 @@ mod tests {
 
     fn entry(title: Option<&str>, username: Option<&str>, url: Option<&str>) -> Credential {
         let mut credential = Credential::new([1; 16]);
-        credential.title = title.map(str::to_owned);
+        credential.title = title.map(secret);
         credential.username = username.map(secret);
-        credential.url = url.map(str::to_owned);
+        credential.url = url.map(secret);
         credential
     }
 

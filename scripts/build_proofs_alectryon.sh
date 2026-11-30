@@ -46,6 +46,8 @@ THEORY_FILES=(
   "proofs/Tactics.v"
   "proofs/Theories/EnvelopeFsm.v"
   "proofs/Theories/FidelogicCore.v"
+  "proofs/Theories/HandleTableFsm.v"
+  "proofs/Theories/HandleTableGolden.v"
   "proofs/Theories/NonInterference.v"
   "proofs/Theories/PrecisProfile.v"
   "proofs/Theories/TlvRoundtrip.v"

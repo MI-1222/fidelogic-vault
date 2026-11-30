@@ -103,10 +103,19 @@
         >
       </div>
       <p class="lead">
-        WebAuthn PRF 拡張および OPAQUE (RFC 9807)
-        による高保証・形式検証済み暗号認証/暗号化コア「Fidelogic」のドキュメントポータルです。
-        Rocq による数理的不変条件証明 (Alectryon) と、Rust
-        ワークスペース各クレートの API 仕様書 (Rustdoc) をまとめています。
+        暗号化 Vault コア「Fidelogic」のドキュメントポータルです。
+        Rocq の証明 (Alectryon) と、Rust ワークスペース各クレートの API
+        仕様書 (Rustdoc) をまとめています。
+      </p>
+      <p class="desc">
+        定理は、各モデルについての事実です。Wasm の検査は、最適化後のバイトコードの静的な構造に限ります。
+        JIT コンパイラ、CPU の投機的実行、実行時間は保証の対象外です。詳しくは<a
+          class="item-link"
+          href="https://github.com/MI-1222/fidelogic-vault/blob/main/docs/assurance-scope.md"
+          target="_blank"
+          rel="noopener noreferrer"
+          >保証の範囲</a
+        >を参照してください。
       </p>
 
       <h2 class="section-title">📜 形式検証証明 (Rocq / Alectryon)</h2>
@@ -122,6 +131,15 @@
           <p class="desc">
             マルチスロット型エンベロープ暗号化におけるデータ暗号鍵 (DEK)
             のライフサイクル決定性および状態遷移健全性の検証
+          </p>
+        </li>
+        <li>
+          <a class="item-link" href="proofs/HandleTableFsm.html"
+            >🎫 HandleTableFsm.v</a
+          >
+          <p class="desc">
+            Wasm の C ABI が使うハンドル表のモデルにおける、DEK
+            の非露出、破棄したハンドルの拒否、解錠の失敗の一様性の検証
           </p>
         </li>
         <li>
@@ -176,8 +194,8 @@
             >📦 fidelogic-core</a
           >
           <p class="desc">
-            no_std 適合・ヒープ割り当てゼロの暗号コア。エンベロープ暗号化、TLV
-            パーサー、OPAQUE 鍵交換、Zeroize による機密消去保証
+            no_std 対応の暗号コア。エンベロープ暗号化、TLV パーサー、PRECIS
+            正準化、秘密のゼロ消去
           </p>
         </li>
         <li>
@@ -185,8 +203,8 @@
             >🌐 fidelogic-wasm</a
           >
           <p class="desc">
-            Web ブラウザおよび拡張機能向けの最小フットプリント Wasm
-            バインディング。WebAuthn PRF 出力処理とクライアント暗号化基盤
+            Wasm の C ABI。profile-vault は、Vault
+            の作成、解錠、エントリの操作を公開します
           </p>
         </li>
         <li>

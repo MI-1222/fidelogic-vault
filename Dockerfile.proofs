@@ -1,4 +1,5 @@
-FROM rocq/rocq-prover:latest
+# 公理監査に使うRocqの版。版を上げる場合は `Dockerfile.docs` も同じ指定にすること。
+FROM rocq/rocq-prover:9.3.0@sha256:97a68f230e785726c3bab4ba17e1d416fdd630de4af4548eb49b08712f29af93
 
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \

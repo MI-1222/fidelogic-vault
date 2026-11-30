@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::entry_vault::{EntryVault, credential, spawn_without_terminal};
-use common::{Options, PASSWORD, Redirect, Session, TIMEOUT, TestResult};
+use common::{Options, PASSWORD, Redirect, Session, TIMEOUT, TestResult, read_vault};
 use fidelogic_cli::sys::storage::{VaultLock, VaultPath};
 
 const UNLOCKED: &str = "解錠しました。";
@@ -498,6 +498,7 @@ fn command(session: &mut Session, count: usize, line: &str) -> TestResult {
 #[test]
 fn test_interactive_session_edits_entries() -> TestResult {
     let target = EntryVault::new(&[credential(1, "existing")])?;
+    let before = read_vault(&target.vault)?;
     let epoch = target.epoch()?;
     let mut session = terminal(&target, &[])?;
     command(&mut session, 1, "set added entry")?;
@@ -529,10 +530,11 @@ fn test_interactive_session_edits_entries() -> TestResult {
     assert!(outcome.screen.contains(LOCKED));
     assert!(outcome.screen.contains("削除に同意しなかったため"));
     assert_eq!(target.epoch()?, epoch + 2);
+    target.assert_preserved(&before)?;
     let titles: Vec<_> = target
         .credentials()?
         .into_iter()
-        .map(|credential| credential.title)
+        .map(|credential| credential.title_str().map(str::to_owned))
         .collect();
     assert_eq!(titles, [Some("added entry".to_owned())]);
     Ok(())

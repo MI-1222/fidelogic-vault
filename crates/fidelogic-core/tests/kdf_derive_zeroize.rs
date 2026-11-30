@@ -24,6 +24,14 @@ thread_local! {
     /// `const` 初期化かつ `Drop` を持たない型なので、`dealloc` 内で参照しても割り当ては発生しない。
     static TRACKING_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
+thread_local! {
+    /// 作業メモリの検査で対象にする解放の大きさ。0 の場合は検査しない。
+    static WORKING_MEMORY_LEN: Cell<usize> = const { Cell::new(0) };
+    /// 対象の大きさの解放の回数。
+    static WORKING_MEMORY_FREED: Cell<usize> = const { Cell::new(0) };
+    /// 対象の大きさの解放のうち、ゼロでないバイトを含んでいた回数。
+    static WORKING_MEMORY_DIRTY: Cell<usize> = const { Cell::new(0) };
+}
 static LEAK_DETECTED: AtomicBool = AtomicBool::new(false);
 static CHECKED_DEALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -36,6 +44,14 @@ unsafe impl GlobalAlloc for ZeroizeCheckingAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let working_len = WORKING_MEMORY_LEN.get();
+        if working_len != 0 && layout.size() == working_len {
+            WORKING_MEMORY_FREED.set(WORKING_MEMORY_FREED.get() + 1);
+            let freed_bytes = unsafe { core::slice::from_raw_parts(ptr, layout.size()) };
+            if freed_bytes.iter().any(|&byte| byte != 0) {
+                WORKING_MEMORY_DIRTY.set(WORKING_MEMORY_DIRTY.get() + 1);
+            }
+        }
         if TRACKING_ACTIVE.get() && layout.size() >= KEY_SENTINEL.len() {
             CHECKED_DEALLOC_COUNT.fetch_add(1, Ordering::SeqCst);
             let freed_bytes = unsafe { core::slice::from_raw_parts(ptr, layout.size()) };
@@ -52,6 +68,60 @@ unsafe impl GlobalAlloc for ZeroizeCheckingAllocator {
 
 #[global_allocator]
 static GLOBAL: ZeroizeCheckingAllocator = ZeroizeCheckingAllocator;
+
+/// Argon2id の 1 ブロックの大きさ (バイト)。
+const ARGON2_BLOCK_LEN: usize = 1024;
+
+/// `body` を実行する間に解放された、`len` バイトの領域の数と、そのうちゼロでない領域の数を返す。
+fn count_working_memory_frees(len: usize, body: impl FnOnce()) -> (usize, usize) {
+    WORKING_MEMORY_FREED.set(0);
+    WORKING_MEMORY_DIRTY.set(0);
+    WORKING_MEMORY_LEN.set(len);
+    body();
+    WORKING_MEMORY_LEN.set(0);
+    (WORKING_MEMORY_FREED.get(), WORKING_MEMORY_DIRTY.get())
+}
+
+#[test]
+fn test_kdf_derive_key_zeroizes_working_memory() {
+    let params = Argon2Params::fast_test();
+    // 作業メモリは `m_cost` KiB のブロックの列として 1 回で確保される。
+    let working_len = params.m_cost() as usize * ARGON2_BLOCK_LEN;
+
+    for with_secret in [false, true] {
+        let secret: &[u8] = if with_secret {
+            b"kdf-zeroize-pepper"
+        } else {
+            b""
+        };
+        let mut derived = None;
+        let (freed, dirty) = count_working_memory_frees(working_len, || {
+            derived = Some(params.derive_key_32_with_secret(
+                b"kdf-zeroize-password",
+                b"kdf-zeroize-salt-1234",
+                secret,
+            ));
+        });
+        assert!(
+            matches!(derived, Some(Ok(_))),
+            "鍵導出に失敗 (ペッパー: {with_secret})。"
+        );
+        assert_eq!(
+            freed, 1,
+            "作業メモリの解放の回数が想定と不一致 (ペッパー: {with_secret})。"
+        );
+        assert_eq!(
+            dirty, 0,
+            "作業メモリが消去されずに解放された (ペッパー: {with_secret})。"
+        );
+    }
+
+    // 陽性対照: 消去しない同じ大きさの領域の解放を検出する。
+    let (freed, dirty) = count_working_memory_frees(working_len, || {
+        drop(core::hint::black_box(vec![1u8; working_len]));
+    });
+    assert_eq!((freed, dirty), (1, 1), "未消去の作業メモリの検出に失敗。");
+}
 
 #[test]
 fn test_kdf_derive_key_vec_no_heap_residue_on_failure() {

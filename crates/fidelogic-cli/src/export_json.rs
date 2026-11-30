@@ -73,8 +73,8 @@ fn write_entry(out: &mut (impl Write + ?Sized), credential: &Credential) -> io::
     out.write_all(b"    {\n      \"id\": \"")?;
     write_hex(out, &credential.entry_id)?;
     out.write_all(b"\"")?;
-    if let Some(title) = credential.title.as_deref() {
-        write_member(out, "title", title.as_bytes())?;
+    if let Some(title) = credential.title.as_ref() {
+        write_member(out, "title", title.as_slice())?;
     }
     for field in EntryField::ALL {
         if let Some(value) = field.value(credential) {
@@ -187,10 +187,10 @@ mod tests {
     #[test]
     fn test_entries_keep_order_and_omit_unset_fields() -> TestResult {
         let mut full = Credential::new([0xab; 16]);
-        full.title = Some("z-title".to_owned());
+        full.title = Some(secret("z-title"));
         full.username = Some(secret("alice"));
         full.password = Some(secret("pw"));
-        full.url = Some("https://a.example/?q=1".to_owned());
+        full.url = Some(secret("https://a.example/?q=1"));
         full.totp = Some(secret("seed"));
         full.notes = Some(secret("memo"));
         full.created_at = Some(0);

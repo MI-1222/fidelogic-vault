@@ -54,6 +54,7 @@ pub struct GetRequest<'a> {
 ///
 /// - `--vault` の指定が無い場合は [`CliError::VaultPathRequired`]。
 /// - Vault が無い場合は [`CliError::VaultNotFound`]。
+/// - Vault のフォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`]。
 /// - 誤ったパスワードと改ざんされた Vault は [`CliError::AuthenticationFailed`]。
 /// - タイトルが一致するエントリが無い場合は [`CliError::EntryNotFound`]、複数ある場合は [`CliError::EntryAmbiguous`]。
 /// - 指定した項目に値が無い場合は [`CliError::FieldNotSet`]。
@@ -180,7 +181,7 @@ mod tests {
 
     fn entry(title: &str) -> Credential {
         let mut credential = Credential::new([1; 16]);
-        credential.title = Some(title.to_owned());
+        credential.title = Some(SecretVec::from_slice(title.as_bytes()));
         credential.username = Some(SecretVec::from_slice(b"alice"));
         credential.password = Some(SecretVec::from_slice(b"PASSWORD-VALUE"));
         credential.notes = Some(SecretVec::from_slice(b"line 1\n\x1b[2J\nline 3\n"));
@@ -306,7 +307,7 @@ mod tests {
     fn test_select_requires_a_unique_title() -> TestResult {
         let selected =
             select(vec![entry("a"), entry("b")], "b").map_err(|error| error.to_string())?;
-        assert_eq!(selected.title.as_deref(), Some("b"));
+        assert_eq!(selected.title_str(), Some("b"));
         for (titles, expected) in [
             (&["a"][..], CliError::EntryNotFound),
             (&["b", "b"], CliError::EntryAmbiguous),

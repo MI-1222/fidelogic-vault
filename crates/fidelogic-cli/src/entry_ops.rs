@@ -12,16 +12,9 @@
 use core::fmt;
 use core::str::FromStr;
 
-use fidelogic_core::{
-    Credential, ENTRY_ID_LEN, EntryId, MANIFEST_ENTRY_ID, SecretVec, SystemError,
-};
+use fidelogic_core::{Credential, EntryId, SecretVec};
 
 use crate::sys::clipboard::HistoryPolicy;
-
-/// 新しい識別子を選び直す回数の上限。
-///
-/// 正常な乱数源では、予約値や使用中の値は実用上現れない。上限に達する乱数源は故障とみなす。
-const ENTRY_ID_ATTEMPTS: u32 = 4;
 
 /// エントリの項目のうち、利用者が名前で指定して取り出せるもの。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +102,7 @@ impl EntryField {
         match self {
             Self::Username => credential.username.as_ref().map(SecretVec::as_slice),
             Self::Password => credential.password.as_ref().map(SecretVec::as_slice),
-            Self::Url => credential.url.as_deref().map(str::as_bytes),
+            Self::Url => credential.url.as_ref().map(SecretVec::as_slice),
             Self::Totp => credential.totp.as_ref().map(SecretVec::as_slice),
             Self::Notes => credential.notes.as_ref().map(SecretVec::as_slice),
         }
@@ -169,7 +162,7 @@ pub fn find_by_title(credentials: &[Credential], title: &str) -> Result<usize, L
     let mut matches = credentials
         .iter()
         .enumerate()
-        .filter(|(_, credential)| credential.title.as_deref() == Some(title))
+        .filter(|(_, credential)| credential.title_str() == Some(title))
         .map(|(index, _)| index);
     let first = matches.next().ok_or(LookupError::NotFound)?;
     match matches.next() {
@@ -204,8 +197,8 @@ pub struct FieldChanges {
     pub username: Option<SecretVec>,
     /// 正準化済みのパスワード。
     pub password: Option<SecretVec>,
-    /// URL。
-    pub url: Option<String>,
+    /// URL (UTF-8)。
+    pub url: Option<SecretVec>,
     /// TOTP のシード、または `otpauth://` URI (UTF-8)。
     pub totp: Option<SecretVec>,
     /// メモ (UTF-8)。
@@ -242,7 +235,7 @@ impl fmt::Debug for FieldChanges {
 #[must_use]
 pub fn new_credential(entry_id: EntryId, title: &str, now: u64) -> Credential {
     let mut credential = Credential::new(entry_id);
-    credential.title = Some(title.to_owned());
+    credential.title = Some(SecretVec::from_slice(title.as_bytes()));
     credential.created_at = Some(now);
     credential.updated_at = Some(now);
     credential
@@ -266,42 +259,15 @@ pub fn apply_changes(credential: &mut Credential, changes: FieldChanges, now: u6
     credential.updated_at = Some(now);
 }
 
-/// 予約値 (全ゼロ) でも、`credentials` で使用中でもない識別子を、乱数から選ぶ。
-///
-/// # Errors
-///
-/// 乱数源が失敗した場合と、使える値が続けて得られない場合は [`SystemError::EntropySourceFailed`]。
-pub fn new_entry_id<R>(
-    credentials: &[Credential],
-    mut fill_random: R,
-) -> Result<EntryId, SystemError>
-where
-    R: FnMut(&mut [u8]) -> Result<(), SystemError>,
-{
-    for _ in 0..ENTRY_ID_ATTEMPTS {
-        let mut candidate = [0u8; ENTRY_ID_LEN];
-        fill_random(&mut candidate)?;
-        let used = credentials
-            .iter()
-            .any(|credential| credential.entry_id == candidate);
-        if candidate != MANIFEST_ENTRY_ID && !used {
-            return Ok(candidate);
-        }
-    }
-    Err(SystemError::EntropySourceFailed)
-}
-
 #[cfg(test)]
 mod tests {
-    use fidelogic_core::{Credential, SecretVec, SystemError, UnknownField};
+    use fidelogic_core::{Credential, SecretVec, UnknownField};
 
     use super::{
         EntryField, FieldChanges, LookupError, UnknownFieldName, apply_changes, find_by_title,
-        is_valid_title, new_credential, new_entry_id,
+        is_valid_title, new_credential,
     };
     use crate::sys::clipboard::HistoryPolicy;
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn secret(text: &str) -> SecretVec {
         SecretVec::from_slice(text.as_bytes())
@@ -309,7 +275,7 @@ mod tests {
 
     fn titled(id: u8, title: Option<&str>) -> Credential {
         let mut credential = Credential::new([id; 16]);
-        credential.title = title.map(str::to_owned);
+        credential.title = title.map(secret);
         credential
     }
 
@@ -318,7 +284,7 @@ mod tests {
         let mut credential = titled(1, Some("full"));
         credential.username = Some(secret("alice"));
         credential.password = Some(secret("pw"));
-        credential.url = Some("https://example.com".to_owned());
+        credential.url = Some(secret("https://example.com"));
         credential.totp = Some(secret("seed"));
         credential.notes = Some(secret("memo"));
         credential
@@ -440,7 +406,7 @@ mod tests {
     fn test_new_credential_has_title_and_creation_time_only() {
         let credential = new_credential([9; 16], "new", 100);
         assert_eq!(credential.entry_id, [9; 16]);
-        assert_eq!(credential.title.as_deref(), Some("new"));
+        assert_eq!(credential.title_str(), Some("new"));
         assert_eq!(credential.created_at, Some(100));
         assert_eq!(credential.updated_at, Some(100));
         assert!(
@@ -462,7 +428,7 @@ mod tests {
         });
         let changes = FieldChanges {
             password: Some(secret("next")),
-            url: Some("https://example.org".to_owned()),
+            url: Some(secret("https://example.org")),
             ..FieldChanges::default()
         };
         apply_changes(&mut credential, changes, 30);
@@ -480,7 +446,7 @@ mod tests {
                 "{field:?} の反映に失敗。"
             );
         }
-        assert_eq!(credential.title.as_deref(), Some("full"));
+        assert_eq!(credential.title_str(), Some("full"));
         assert_eq!(credential.created_at, Some(10));
         assert_eq!(credential.updated_at, Some(30));
         assert_eq!(credential.unknown_fields.len(), 1);
@@ -492,7 +458,7 @@ mod tests {
         let changes = FieldChanges {
             username: Some(secret("u")),
             password: Some(secret("p")),
-            url: Some("l".to_owned()),
+            url: Some(secret("l")),
             totp: Some(secret("t")),
             notes: Some(secret("n")),
         };
@@ -520,7 +486,7 @@ mod tests {
                 ..FieldChanges::default()
             },
             FieldChanges {
-                url: Some("l".to_owned()),
+                url: Some(secret("l")),
                 ..FieldChanges::default()
             },
             FieldChanges {
@@ -534,37 +500,6 @@ mod tests {
         ];
         for changes in cases {
             assert!(!changes.is_empty(), "{changes:?} の判定に失敗。");
-        }
-    }
-
-    /// 呼び出しごとに、`values` の値で全体を埋める乱数源。
-    fn scripted(values: &[u8]) -> impl FnMut(&mut [u8]) -> Result<(), SystemError> + '_ {
-        let mut values = values.iter().copied();
-        move |destination: &mut [u8]| {
-            let value = values.next().ok_or(SystemError::EntropySourceFailed)?;
-            destination.fill(value);
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn test_new_entry_id_skips_reserved_and_used_values() -> TestResult {
-        let used = [titled(1, None), titled(2, None)];
-        // 予約値 (0)、使用中 (1, 2) を飛ばして、3 を選ぶ。
-        let id = new_entry_id(&used, scripted(&[0, 1, 2, 3])).map_err(|error| error.to_string())?;
-        assert_eq!(id, [3; 16]);
-        Ok(())
-    }
-
-    #[test]
-    fn test_new_entry_id_gives_up_on_a_stuck_source() {
-        let used = [titled(1, None)];
-        for values in [&[0u8; 16][..], &[1; 16], &[]] {
-            assert_eq!(
-                new_entry_id(&used, scripted(values)),
-                Err(SystemError::EntropySourceFailed),
-                "{values:?} の中止に失敗。"
-            );
         }
     }
 }

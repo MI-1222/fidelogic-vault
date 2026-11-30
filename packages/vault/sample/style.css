@@ -1,0 +1,49 @@
+/* 下の `display` の指定が、`hidden` 属性による非表示を打ち消さないようにする。 */
+[hidden] {
+  display: none !important;
+}
+
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  line-height: 1.5;
+}
+
+main {
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: 1rem;
+}
+
+form,
+#recovery-panel {
+  display: grid;
+  gap: 0.5rem;
+  margin-block: 1.5rem;
+}
+
+label {
+  display: grid;
+  gap: 0.25rem;
+}
+
+#status[data-code]:not([data-code='']) {
+  color: #c62828;
+}
+
+#entries {
+  padding: 0;
+  list-style: none;
+}
+
+#entries li {
+  display: grid;
+  gap: 0.25rem;
+  padding-block: 0.5rem;
+  border-bottom: 1px solid #8884;
+}
+
+#recovery-code {
+  font-size: 1.25rem;
+  word-break: break-all;
+}

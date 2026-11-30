@@ -71,6 +71,7 @@ pub struct RecoverRequest<'a> {
 /// - `--vault` の指定が無い場合は [`CliError::VaultPathRequired`]。
 /// - 制御端末を開けない場合は [`CliError::TerminalRequired`]。
 /// - Vault が無い場合は [`CliError::VaultNotFound`]。
+/// - Vault のフォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`]。
 /// - リカバリーコードの形式やチェックサムの誤りは [`CliError::RecoveryCode`]。
 /// - コードの入力の前に端末の入力が終わった場合は [`CliError::RecoveryCodeNotEntered`]。
 /// - 誤ったコード、Slot 2 が無い場合、改ざんされた Vault は [`CliError::AuthenticationFailed`]。

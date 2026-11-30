@@ -15,6 +15,7 @@
 //!
 //! 読み直した Vault の世代がこのセッションで確認した世代より戻っている場合は [`CliError::RollbackDetected`]、
 //! 保持する DEK で復号できない場合 (`rotate-key --full-dek` の後、改ざん) は [`CliError::AuthenticationFailed`] で終了する。
+//! 読み直した Vault のフォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`] で終了する。
 //! 対話モードを始める前に古いスナップショットへ置き換えられた場合は、検知できない。
 //!
 //! ## 状態と終了
@@ -26,7 +27,7 @@
 //! | `lock`, `exit`、入力の終端 | 施錠して終了する | 0 |
 //! | 無操作の時間が上限に達した | 施錠して終了する | 0 |
 //! | 中断のシグナル (`Ctrl+C` など) | 施錠して終了する | 130 |
-//! | 世代の巻き戻し、出力の失敗 | 施錠して終了する | 1 |
+//! | 世代の巻き戻し、対応していないバージョン、出力の失敗 | 施錠して終了する | 1 |
 //! | 保持する DEK で復号できない | 施錠して終了する | 3 |
 //!
 //! 施錠は、[`fidelogic_core::VaultEngine::zeroize_key`] で DEK を消去することである。
@@ -122,6 +123,7 @@ enum LockReason {
 ///
 /// - `--vault` の指定が無い場合は [`CliError::VaultPathRequired`]。
 /// - Vault が無い場合は [`CliError::VaultNotFound`]。
+/// - Vault のフォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`]。
 /// - 誤ったパスワード、改ざんされた Vault、読み直した Vault を復号できない場合は [`CliError::AuthenticationFailed`]。
 /// - 読み直した Vault の世代が戻っている場合は [`CliError::RollbackDetected`]。
 /// - 中断のシグナルを受けた場合は、[`CliError::Interrupted`] または中断を示す入力のエラー。
@@ -393,6 +395,7 @@ pub(crate) const fn after_error(error: CliError) -> AfterError {
         | CliError::SecretInput(SecretInputError::Interrupted)
         | CliError::AuthenticationFailed
         | CliError::RollbackDetected
+        | CliError::UnsupportedVersion
         | CliError::InvalidState
         | CliError::OutputFailed => AfterError::Abort,
         CliError::SecretInput(_)
@@ -584,6 +587,7 @@ mod tests {
             CliError::SecretInput(SecretInputError::Interrupted),
             CliError::AuthenticationFailed,
             CliError::RollbackDetected,
+            CliError::UnsupportedVersion,
             CliError::InvalidState,
             CliError::OutputFailed,
         ] {

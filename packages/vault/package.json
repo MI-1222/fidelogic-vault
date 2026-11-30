@@ -1,0 +1,48 @@
+{
+  "name": "@fidelogic/vault",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    },
+    "./worker.js": "./dist/worker.js",
+    "./vault.wasm": "./dist/vault.wasm",
+    "./integrity.json": "./dist/integrity.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "THIRD_PARTY_LICENSES.txt"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && tsc -p test && tsc -p browser-test && tsc -p sample",
+    "lint": "eslint --max-warnings 0 src",
+    "format": "prettier --ignore-path ../../.gitignore --write \"**/*.{ts,mts,cts,js,mjs,cjs}\"",
+    "format:check": "prettier --ignore-path ../../.gitignore --check \"**/*.{ts,mts,cts,js,mjs,cjs}\"",
+    "size": "npm run build && node scripts/check-size.ts",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "test:browser": "node --test --test-concurrency=1 \"browser-test/**/*.test.ts\"",
+    "sample": "node sample/serve.ts"
+  },
+  "devDependencies": {
+    "@types/node": "24.13.6",
+    "esbuild": "0.28.2",
+    "eslint": "10.15.0",
+    "playwright-core": "1.65.1",
+    "prettier": "3.9.10",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.73.0"
+  }
+}

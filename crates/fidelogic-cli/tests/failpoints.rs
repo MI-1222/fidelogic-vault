@@ -125,7 +125,7 @@ mod enabled {
         Ok(target
             .credentials()?
             .into_iter()
-            .map(|credential| credential.title)
+            .map(|credential| credential.title_str().map(str::to_owned))
             .collect())
     }
 

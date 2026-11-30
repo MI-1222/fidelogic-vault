@@ -50,6 +50,7 @@ pub struct DeleteRequest<'a> {
 /// - `--vault` の指定が無い場合は [`CliError::VaultPathRequired`]。
 /// - 同意を求める場合に制御端末を開けないと [`CliError::TerminalRequired`]。
 /// - Vault が無い場合は [`CliError::VaultNotFound`]。
+/// - Vault のフォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`]。
 /// - 誤ったパスワードと改ざんされた Vault は [`CliError::AuthenticationFailed`]。
 /// - タイトルが一致するエントリが無い場合は [`CliError::EntryNotFound`]、複数ある場合は [`CliError::EntryAmbiguous`]。
 /// - 同意しなかった場合は [`CliError::DeletionDeclined`]。

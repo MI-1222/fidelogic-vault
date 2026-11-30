@@ -435,7 +435,7 @@ fn test_opaque_string_memory_hygiene_success_and_error() {
     let cps_bytes = unsafe { core::slice::from_raw_parts(cps_slice.as_ptr().cast::<u8>(), 16) };
 
     // 1. opaque_string_secret 正常終了後:
-    // 中間コードポイント列のアロケーションをゼロ化しつつ、戻り値 SecretVec の Drop 後に
+    // NFC の作業領域 (コードポイント列) と戻り値 SecretVec の Drop 後に、
     // 平文およびコードポイント列がヒープ上に残留しないことを検証。
     run_with_heap_leak_check(
         &[pattern_pw_raw, pattern_pw_canonical, cps_bytes],
@@ -458,7 +458,7 @@ fn test_opaque_string_memory_hygiene_success_and_error() {
     });
 
     // 3. opaque_string (Zeroizing<String> 返却 API) の衛生:
-    // 中間 Vec<u32> を生成せず直接 Zeroizing<String> へ書き込み、戻り値 Zeroizing<String> の Drop 後に
+    // NFC の作業領域と戻り値 Zeroizing<String> の Drop 後に、
     // 平文およびコードポイント列がヒープ上に残留しないことを検証。
     run_with_heap_leak_check(
         &[pattern_pw_raw, pattern_pw_canonical, cps_bytes],
@@ -493,6 +493,46 @@ fn test_opaque_string_memory_hygiene_success_and_error() {
             drop(secret);
         },
     );
+}
+
+/// `OpaqueString` の NFC の作業領域を広げるとき、旧領域が消去されてから解放されることを検証する。
+#[cfg(feature = "alloc")]
+#[test]
+fn test_opaque_string_nfc_work_buffer_growth_hygiene() {
+    use fidelogic_core::{PrecisError, enforce_opaque_string_cps, opaque_string_secret};
+
+    // 先頭の "S3cr" の後に、正準分解で 4 文字に伸びる U+1F82 を続ける。
+    // 作業領域の最初の容量は入力の要素数 (20) で、分解後の 68 文字を入れるまでに 2 回広がる。
+    let prefix = [83u32, 51, 99, 114];
+    let prefix_bytes = unsafe { core::slice::from_raw_parts(prefix.as_ptr().cast::<u8>(), 16) };
+    let mut expanding = prefix.to_vec();
+    expanding.extend([0x1F82u32; 16]);
+
+    // 1. 正常終了: 広げる前の旧領域 2 つと作業領域の破棄で、解放は 3 回以上起きる。
+    // 戻り値の Vec<u32> は消去されない API のため、検査区間の外へ持ち出してから消去する。
+    let mut normalized = run_with_heap_leak_check(&[prefix_bytes], 3, || {
+        enforce_opaque_string_cps(&expanding).expect("分解で伸びる入力の正準化に成功。")
+    });
+    assert_eq!(normalized, expanding, "合成し直した結果の確認に失敗。");
+    fidelogic_core::volatile_zeroize_words(&mut normalized);
+
+    // 2. エラー返却: 正規化の後の禁止文字で失敗しても、旧領域と作業領域が残らない。
+    let mut rejected = expanding.clone();
+    rejected.push(0x0000);
+    run_with_heap_leak_check(&[prefix_bytes], 3, || {
+        let err = enforce_opaque_string_cps(&rejected).expect_err("禁止文字による失敗を検証。");
+        assert_eq!(err, PrecisError::DisallowedCodePoint(0x0000));
+    });
+
+    // 3. UTF-8 の経路: 分解で最も伸びる U+01D5 (2 バイトから 3 文字) を続けても、
+    // 作業領域と戻り値の SecretVec の破棄の後に、平文とコードポイント列が残らない。
+    let mut utf8_input = String::from("S3cr");
+    utf8_input.extend(core::iter::repeat_n('\u{01d5}', 16));
+    run_with_heap_leak_check(&[b"S3cr", prefix_bytes], 2, || {
+        let secret = opaque_string_secret(&utf8_input).expect("分解で伸びる文字列の正準化に成功。");
+        assert_eq!(secret.as_slice(), utf8_input.as_bytes());
+        drop(secret);
+    });
 }
 
 #[cfg(feature = "alloc")]
@@ -1489,7 +1529,7 @@ mod vault_memory_hygiene_tests {
 #[test]
 fn test_entry_seal_open_memory_hygiene_success_and_error() {
     use fidelogic_core::cipher::{CipherSuiteId, VaultCipher};
-    use fidelogic_core::entry::{EntrySource, open_entries, seal_entries};
+    use fidelogic_core::entry::{EntrySource, open_entries, seal_vault};
     use fidelogic_core::error::VaultError;
     use fidelogic_core::tlv::{TlvRecord, VaultHeader};
 
@@ -1514,34 +1554,65 @@ fn test_entry_seal_open_memory_hygiene_success_and_error() {
 
     // 1. 暗号化: ヒープ上の一時領域 (マニフェストなど) の解放時に、平文と DEK が残らないこと。
     //    作業領域はスタック上の SecretBytes で、このアロケータ検査では消去を確認できない。
-    let records = run_with_heap_leak_check(&[&PLAINTEXT_SENTINEL, &DEK_SENTINEL], 1, || {
-        seal_entries(&cipher, &header, &entries, rng).expect("エントリの暗号化に成功。")
+    let vault = run_with_heap_leak_check(&[&PLAINTEXT_SENTINEL, &DEK_SENTINEL], 1, || {
+        seal_vault(&cipher, header, Vec::new(), &[], &entries, rng)
+            .expect("エントリの暗号化に成功。")
     });
 
     // 2. 復号の成功: 連結用の SecretVec が破棄された後に、平文がヒープに残らないこと。
     run_with_heap_leak_check(&[&PLAINTEXT_SENTINEL, &DEK_SENTINEL], 1, || {
-        let opened = open_entries(&cipher, &header, &records).expect("エントリの復号に成功。");
+        let opened = open_entries(&cipher, &vault).expect("エントリの復号に成功。");
         assert_eq!(opened[0].data.as_slice(), plaintext.as_slice());
         drop(opened);
     });
 
     // 3. 復号の失敗 (別世代のヘッダー): 最初のチャンクで認証に失敗し、ヒープを使わずに終わること。
     //    (実測: 連結用の SecretVec は最初のチャンクを読むまで確保されず、解放は 0 回)
-    let stale_header = VaultHeader::new(1, suite.as_u8(), 2);
+    let mut stale = vault.clone();
+    stale.header = VaultHeader::new(1, suite.as_u8(), 2);
     run_with_no_heap_dealloc(|| {
-        let err = open_entries(&cipher, &stale_header, &records)
+        let err = open_entries(&cipher, &stale)
             .expect_err("別世代のヘッダーでの復号が成功してしまいました。");
         assert_eq!(err, VaultError::AuthenticationFailed);
     });
 
     // 4. 復号の失敗 (末尾レコードの改ざん): 先頭のチャンクまで連結した平文が、失敗時にヒープへ残らないこと。
-    let mut tampered = records.clone();
-    if let Some(TlvRecord::Entry(payload)) = tampered.last_mut() {
+    let mut tampered = vault.clone();
+    if let Some(TlvRecord::Entry(payload)) = tampered.records.last_mut() {
         payload.auth_tag[0] ^= 1;
     }
     run_with_heap_leak_check(&[&PLAINTEXT_SENTINEL, &DEK_SENTINEL], 1, || {
-        let err = open_entries(&cipher, &header, &tampered)
+        let err = open_entries(&cipher, &tampered)
             .expect_err("改ざんされたレコードの復号が成功してしまいました。");
         assert_eq!(err, VaultError::AuthenticationFailed);
+    });
+}
+
+#[cfg(feature = "profile-vault")]
+#[test]
+fn test_credential_title_and_url_memory_hygiene() {
+    use fidelogic_core::credential::{Credential, TAG_TITLE, TAG_URL};
+
+    const TITLE: &[u8] = b"canary-title-9f3a71c2d5e8";
+    const URL: &[u8] = b"https://canary-url-4b8e0d6a.example";
+
+    // 本体は `tag | len | value` の列である。長さは 127 以下のため 1 バイトで書ける。
+    let mut body = Vec::new();
+    for (tag, value) in [(TAG_TITLE, TITLE), (TAG_URL, URL)] {
+        body.push(tag);
+        body.push(u8::try_from(value.len()).expect("長さの変換に成功。"));
+        body.extend_from_slice(value);
+    }
+
+    // 復号した値、その複製、再符号化の結果のいずれを破棄しても、タイトルと URL がヒープに残らないこと。
+    // 解放の下限は、復号した 2 件、その複製 2 件、符号化の結果の 5 回である。
+    run_with_heap_leak_check(&[TITLE, URL], 5, || {
+        let credential = Credential::decode([7u8; 16], &body).expect("本体の復号に成功。");
+        let copy = credential.clone();
+        let encoded = copy.encode().expect("本体の符号化に成功。");
+        assert_eq!(encoded.as_slice(), body.as_slice());
+        drop(encoded);
+        drop(copy);
+        drop(credential);
     });
 }

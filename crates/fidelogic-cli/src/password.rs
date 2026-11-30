@@ -10,12 +10,12 @@
 //! 1. UTF-8 として解釈する。
 //! 2. PRECIS の `OpaqueString` プロファイル (RFC 8265 Section 4.2) を、コアの実装の範囲で適用する。
 //!    非 ASCII の空白は ASCII の空白に置き換える。大文字と小文字は区別する。
+//!    NFC (Unicode 18.0.0 の表による完全な正規化) を行う。
 //!    制御文字などの禁止された文字を含む入力は拒否する。
 //!
-//! コアの正準合成は、NFC の一部だけを行う。対象は、一部のラテン文字とダイアクリティカルマークの組と、
-//! ハングル字母である (`fidelogic_core` の `compose_pair`)。それ以外の分解された文字 (かなと結合濁点など) は、
-//! 合成せずに別のバイト列として扱う。合成済みの文字で入力した場合と、分解された文字で入力した場合は、
-//! 異なるパスワードになる。
+//! NFC により、合成済みの文字で入力した場合と、分解された文字 (かなと結合濁点など) で入力した場合は、
+//! 同じパスワードになる。正規化の結果が変わると、作成済みの Vault を解錠できなくなる。
+//! 未割り当てのコードポイントは拒否せず、分解を持たない文字として扱う。
 //!
 //! 長さの下限と、文字種の条件は設けない。空の入力は拒否する。
 //!
@@ -110,16 +110,28 @@ mod tests {
         }
     }
 
-    /// コアの正準合成の対象外の組は、合成しない。
+    /// 合成済みの文字で入力しても、分解された文字で入力しても、同じパスワードになる (NFC)。
     /// この結果が変わると、作成済みの Vault を同じ入力で解錠できなくなる。
     #[test]
-    fn test_composition_outside_core_scope_is_kept() {
-        let decomposed = "\u{304b}\u{3099}";
-        assert_eq!(
-            canonical(decomposed.as_bytes()),
-            Ok(decomposed.as_bytes().to_vec()),
-            "かなと結合濁点を変えないことの確認に失敗。"
-        );
+    fn test_equivalent_inputs_give_same_password() {
+        let cases = [
+            ("かなと結合濁点", "\u{304c}", "\u{304b}\u{3099}"),
+            ("結合文字の順序", "\u{1ea1}\u{0301}", "a\u{0301}\u{0323}"),
+            ("オングストローム記号", "\u{00c5}", "\u{212b}"),
+            ("ハングル字母", "\u{ac01}", "\u{1100}\u{1161}\u{11a8}"),
+        ];
+        for (name, composed, equivalent) in cases {
+            assert_eq!(
+                canonical(equivalent.as_bytes()),
+                Ok(composed.as_bytes().to_vec()),
+                "{name}の正準化に失敗。"
+            );
+            assert_eq!(
+                canonical(composed.as_bytes()),
+                Ok(composed.as_bytes().to_vec()),
+                "合成済みの{name}を変えないことの確認に失敗。"
+            );
+        }
     }
 
     #[test]
