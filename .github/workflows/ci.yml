@@ -135,3 +135,13 @@ jobs:
       # CLI と SDK の相互運用テストは、本番ビルドの Wasm と Node.js を使うため、このジョブで実行する。
       - name: Test interoperability between the CLI and the TypeScript SDK
         run: cargo test --release -p fidelogic-cli --test sdk_interop -- --ignored
+
+      # 実ブラウザのテストも、本番ビルドの Wasm と Node.js を使うため、このジョブで実行する。
+      # ブラウザの版は、`package-lock.json` が固定する `playwright-core` の版で決まる。
+      - name: Install browsers and their system dependencies
+        working-directory: packages/vault
+        run: npx --no-install playwright-core install --with-deps chromium firefox webkit
+
+      - name: Test the TypeScript package in browsers (Chromium, Firefox, WebKit)
+        working-directory: packages/vault
+        run: npm run test:browser
