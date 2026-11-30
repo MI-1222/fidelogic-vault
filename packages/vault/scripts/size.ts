@@ -4,10 +4,12 @@
  * メインスレッドと Worker の入口をそれぞれ 1 つに束ねて minify し、
  * Brotli (品質 11) で圧縮した後のバイト数の和を上限と比べる。
  * あわせて、次の 2 点を確かめる。実行時の依存が無いこと。
- * `src/` の実行されるコードが、すべて計測の対象に含まれること。
+ * `dist/` の実行されるコードが、すべて計測の対象に含まれること。
  *
- * 計測の値は配布物のサイズではない。出力の工程が決まるまで、`src/` から直接束ねて測る。
+ * 対象は、配布する `dist/` の JS (`scripts/build.ts` の出力) である。配布物は束ねずに出力するため、
+ * 計測の値は、利用側が同じ指定で束ねて圧縮した場合の目安になる。
  */
+import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { brotliCompressSync, constants } from "node:zlib";
@@ -17,7 +19,7 @@ import { build, type BuildOptions, type Metafile, transform } from "esbuild";
 export const MAX_WIRE_BYTES = 8192;
 
 /** 計測の入口。メインスレッドと Worker で、別々に読み込まれる。 */
-export const ENTRY_POINTS = ["src/index.ts", "src/worker.ts"] as const;
+export const ENTRY_POINTS = ["dist/index.js", "dist/worker.js"] as const;
 
 /** `package.json` の、配布先に依存を持ち込む指定。 */
 const RUNTIME_DEPENDENCY_FIELDS = [
@@ -28,8 +30,8 @@ const RUNTIME_DEPENDENCY_FIELDS = [
   "bundledDependencies",
 ] as const;
 
-/** 計測の対象になりうるソースの拡張子。型の宣言 (`.d.ts`) は、型を除くと空になる。 */
-const SOURCE_PATTERN = /\.([cm]?[jt]s|[jt]sx)$/;
+/** 実行されるファイルの拡張子。型の宣言 (`.d.ts`) は含まない。 */
+const SCRIPT_PATTERN = /\.([cm]?js|jsx)$/;
 
 const BUILD_OPTIONS = {
   bundle: true,
@@ -47,9 +49,9 @@ const BUILD_OPTIONS = {
  *
  * - `sizeExceeded`: Brotli の後のサイズの和が上限を超えた。
  * - `runtimeDependency`: `package.json` が実行時の依存を指定している。
- * - `externalInput`: `src/` の外のファイル (依存のパッケージを含む) を束ねている。
+ * - `externalInput`: `dist/` の外のファイル (依存のパッケージを含む) を束ねている。
  * - `externalImport`: 束ねられずに残るインポート (URL の指定など) がある。
- * - `unmeasuredSource`: 実行されるコードを持つのに、どの入口からも読まれないソースがある。
+ * - `unmeasuredSource`: 実行されるコードを持つのに、どの入口からも読まれないファイルがある。
  */
 export type SizeViolationKind =
   "sizeExceeded" | "runtimeDependency" | "externalInput" | "externalImport" | "unmeasuredSource";
@@ -103,13 +105,13 @@ async function checkDependencies(packageDir: string): Promise<SizeViolation[]> {
   }));
 }
 
-/** 束ねた内容が `src/` の中で完結しているかを調べる。 */
+/** 束ねた内容が `dist/` の中で完結しているかを調べる。 */
 function checkBundle(metafile: Metafile): SizeViolation[] {
   const external: SizeViolation[] = Object.keys(metafile.inputs)
-    .filter((input) => !input.startsWith("src/"))
+    .filter((input) => !input.startsWith("dist/"))
     .map((input) => ({
       kind: "externalInput",
-      message: `src の外のファイル ${input} の取り込みが原因で失敗しました。`,
+      message: `dist の外のファイル ${input} の取り込みが原因で失敗しました。`,
     }));
   const unresolved: SizeViolation[] = Object.values(metafile.outputs)
     .flatMap((output) => output.imports)
@@ -121,30 +123,26 @@ function checkBundle(metafile: Metafile): SizeViolation[] {
   return [...external, ...unresolved];
 }
 
-/** 束ねの入力に無いソースのうち、実行されるコードを持つものを調べる。 */
+/** 束ねの入力に無いファイルのうち、実行されるコードを持つものを調べる。 */
 async function checkUnmeasured(
   packageDir: string,
   measured: ReadonlySet<string>,
 ): Promise<SizeViolation[]> {
-  const names = await readdir(join(packageDir, "src"), { recursive: true });
+  const names = await readdir(join(packageDir, "dist"), { recursive: true });
   const violations: SizeViolation[] = [];
   for (const name of names.sort()) {
-    const path = `src/${name.replaceAll("\\", "/")}`;
-    const extension = SOURCE_PATTERN.exec(path)?.[1];
+    const path = `dist/${name.replaceAll("\\", "/")}`;
+    const extension = SCRIPT_PATTERN.exec(path)?.[1];
     if (extension === undefined || measured.has(path)) {
       continue;
     }
-    const loader = extension.endsWith("x")
-      ? (extension as "tsx" | "jsx")
-      : extension.endsWith("ts")
-        ? "ts"
-        : "js";
+    const loader = extension === "jsx" ? "jsx" : "js";
     const { code } = await transform(await readFile(join(packageDir, path), "utf8"), {
       loader,
       minify: true,
       format: "esm",
     });
-    // 型だけのファイルは、型を除くと空になる。
+    // 型だけのソースの出力 (`export {};` とコメント) は、minify すると空になる。
     if (code.trim() !== "") {
       violations.push({
         kind: "unmeasuredSource",
@@ -158,15 +156,18 @@ async function checkUnmeasured(
 /**
  * パッケージの JS のサイズと依存を調べる。
  *
- * @param packageDir `package.json` と `src/` を持つディレクトリ。
+ * @param packageDir `package.json` と、組み立て済みの `dist/` を持つディレクトリ。
  * @returns 入口ごとのサイズと、違反の一覧。違反があっても例外にしない。
- * @throws 入口が無いか、インポートを解決できないなど、束ねられない場合。
+ * @throws `dist/` か入口が無いか、インポートを解決できないなど、束ねられない場合。
  */
 export async function measureSize(
   packageDir: string,
   options: MeasureOptions = {},
 ): Promise<SizeReport> {
   const maxWireBytes = options.maxWireBytes ?? MAX_WIRE_BYTES;
+  if (!existsSync(join(packageDir, "dist"))) {
+    throw new Error("dist が無いため、計測に失敗しました。npm run build を先に実行してください。");
+  }
   const violations = await checkDependencies(packageDir);
   const bundles: BundleSize[] = [];
   const measured = new Set<string>();

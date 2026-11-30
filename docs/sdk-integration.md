@@ -19,17 +19,26 @@ SDK が守るのは、Wasm の線形メモリと、SDK が受け渡す `Uint8Arr
 
 ## 配置するファイル
 
-SDK は次の 3 つのファイルからなる。
+パッケージはまだ npm に公開していない。[再現可能なビルド](reproducible-build.md) の手順で作る tarball をインストールして使う。パッケージの `dist/` には次のファイルがある。
 
-- ページが読み込む SDK のモジュール
-- `worker.js`: セッションの Worker の入口
-- `vault.wasm`: `profile-vault` の本番ビルド
+| ファイル | 内容 |
+| :-- | :-- |
+| `index.js` と、ここに挙げていない JS | ページが読み込む SDK のモジュール。型定義 (`.d.ts`) が付く |
+| `worker.js` | セッションの Worker の入口。同じディレクトリのモジュールを読み込むため、単独では動かない |
+| `vault.wasm` | `profile-vault` の本番ビルド |
+| `integrity.json` | `vault.wasm` の SHA-256 (16 進) と、SRI の書式の SHA-384 |
 
-既定では、`worker.js` と `vault.wasm` を SDK のモジュールと同じディレクトリから読み込む (`import.meta.url` からの相対の URL)。バンドラーでページのスクリプトに束ねると、この URL は束ねた後のファイルを基準にする。束ねる場合は `VaultClient.load` の `url` と `createWorker` で、配置した場所を指定する。
+パッケージ名では、入口の `@fidelogic/vault` のほかに、`@fidelogic/vault/worker.js`、`@fidelogic/vault/vault.wasm`、`@fidelogic/vault/integrity.json` を参照できる。
+
+束ねずに配信する場合は、`dist/` をディレクトリごと配置する。既定では、`worker.js` と `vault.wasm` を SDK のモジュールと同じディレクトリから読み込む (`import.meta.url` からの相対の URL)。バンドラーでページのスクリプトに束ねると、この URL は束ねた後のファイルを基準にする。束ねる場合は `worker.js` も入口の 1 つとして束ね、`VaultClient.load` の `url` と `createWorker` で、配置した場所を指定する。
+
+`integrity` には、`integrity.json` の `vault.wasm` の `integrity` の値を指定する。次は JSON を読み込めるバンドラーで束ねる場合の例である。
 
 ```ts
+import integrity from '@fidelogic/vault/integrity.json' with { type: 'json' };
+
 const client = await VaultClient.load(
-  { url: new URL('./vault.wasm', import.meta.url), integrity: 'sha384-...' },
+  { url: new URL('./vault.wasm', import.meta.url), integrity: integrity['vault.wasm'].integrity },
   { createWorker: moduleWorkerFactory(new URL('./worker.js', import.meta.url)) },
 );
 ```
@@ -104,7 +113,7 @@ export function moduleWorkerFactory(workerUrl: URL): () => WorkerPort {
 
 ## SRI
 
-- `vault.wasm`: SDK が `integrity` を必須にし、`fetch` で検証する。`VaultClient.load` にコンパイル済みのモジュール (`module`) を渡す場合は、SDK は取得も検証も行わないため、モジュールの完全性はアプリが確かめる
+- `vault.wasm`: SDK が `integrity` を必須にし、`fetch` で検証する。`VaultClient.load` にコンパイル済みのモジュール (`module`) を渡す場合は、SDK は取得も検証も行わないため、モジュールの完全性はアプリが確かめる。`integrity.json` の値は Wasm と同じパッケージから得るため、この値で検知できるのは配信の経路やサーバーでの改変で、パッケージ自体の改ざんは検知できない
 - ページのスクリプト: SDK やアプリのスクリプトをページと別のオリジン (CDN など) から配る場合は、`<script>` に `integrity` と `crossorigin` を付ける。ページの HTML と同じサーバーから配る場合は、SRI を付けても、そのサーバーの改ざんは防げない (改ざんした側がハッシュも書き換えられる)
 - `worker.js`: `Worker` のコンストラクターには `integrity` を指定する口が無いため、SRI で固定できない。ページと同じオリジンから配り、CSP の `worker-src` と、上の Trusted Types のポリシーで、起動できる URL を 1 つに絞る
 
@@ -180,7 +189,7 @@ SDK は Vault を保管しない。保管先、タブ間の排他、世代の照
 
 ## 確かめていること
 
-SDK とサンプルの挙動は `packages/vault/browser-test/` の実ブラウザのテスト (Chromium 159、Firefox 159、WebKit 27.2) で確かめている。COOP、COEP、CORP の各ヘッダーの働きの説明は各仕様によるもので、テストで確かめたのは、サンプルで `crossOriginIsolated` が `true` になることである。
+SDK とサンプルの挙動は `packages/vault/browser-test/` の実ブラウザのテスト (Chromium 159、Firefox 159、WebKit 27.2) で確かめている。COOP、COEP、CORP の各ヘッダーの働きの説明は各仕様によるもので、テストで確かめたのは、サンプルで `crossOriginIsolated` が `true` になることである。サンプルのテストは `src/` を束ねて配信し、ほかのテストは配布物と同じ工程で組み立てた `dist/` を配信する。
 
 - `policy.test.ts`: CSP に `'wasm-unsafe-eval'` が無い場合の失敗、Worker の CSP の違い、Trusted Types の強制で既定の Worker の生成が失敗すること
 - `sample.test.ts`: 上の CSP、Trusted Types の強制、COOP / COEP の下でのサンプルの操作、`crossOriginIsolated`、タブ間の排他、`rollbackDetected`、書き込みの失敗からの保存し直し

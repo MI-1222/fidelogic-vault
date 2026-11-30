@@ -14,4 +14,4 @@
 
 ブラウザのアプリに SDK を組み込むときにアプリの側で行うこと (CSP、Trusted Types、SRI、COOP / COEP、平文の扱い、保管と排他) は、[SDK の導入の手引き](docs/sdk-integration.md) にまとめている。
 
-配布する `vault.wasm` をソースから作り直して比べる手順は、[配布物の再現可能なビルド](docs/reproducible-build.md) にまとめている。
+配布する `vault.wasm` と npm パッケージをソースから作り直して比べる手順は、[配布物の再現可能なビルド](docs/reproducible-build.md) にまとめている。

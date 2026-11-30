@@ -1,7 +1,7 @@
 /**
  * JS のサイズゲート (`scripts/size.ts`、`scripts/check-size.ts`) のテスト。
  *
- * 一時ディレクトリに仮のパッケージを作って測る。
+ * 一時ディレクトリに、組み立て済みの `dist/` を持つ仮のパッケージを作って測る。
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { brotliCompressSync, constants } from "node:zlib";
 import { build } from "esbuild";
 import {
@@ -20,12 +21,14 @@ import {
 } from "../scripts/size.ts";
 
 const CLI = fileURLToPath(new URL("../scripts/check-size.ts", import.meta.url));
+const BUILD_CLI = fileURLToPath(new URL("../scripts/build.ts", import.meta.url));
+const PACKAGE_DIR = fileURLToPath(new URL("..", import.meta.url));
 
 /** 最小の仮のパッケージ。 */
 const BASE_FILES: Readonly<Record<string, string>> = {
   "package.json": JSON.stringify({ name: "fixture", type: "module" }),
-  "src/index.ts": "export const main: number = 1;\n",
-  "src/worker.ts": 'self.postMessage("ready");\n',
+  "dist/index.js": "export const main = 1;\n",
+  "dist/worker.js": 'self.postMessage("ready");\n',
 };
 
 /** 仮のパッケージを作る。テストの終了時に削除する。値が `undefined` のファイルは作らない。 */
@@ -57,7 +60,7 @@ function noise(length: number): string {
     state ^= state << 5;
     text += (state >>> 0).toString(36);
   }
-  return `export const noise: string = "${text.slice(0, length)}";\n`;
+  return `export const noise = "${text.slice(0, length)}";\n`;
 }
 
 /** 違反の種類を返す。 */
@@ -69,14 +72,14 @@ async function violationKinds(directory: string): Promise<SizeViolationKind[]> {
 describe("サイズの計測", () => {
   test("上限は 8 KiB で、入口はメインスレッドと Worker の 2 つである", () => {
     assert.equal(MAX_WIRE_BYTES, 8192);
-    assert.deepEqual(ENTRY_POINTS, ["src/index.ts", "src/worker.ts"]);
+    assert.deepEqual(ENTRY_POINTS, ["dist/index.js", "dist/worker.js"]);
   });
 
   test("入口ごとに束ねて minify し、Brotli の後の和を返す", async (context) => {
     const directory = await fixture(context, {
-      "src/index.ts": 'export { helper } from "./helper.ts";\n',
-      "src/helper.ts": `// ${"c".repeat(500)}\n/*! ${"l".repeat(500)} */\nexport function helper(argumentName: number): number {\n  return argumentName + 1;\n}\n`,
-      "src/worker.ts": 'import { helper } from "./helper.ts";\nself.postMessage(helper(1));\n',
+      "dist/index.js": 'export { helper } from "./helper.js";\n',
+      "dist/helper.js": `// ${"c".repeat(500)}\n/*! ${"l".repeat(500)} */\nexport function helper(argumentName) {\n  return argumentName + 1;\n}\n`,
+      "dist/worker.js": 'import { helper } from "./helper.js";\nself.postMessage(helper(1));\n',
     });
 
     const report = await measureSize(directory);
@@ -85,7 +88,7 @@ describe("サイズの計測", () => {
     assert.equal(report.maxWireBytes, MAX_WIRE_BYTES);
     assert.deepEqual(
       report.bundles.map((bundle) => bundle.entryPoint),
-      ["src/index.ts", "src/worker.ts"],
+      ["dist/index.js", "dist/worker.js"],
     );
     for (const bundle of report.bundles) {
       // 期待値は、同じ指定の束ねと Brotli (品質 11) を、テストの側で行って求める。
@@ -115,9 +118,8 @@ describe("サイズの計測", () => {
   });
 
   test("ES2022 に無い構文は、書き換えた後のサイズを測る", async (context) => {
-    const source =
-      "export async function use(resource: AsyncDisposable): Promise<void> {\n  await using held = resource;\n}\n";
-    const directory = await fixture(context, { "src/index.ts": source });
+    const source = "export async function use(resource) {\n  await using held = resource;\n}\n";
+    const directory = await fixture(context, { "dist/index.js": source });
 
     const [main] = (await measureSize(directory)).bundles;
 
@@ -130,19 +132,19 @@ describe("サイズの計測", () => {
     const source = [
       "export class Held {",
       "  #value = 1;",
-      "  read(): number {",
+      "  read() {",
       "    return this.#value;",
       "  }",
       "}",
-      "export const pattern: RegExp = /[a]/v;",
+      "export const pattern = /[a]/v;",
       "",
     ].join("\n");
-    const directory = await fixture(context, { "src/index.ts": source });
+    const directory = await fixture(context, { "dist/index.js": source });
 
     const [main] = (await measureSize(directory)).bundles;
     const expected = await build({
       absWorkingDir: directory,
-      entryPoints: ["src/index.ts"],
+      entryPoints: ["dist/index.js"],
       bundle: true,
       minify: true,
       format: "esm",
@@ -167,7 +169,7 @@ describe("サイズの計測", () => {
   test("非 ASCII の文字は UTF-8 のまま出力して測る", async (context) => {
     const text = "失敗しました。".repeat(20);
     const directory = await fixture(context, {
-      "src/index.ts": `export const message: string = "${text}";\n`,
+      "dist/index.js": `export const message = "${text}";\n`,
     });
 
     const [main] = (await measureSize(directory)).bundles;
@@ -193,9 +195,9 @@ describe("サイズの計測", () => {
 
   test("各入口が上限以内でも、和が超えると失敗する", async (context) => {
     const directory = await fixture(context, {
-      "src/index.ts": noise(8_000),
-      "src/worker.ts": `import { noise } from "./other.ts";\nself.postMessage(noise);\n`,
-      "src/other.ts": noise(8_000),
+      "dist/index.js": noise(8_000),
+      "dist/worker.js": `import { noise } from "./other.js";\nself.postMessage(noise);\n`,
+      "dist/other.js": noise(8_000),
     });
 
     const report = await measureSize(directory);
@@ -222,14 +224,24 @@ describe("サイズの計測", () => {
   });
 
   test("入口が無い場合は失敗する", async (context) => {
-    const directory = await fixture(context, { "src/worker.ts": undefined });
+    const directory = await fixture(context, { "dist/worker.js": undefined });
 
-    await assert.rejects(measureSize(directory), /src\/worker\.ts/);
+    await assert.rejects(measureSize(directory), /dist\/worker\.js/);
+  });
+
+  test("dist が無い場合は、組み立てを促して失敗する", async (context) => {
+    const directory = await fixture(context, {
+      "dist/index.js": undefined,
+      "dist/worker.js": undefined,
+      "src/index.ts": "export const main: number = 1;\n",
+    });
+
+    await assert.rejects(measureSize(directory), /dist が無い.*npm run build/);
   });
 
   test("解決できないインポートがある場合は失敗する", async (context) => {
     const directory = await fixture(context, {
-      "src/index.ts": 'export { missing } from "missing-package";\n',
+      "dist/index.js": 'export { missing } from "missing-package";\n',
     });
 
     await assert.rejects(measureSize(directory), /missing-package/);
@@ -278,7 +290,7 @@ describe("実行時の依存の検査", () => {
 
   test("node_modules のパッケージを束ねると違反になる", async (context) => {
     const directory = await fixture(context, {
-      "src/index.ts": 'export { left } from "left";\n',
+      "dist/index.js": 'export { left } from "left";\n',
       "node_modules/left/package.json": JSON.stringify({ name: "left", main: "src/index.js" }),
       "node_modules/left/src/index.js": "export const left = 1;\n",
     });
@@ -294,18 +306,19 @@ describe("実行時の依存の検査", () => {
 
   test("2 つの入口が同じ外部のファイルを読んでも、違反は 1 件になる", async (context) => {
     const directory = await fixture(context, {
-      "src/index.ts": 'export { outside } from "../outside.ts";\n',
-      "src/worker.ts": 'import { outside } from "../outside.ts";\nself.postMessage(outside);\n',
-      "outside.ts": "export const outside: number = 1;\n",
+      "dist/index.js": 'export { outside } from "../outside.js";\n',
+      "dist/worker.js": 'import { outside } from "../outside.js";\nself.postMessage(outside);\n',
+      "outside.js": "export const outside = 1;\n",
     });
 
     assert.deepEqual(await violationKinds(directory), ["externalInput"]);
   });
 
-  test("src の外のファイルを束ねると違反になる", async (context) => {
+  test("dist の外のファイルを束ねると違反になる", async (context) => {
     const directory = await fixture(context, {
-      "src/worker.ts": 'import { outside } from "../outside.ts";\nself.postMessage(outside);\n',
-      "outside.ts": "export const outside: number = 1;\n",
+      "dist/worker.js":
+        'import { outside } from "../src/outside.ts";\nself.postMessage(outside);\n',
+      "src/outside.ts": "export const outside: number = 1;\n",
     });
 
     assert.deepEqual(await violationKinds(directory), ["externalInput"]);
@@ -313,10 +326,10 @@ describe("実行時の依存の検査", () => {
 
   for (const [name, source] of [
     ["静的な", 'import "https://example.invalid/a.js";\n'],
-    ["動的な", 'export const load = (): unknown => import("https://example.invalid/a.js");\n'],
+    ["動的な", 'export const load = () => import("https://example.invalid/a.js");\n'],
   ] as const) {
     test(`URL からの${name}インポートは違反になる`, async (context) => {
-      const directory = await fixture(context, { "src/index.ts": source });
+      const directory = await fixture(context, { "dist/index.js": source });
 
       const report = await measureSize(directory);
 
@@ -331,16 +344,12 @@ describe("実行時の依存の検査", () => {
 
 describe("計測の対象の漏れの検査", () => {
   for (const [path, content] of [
-    ["src/extra.ts", "export const extra: number = 1;\n"],
-    ["src/nested/extra.ts", "export const extra: number = 1;\n"],
-    ["src/extra.mts", "export const extra: number = 1;\n"],
-    ["src/extra.js", "self.postMessage(1);\n"],
-    ["src/extra.mjs", "self.postMessage(1);\n"],
-    ["src/extra.cts", "export const extra: number = 1;\n"],
-    ["src/extra.cjs", "self.postMessage(1);\n"],
-    ["src/extra.tsx", "export const view: unknown = <b />;\n"],
-    ["src/extra.jsx", "export const view = <b />;\n"],
-    ["src/side-effect.ts", 'import "./index.ts";\n'],
+    ["dist/extra.js", "self.postMessage(1);\n"],
+    ["dist/nested/extra.js", "self.postMessage(1);\n"],
+    ["dist/extra.mjs", "self.postMessage(1);\n"],
+    ["dist/extra.cjs", "self.postMessage(1);\n"],
+    ["dist/extra.jsx", "export const view = <b />;\n"],
+    ["dist/side-effect.js", 'import "./index.js";\n'],
   ] as const) {
     test(`どの入口からも読まれない ${path} は違反になる`, async (context) => {
       const directory = await fixture(context, { [path]: content });
@@ -357,20 +366,27 @@ describe("計測の対象の漏れの検査", () => {
 
   test("読まれないファイルがコードでなければ違反にならない", async (context) => {
     const directory = await fixture(context, {
-      "src/data.json": '{ "a": 1 }\n',
-      "src/notes.md": "# notes\n",
-      "src/comment.ts": "// コメントだけのファイル。\n",
+      "dist/integrity.json": '{ "a": 1 }\n',
+      "dist/vault.wasm": "wasm",
+      "dist/comment.js": "// コメントだけのファイル。\n",
     });
 
     assert.deepEqual(await violationKinds(directory), []);
   });
 
-  test("型だけのファイルと型の宣言は、読まれなくてよい", async (context) => {
+  test("型だけのソースの出力と型の宣言は、読まれなくてよい", async (context) => {
     const directory = await fixture(context, {
-      "src/types.ts": "export interface Shape {\n  readonly size: number;\n}\n",
-      "src/global.d.ts": "declare const injected: number;\n",
-      "src/index.ts":
-        'import type { Shape } from "./types.ts";\nexport const shape: Shape = { size: 1 };\n',
+      "dist/types.js": "/** 型だけ。 */\nexport {};\n",
+      "dist/types.d.ts": "export interface Shape {\n  readonly size: number;\n}\n",
+      "dist/index.d.ts": "export declare const main = 1;\n",
+    });
+
+    assert.deepEqual(await violationKinds(directory), []);
+  });
+
+  test("dist の外のファイルは、漏れの対象にしない", async (context) => {
+    const directory = await fixture(context, {
+      "src/extra.js": "self.postMessage(1);\n",
     });
 
     assert.deepEqual(await violationKinds(directory), []);
@@ -395,9 +411,14 @@ function runCli(
 }
 
 describe("サイズゲートの実行", () => {
-  test("ディレクトリを省略すると、このパッケージを調べる", async () => {
-    const packageDir = fileURLToPath(new URL("..", import.meta.url));
-    const report = await measureSize(packageDir);
+  test("このパッケージは組み立ての後に、ディレクトリの指定なしで通る", async () => {
+    // このテストだけが、パッケージの `dist/` を書き換える。
+    const stale = join(PACKAGE_DIR, "dist", "stale.js");
+    await mkdir(dirname(stale), { recursive: true });
+    await writeFile(stale, "self.postMessage(1);\n");
+    await promisify(execFile)(process.execPath, [BUILD_CLI], { cwd: tmpdir() });
+    await assert.rejects(readFile(stale), { code: "ENOENT" });
+    const report = await measureSize(PACKAGE_DIR);
 
     const result = await new Promise<{ code: number; stdout: string }>((resolve) => {
       const env: NodeJS.ProcessEnv = { ...process.env };
@@ -426,7 +447,7 @@ describe("サイズゲートの実行", () => {
   });
 
   test("上限を超えると終了コード 1 で、違反を出力する", async (context) => {
-    const directory = await fixture(context, { "src/index.ts": noise(16_000), "summary.md": "" });
+    const directory = await fixture(context, { "dist/index.js": noise(16_000), "summary.md": "" });
     const summary = join(directory, "summary.md");
 
     const result = await runCli(directory, summary);
@@ -452,7 +473,7 @@ describe("サイズゲートの実行", () => {
   });
 
   test("束ねられない場合は 0 以外で終了する", async (context) => {
-    const directory = await fixture(context, { "src/worker.ts": undefined });
+    const directory = await fixture(context, { "dist/worker.js": undefined });
 
     const result = await runCli(directory);
 
@@ -470,7 +491,7 @@ describe("サイズゲートの実行", () => {
     assert.equal(result.code, 0, result.stderr);
     const written = await readFile(summary, "utf8");
     assert.ok(written.startsWith("前の内容\n"));
-    assert.match(written, new RegExp(`src/worker\\.ts.*${report.bundles[1]?.wireBytes} bytes`));
+    assert.match(written, new RegExp(`dist/worker\\.js.*${report.bundles[1]?.wireBytes} bytes`));
     assert.match(written, new RegExp(`合計.*${report.totalWireBytes} bytes.*PASS`));
   });
 });

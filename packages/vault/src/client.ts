@@ -1,3 +1,5 @@
+// 公開の型が使う `Disposable` の定義を、利用側の `lib` の指定に頼らず読み込ませる。
+/// <reference lib="esnext.disposable" preserve="true" />
 /**
  * `@fidelogic/vault` の公開の API。
  *

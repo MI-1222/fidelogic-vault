@@ -2,7 +2,8 @@
  * JS のサイズゲートの実行。違反があれば終了コード 1 で終わる。
  *
  * 使い方: `node scripts/check-size.ts [パッケージのディレクトリ]`。
- * 省略した場合は、このスクリプトのあるパッケージを調べる。
+ * 省略した場合は、このスクリプトのあるパッケージを調べる。対象の `dist/` は、事前に組み立てておく
+ * (`npm run size` は、組み立ててから調べる)。
  * `GITHUB_STEP_SUMMARY` がある場合は、結果の表を追記する。
  */
 import { appendFile } from "node:fs/promises";
