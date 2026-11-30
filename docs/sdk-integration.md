@@ -53,7 +53,15 @@ SDK はセッションごとに Worker を起動するため、Worker を起動�
 
 ## 配置するファイル
 
-パッケージはまだ npm に公開していない。[再現可能なビルド](reproducible-build.md) の手順で作る tarball をインストールして使う。パッケージの `dist/` には次のファイルがある。
+パッケージは npm には公開せず、GitHub Release に tarball を添付して配布する。Release の tarball の URL を指定してインストールする。
+
+```bash
+npm install https://github.com/<owner>/<repo>/releases/download/v<版>/fidelogic-vault-<版>.tgz
+```
+
+ロックファイルには、tarball の URL と `integrity` が記録される。インストールの前に、[配布物を確かめる](reproducible-build.md#配布物を確かめる) 手順で、ハッシュと来歴の証明を確かめられる。[再現可能なビルド](reproducible-build.md) の手順で作り直した tarball も、同じようにインストールできる。
+
+パッケージの `dist/` には次のファイルがある。
 
 | ファイル | 内容 |
 | :-- | :-- |
