@@ -58,13 +58,30 @@ CI は [check_reproducible_build.sh](../scripts/ci/check_reproducible_build.sh) 
 
 通常の CI は `Dockerfile.dist` のコンテナではビルドしない。逆アセンブル検査の対象は検査用のビルドで、配布するビルドとは別のバイナリである ([保証の範囲](assurance-scope.md))。
 
-## npm への公開
+## GitHub Release での配布
 
-公開は [release.yml](../.github/workflows/release.yml) で行う。手動で起動し、`main` からの起動だけを受け付ける。
+配布は [release.yml](../.github/workflows/release.yml) で行い、GitHub Release の下書きを作る。npm には公開しない。手動で起動し、`main` からの起動だけを受け付ける。
 
 1. 通常の CI と同じ検査を、Cargo のキャッシュを使わずに実行する。あわせて、開発用の依存を `npm audit` で検査する
-2. `Dockerfile.dist` のコンテナで `vault.wasm` と tarball を作る。tarball に `LICENSE` があることと、tarball の `dist/` が手順 1 で検査した `dist/` と同じであることを確かめる (比べる値は [digest_package_dist.sh](../scripts/ci/digest_package_dist.sh) で求める)
-3. 別のジョブで、ハッシュを照合した tarball を `npm stage publish` で登録する。このジョブはリポジトリのコードを取得しない。npm の認証には Trusted Publishing (OIDC) を使い、来歴 (provenance) を付ける
-4. 登録した版は、npm のサイトで 2 要素認証によって承認するまで公開されない
+2. `Dockerfile.dist` のコンテナで `vault.wasm` と tarball を作る。tarball に `LICENSE` があることと、tarball の `dist/` が手順 1 で検査した `dist/` と同じであることを確かめる (比べる値は [digest_package_dist.sh](../scripts/ci/digest_package_dist.sh) で求める)。tarball の `package.json` の版が `0.0.0` (未公開を表す値) でなく、tarball の名前と合うことも確かめる ([check_release_version.sh](../scripts/ci/check_release_version.sh))
+3. 別のジョブで、ハッシュを照合した `vault.wasm` と tarball に、GitHub の artifact attestation で来歴の証明を付ける
+4. さらに別のジョブで、タグ `v<版>` と、同じ版の Release (下書きを含む) が無いことを確かめる。そのうえで Release の下書きを作り、`vault.wasm`、tarball、両者の SHA-256 の一覧 (`SHA256SUMS`) を添付する
+5. 下書きの Release は一覧に出ない。タグ `v<版>` は Release の公開の時に作られ、手順 1 で検査したコミットを指す。公開の前に同じ名前のタグが作られた場合は、そのタグが使われる
 
-手順 2 の `vault.wasm`、tarball、両者の SHA-256 の一覧 (`SHA256SUMS`) は、ワークフローの実行結果の成果物として 7 日間取得できる。
+手順 3 と 4 のジョブはリポジトリのコードを取得せず、手順 2 のジョブから受け取ったファイルのハッシュを照合してから使う。証明を付ける権限 (`id-token: write`、`attestations: write`) と Release を作る権限 (`contents: write`) は、それぞれのジョブにだけ与える。手順 2 の 3 つのファイルは、ワークフローの実行結果の成果物としても 7 日間取得できる。
+
+来歴の証明は、下書きと違い、作った時点で公開される。公開リポジトリのため、Sigstore の公開の透明性ログにも記録される。記録されるのはファイルのハッシュ、ワークフロー、コミットで、ファイルそのものは含まない。
+
+### 配布物を確かめる
+
+Release の 3 つのファイルを同じディレクトリに置いて、次を実行する。`<owner>/<repo>` はこのリポジトリである。Release の本文には、名前を埋めたコマンドを載せる。`gh attestation verify` には GitHub CLI が要る。
+
+```bash
+sha256sum --check SHA256SUMS    # macOS では shasum -a 256 --check SHA256SUMS
+gh attestation verify fidelogic-vault-<版>.tgz --repo <owner>/<repo> \
+  --signer-workflow <owner>/<repo>/.github/workflows/release.yml
+gh attestation verify vault.wasm --repo <owner>/<repo> \
+  --signer-workflow <owner>/<repo>/.github/workflows/release.yml
+```
+
+証明が示すのは、ファイルがこのリポジトリの `release.yml` の実行で作られたことと、その実行のコミットである。ソースの内容が正しいことは示さない。ファイルがそのコミットのソースから作られたことは、[作り直して比べる](#作り直して比べる) 手順で、証明とは別に確かめられる。

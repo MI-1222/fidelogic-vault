@@ -1,8 +1,13 @@
 {
   "name": "@fidelogic/vault",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MI-1222/fidelogic-vault.git",
+    "directory": "packages/vault"
+  },
   "type": "module",
   "exports": {
     ".": {

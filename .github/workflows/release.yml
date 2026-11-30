@@ -1,14 +1,14 @@
 name: Release
 
-# `packages/vault` を npm へ公開する。手動で起動し、`main` からの起動だけを受け付ける。
-# 公開は `npm stage publish` で行う。npm のサイトで 2 要素認証により承認するまで、利用者には配布されない。
-# 認証は npm の Trusted Publishing (OIDC) で行い、長期間有効なトークンは使わない。
+# `packages/vault` の配布物を、GitHub Release の下書きとして登録する。手動で起動し、`main` からの起動だけを受け付ける。
+# タグ `v<版>` は公開の時に作られ、検査したコミットを指す。公開の前に同じ名前のタグが作られた場合は、そのタグが使われる。
+# 配布するファイルには、GitHub の artifact attestation で来歴の証明を付ける。npm には公開しない。
 "on":
   workflow_dispatch:
 
-# 公開を並行させず、途中で取り消さない。`ci.yml` の concurrency の名前と重ならないようにする。
+# 配布を並行させず、途中で取り消さない。`ci.yml` の concurrency の名前と重ならないようにする。
 concurrency:
-  group: release-npm
+  group: release
   cancel-in-progress: false
 
 permissions:
@@ -23,7 +23,7 @@ jobs:
     with:
       disable-cache: true
 
-  # 開発用の依存の既知の脆弱性を検査する。新しい指摘で止まるのは公開だけにするため、通常の CI には含めない。
+  # 開発用の依存の既知の脆弱性を検査する。新しい指摘で止まるのは配布だけにするため、通常の CI には含めない。
   npm-audit:
     name: Audit npm dependencies
     if: github.ref == 'refs/heads/main'
@@ -52,6 +52,7 @@ jobs:
     outputs:
       tarball: ${{ steps.verify.outputs.tarball }}
       tarball-sha256: ${{ steps.verify.outputs.tarball-sha256 }}
+      version: ${{ steps.verify.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,6 +62,7 @@ jobs:
       - name: Build vault.wasm and the npm package in the reference container
         run: ./scripts/docker_build_dist.sh "${RUNNER_TEMP}/release"
 
+      # 版の検査は証明の前に行い、未公開を表す 0.0.0 の配布物に証明を付けない。
       - name: Verify the package against the checked output
         id: verify
         env:
@@ -74,39 +76,37 @@ jobs:
             exit 1
           fi
           "${GITHUB_WORKSPACE}/scripts/ci/verify_release_package.sh" "${tarballs[0]}" "${CHECKED_DIST_DIGEST}"
+          version="$("${GITHUB_WORKSPACE}/scripts/ci/check_release_version.sh" "${tarballs[0]}")"
           sha256sum vault.wasm "${tarballs[0]}" > SHA256SUMS
           cat SHA256SUMS
-          echo "tarball=${tarballs[0]}" >> "${GITHUB_OUTPUT}"
-          echo "tarball-sha256=$(sha256sum "${tarballs[0]}" | cut -d ' ' -f 1)" >> "${GITHUB_OUTPUT}"
+          {
+            echo "tarball=${tarballs[0]}"
+            echo "tarball-sha256=$(sha256sum "${tarballs[0]}" | cut -d ' ' -f 1)"
+            echo "version=${version}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Upload the release files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: npm-package
+          name: release-files
           path: ${{ runner.temp }}/release
           if-no-files-found: error
           retention-days: 7
 
-  # リポジトリのコードを取得せず、照合した tarball だけを扱う。OIDC のトークンを要求できるのは、このジョブだけである。
-  publish:
-    name: Stage the package on npm
+  # リポジトリのコードを取得せず、照合したファイルだけを扱う。OIDC のトークンを要求できるのは、このジョブだけである。
+  attest:
+    name: Attest the release files
     needs: build
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     permissions:
       id-token: write
+      attestations: write
     steps:
-      # 同梱の npm (11.19.1) は、`npm stage publish` (11.15.0 以上) と Trusted Publishing (11.5.1 以上) に対応する。
-      - name: Install Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24.22.3
-          package-manager-cache: false
-
       - name: Download the release files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: npm-package
+          name: release-files
           path: ${{ runner.temp }}/release
 
       - name: Verify the downloaded files
@@ -118,9 +118,91 @@ jobs:
           sha256sum --check --strict SHA256SUMS
           echo "${TARBALL_SHA256}  ${TARBALL}" | sha256sum --check --strict
 
-      # tarball を指定した公開では、パッケージのスクリプトは実行されない。
-      - name: Stage the package for publishing
+      # 照合した `SHA256SUMS` の 2 ファイル (`vault.wasm` と tarball) を、証明の対象にする。
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/release/SHA256SUMS
+
+  # リポジトリのコードを取得せず、照合したファイルだけを扱う。Release を作れるのは、このジョブだけである。
+  release:
+    name: Create a draft release
+    needs: [build, attest]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/release
+
+      - name: Verify the downloaded files
         working-directory: ${{ runner.temp }}/release
         env:
           TARBALL: ${{ needs.build.outputs.tarball }}
-        run: npm stage publish --provenance "./${TARBALL}"
+          TARBALL_SHA256: ${{ needs.build.outputs.tarball-sha256 }}
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          echo "${TARBALL_SHA256}  ${TARBALL}" | sha256sum --check --strict
+
+      # 下書きの Release は、`contents: write` の権限でだけ一覧に現れる。
+      - name: Check that the version is unreleased
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tag="v${VERSION}"
+          tag_refs="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${tag}" --jq '.[].ref')"
+          if grep -Fxq "refs/tags/${tag}" <<< "${tag_refs}"; then
+            echo "Error: タグ ${tag} が既にあるため、下書きの作成を中止しました。" >&2
+            exit 1
+          fi
+          release_tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[].tag_name')"
+          if grep -Fxq "${tag}" <<< "${release_tags}"; then
+            echo "Error: ${tag} の Release (下書きを含む) が既にあるため、下書きの作成を中止しました。" >&2
+            exit 1
+          fi
+
+      - name: Write the release notes
+        working-directory: ${{ runner.temp }}/release
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          repository_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          {
+            printf '%s\n' "\`@fidelogic/vault\` ${VERSION} の配布物。npm には公開していない。" ''
+            printf '%s\n' "- コミット: ${GITHUB_SHA}"
+            printf '%s\n' "- 組み立てと検査: ${repository_url}/actions/runs/${GITHUB_RUN_ID}" ''
+            printf '%s\n' '## ファイル' '' '| ファイル | SHA-256 |' '| :-- | :-- |'
+            while read -r digest name; do
+              printf '%s\n' "| \`${name}\` | \`${digest}\` |"
+            done < SHA256SUMS
+            printf '%s\n' '' '## 確かめ方' '' '```sh' 'sha256sum --check SHA256SUMS'
+            for name in "${TARBALL}" vault.wasm; do
+              printf '%s\n' "gh attestation verify ${name} --repo ${GITHUB_REPOSITORY} --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/release.yml"
+            done
+            printf '%s\n' '```' '' '## 導入' '' '```sh'
+            printf '%s\n' "npm install ${repository_url}/releases/download/v${VERSION}/${TARBALL}"
+            printf '%s\n' '```'
+          } > "${RUNNER_TEMP}/release-notes.md"
+          cat "${RUNNER_TEMP}/release-notes.md"
+
+      # `--target` により、公開の時に作られるタグは、検査したコミットを指す。
+      - name: Create the draft release
+        working-directory: ${{ runner.temp }}/release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh release create "v${VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --draft \
+            --target "${GITHUB_SHA}" \
+            --title "v${VERSION}" \
+            --notes-file "${RUNNER_TEMP}/release-notes.md" \
+            vault.wasm "${TARBALL}" SHA256SUMS
