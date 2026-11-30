@@ -971,6 +971,8 @@ static SESSIONS: exclusive::TryLock<session::SessionTable> =
 
 /// セッションの表を排他的に借りて `operation` を実行する。
 ///
+/// `operation` は [`with_stack_wipe`] の中で実行し、戻った後に使ったスタックを消去する。
+///
 /// # Errors
 ///
 /// 表が使用中の場合は [`WasmStatusCode::InvalidState`]。`operation` は呼ばない。
@@ -992,7 +994,49 @@ fn with_table<R>(
     operation: impl FnOnce(&mut session::SessionTable) -> Result<R, WasmStatusCode>,
 ) -> Result<R, WasmStatusCode> {
     let mut sessions = table.try_lock().ok_or(WasmStatusCode::InvalidState)?;
-    operation(&mut sessions)
+    with_stack_wipe(|| operation(&mut sessions))
+}
+
+/// [`with_stack_wipe`] が消去するスタックの大きさ (バイト)。
+///
+/// 処理が使うスタックの深さより大きくする。本番ビルドの実測では、
+/// 最も深い作成とパスワードでの解錠で約 10 KiB である。鍵導出の作業メモリはヒープにあり、深さは鍵導出パラメータによらない。
+#[cfg(feature = "profile-vault")]
+const STACK_WIPE_LEN: usize = 64 * 1024;
+
+/// `body` を専用のフレームで実行し、戻った後に、そのフレームが使ったスタックの範囲を消去する。
+///
+/// 鍵導出、復号、正準化の処理は、鍵や平文の複製をスタックに置く。
+/// 移動元の値、依存クレートの局所変数、コンパイラが作る複製は、破棄時の消去の対象にならない。
+/// Wasm の線形メモリのスタックは呼び出しの後も内容を保つため、施錠や破棄の後も残る。
+///
+/// 消去は、`body` を実行したフレームと同じ位置に [`STACK_WIPE_LEN`] バイトの局所配列を置き、ゼロで上書きして行う。
+/// 消去の範囲は `body` が使ったスタックを覆う。ただし、`body` の戻り値はこの関数を呼んだフレームに残るため、秘密を返さない。
+/// レジスタと、Wasm エンジンが内部に置く値は対象外である。
+#[cfg(feature = "profile-vault")]
+fn with_stack_wipe<T>(body: impl FnOnce() -> T) -> T {
+    let result = run_in_own_frame(body);
+    wipe_stack();
+    result
+}
+
+/// `body` を、呼び出し元と別のフレームで実行する。
+///
+/// インライン化されると、`body` の局所変数が呼び出し元のフレームに置かれうる。そのフレームは [`wipe_stack`] の範囲の外にある。
+/// 現在のエクスポートでは、秘密の複製は `body` から呼ぶさらに深いフレームにあり、インライン化しても消去の範囲に入る。
+/// インライン化の判断が変わっても範囲から外れないための措置である。
+#[cfg(feature = "profile-vault")]
+#[inline(never)]
+fn run_in_own_frame<T>(body: impl FnOnce() -> T) -> T {
+    body()
+}
+
+/// 呼び出し元のスタックポインタから [`STACK_WIPE_LEN`] バイトの範囲をゼロで上書きする。
+#[cfg(feature = "profile-vault")]
+#[inline(never)]
+fn wipe_stack() {
+    let mut region = [0u8; STACK_WIPE_LEN];
+    fidelogic_core::zeroize::volatile_zeroize(&mut region);
 }
 
 /// 結果を状態コードの整数値にする。
@@ -1057,7 +1101,7 @@ fn release_host_buffer(buffer: HostBuffer) {
 
 /// [`fidelogic_wasm_vault_create`] の本体。鍵導出パラメータと乱数源を受け取る。
 ///
-/// `password` は、結果によらず戻る前にゼロ消去する。
+/// `password` は、結果によらず戻る前にゼロ消去する。作成の処理は [`with_stack_wipe`] の中で実行する。
 ///
 /// # Safety
 ///
@@ -1074,7 +1118,9 @@ where
     R: FnMut(&mut [u8]) -> Result<(), fidelogic_core::error::SystemError>,
 {
     // SAFETY: 出力先の条件は呼び出し元が保証する。
-    let result = unsafe { create_into(password, vault_out, code_out, params, fill_random) };
+    let result = with_stack_wipe(|| unsafe {
+        create_into(password, vault_out, code_out, params, fill_random)
+    });
     fidelogic_core::zeroize::volatile_zeroize(password);
     match result {
         Ok(()) => WasmStatusCode::Success,

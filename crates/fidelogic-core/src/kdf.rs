@@ -6,7 +6,7 @@
 //! WebAssembly (Wasm) やエッジ環境におけるシングルスレッド実行の差異を吸収する、
 //! パラメータ抽象化構造体 [`Argon2Params`] を定義する。
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use hkdf::Hkdf;
 use sha2::Sha256;
 
@@ -325,13 +325,24 @@ impl Argon2Params {
     }
 
     /// 構築済み `Argon2` インスタンスで鍵を導出し、失敗時は出力バッファを即座にゼロクリアする。
+    ///
+    /// 作業メモリ (`m_cost` KiB のブロック列) は、ここで確保し、成否によらず消去してから解放する。
+    /// 最後のブロックから出力を計算し直せるためである。
+    /// `Argon2::hash_password_into` は確保したブロックを消去せずに解放するため、使わない。
     fn hash_into_buffer(
         argon2: &Argon2<'_>,
         password: &[u8],
         salt: &[u8],
         out: &mut [u8],
     ) -> Result<(), CryptoError> {
-        if argon2.hash_password_into(password, salt, out).is_err() {
+        let mut blocks = ::zeroize::Zeroizing::new(alloc::vec![
+            Block::default();
+            argon2.params().block_count()
+        ]);
+        if argon2
+            .hash_password_into_with_memory(password, salt, out, &mut blocks[..])
+            .is_err()
+        {
             crate::zeroize::volatile_zeroize(out);
             return Err(CryptoError::KeyDerivationFailed);
         }
