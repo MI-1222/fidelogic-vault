@@ -89,16 +89,20 @@ after(async () => {
 });
 
 describe("基準のビルド環境", () => {
-  test("Node.js の版は、CI の指定と一致する", async () => {
+  test("Node.js の版は、CI と公開のワークフローの指定と一致する", async () => {
     const dockerfile = await readFile(new URL("../../../Dockerfile.dist", import.meta.url), "utf8");
-    const workflow = await readFile(
-      new URL("../../../.github/workflows/ci.yml", import.meta.url),
-      "utf8",
-    );
     const pinned = /^FROM node:(\d+\.\d+\.\d+)-/m.exec(dockerfile)?.[1];
-
     assert.ok(pinned !== undefined);
-    assert.equal(/node-version: (\S+)/.exec(workflow)?.[1], pinned);
+
+    for (const name of ["ci.yml", "release.yml"]) {
+      const workflow = await readFile(
+        new URL(`../../../.github/workflows/${name}`, import.meta.url),
+        "utf8",
+      );
+      const versions = [...workflow.matchAll(/node-version: (\S+)/g)].map((match) => match[1]);
+      assert.ok(versions.length > 0, name);
+      assert.deepEqual(new Set(versions), new Set([pinned]), name);
+    }
   });
 });
 

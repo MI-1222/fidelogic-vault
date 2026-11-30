@@ -56,4 +56,15 @@ CI は [check_reproducible_build.sh](../scripts/ci/check_reproducible_build.sh) 
 
 パッケージについては、`npm test` が同じ環境で 2 回組み立てた `dist/` の一致を確かめる。tarball の一致は CI では確かめていない。
 
-CI は `Dockerfile.dist` のコンテナではビルドしない。逆アセンブル検査の対象は検査用のビルドで、配布するビルドとは別のバイナリである ([保証の範囲](assurance-scope.md))。
+通常の CI は `Dockerfile.dist` のコンテナではビルドしない。逆アセンブル検査の対象は検査用のビルドで、配布するビルドとは別のバイナリである ([保証の範囲](assurance-scope.md))。
+
+## npm への公開
+
+公開は [release.yml](../.github/workflows/release.yml) で行う。手動で起動し、`main` からの起動だけを受け付ける。
+
+1. 通常の CI と同じ検査を、Cargo のキャッシュを使わずに実行する。あわせて、開発用の依存を `npm audit` で検査する
+2. `Dockerfile.dist` のコンテナで `vault.wasm` と tarball を作る。tarball に `LICENSE` があることと、tarball の `dist/` が手順 1 で検査した `dist/` と同じであることを確かめる (比べる値は [digest_package_dist.sh](../scripts/ci/digest_package_dist.sh) で求める)
+3. 別のジョブで、ハッシュを照合した tarball を `npm stage publish` で登録する。このジョブはリポジトリのコードを取得しない。npm の認証には Trusted Publishing (OIDC) を使い、来歴 (provenance) を付ける
+4. 登録した版は、npm のサイトで 2 要素認証によって承認するまで公開されない
+
+手順 2 の `vault.wasm`、tarball、両者の SHA-256 の一覧 (`SHA256SUMS`) は、ワークフローの実行結果の成果物として 7 日間取得できる。

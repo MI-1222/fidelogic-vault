@@ -5,6 +5,17 @@ name: CI
     branches: [main]
   pull_request:
     branches: [main]
+  # 公開のワークフロー (`release.yml`) が、公開の前の検査として呼び出す。
+  workflow_call:
+    inputs:
+      disable-cache:
+        description: Cargo のキャッシュを使わずに検査する。
+        type: boolean
+        default: false
+    outputs:
+      package-dist-digest:
+        description: 検査した npm パッケージの `dist/` の要約値 (`scripts/ci/digest_package_dist.sh`)。
+        value: ${{ jobs.wasm-size-and-zeroize-gate.outputs.package-dist-digest }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -43,6 +54,7 @@ jobs:
           rustc --version --verbose
 
       - name: Cache cargo dependencies
+        if: ${{ !inputs.disable-cache }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install cargo-audit
@@ -68,6 +80,8 @@ jobs:
   wasm-size-and-zeroize-gate:
     name: Wasm Size Gate & Zeroize DSE Audit
     runs-on: ubuntu-26.04
+    outputs:
+      package-dist-digest: ${{ steps.package-dist.outputs.digest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,6 +94,7 @@ jobs:
           rustc --version --verbose
 
       - name: Cache cargo dependencies
+        if: ${{ !inputs.disable-cache }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # Brotliの版はWireサイズの値に影響するため、コミットを指定してビルドする。
@@ -133,6 +148,13 @@ jobs:
       - name: Check the JavaScript size gate and runtime dependencies
         working-directory: packages/vault
         run: npm run size
+
+      # 公開のワークフローが公開する tarball と照合するために、検査の対象の `dist/` の要約値を記録する。
+      - name: Record the digest of the checked package output
+        id: package-dist
+        run: |
+          digest="$(./scripts/ci/digest_package_dist.sh packages/vault/dist)"
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
 
       - name: Test the TypeScript package against the production Wasm
         working-directory: packages/vault

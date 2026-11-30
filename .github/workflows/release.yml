@@ -1,0 +1,126 @@
+name: Release
+
+# `packages/vault` を npm へ公開する。手動で起動し、`main` からの起動だけを受け付ける。
+# 公開は `npm stage publish` で行う。npm のサイトで 2 要素認証により承認するまで、利用者には配布されない。
+# 認証は npm の Trusted Publishing (OIDC) で行い、長期間有効なトークンは使わない。
+"on":
+  workflow_dispatch:
+
+# 公開を並行させず、途中で取り消さない。`ci.yml` の concurrency の名前と重ならないようにする。
+concurrency:
+  group: release-npm
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # 通常の CI と同じ検査を、キャッシュを使わずに実行する。
+  checks:
+    name: Checks without caches
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+    with:
+      disable-cache: true
+
+  # 開発用の依存の既知の脆弱性を検査する。新しい指摘で止まるのは公開だけにするため、通常の CI には含めない。
+  npm-audit:
+    name: Audit npm dependencies
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+
+      - name: Audit the dependencies in the lockfile
+        working-directory: packages/vault
+        run: npm audit
+
+  # 基準の環境 (`Dockerfile.dist`) で配布物を作り、検査した `dist/` と照合する。
+  build:
+    name: Build the package in the reference environment
+    needs: [checks, npm-audit]
+    runs-on: ubuntu-26.04
+    outputs:
+      tarball: ${{ steps.verify.outputs.tarball }}
+      tarball-sha256: ${{ steps.verify.outputs.tarball-sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build vault.wasm and the npm package in the reference container
+        run: ./scripts/docker_build_dist.sh "${RUNNER_TEMP}/release"
+
+      - name: Verify the package against the checked output
+        id: verify
+        env:
+          CHECKED_DIST_DIGEST: ${{ needs.checks.outputs.package-dist-digest }}
+        run: |
+          cd "${RUNNER_TEMP}/release"
+          shopt -s nullglob
+          tarballs=(fidelogic-vault-*.tgz)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "Error: tarball が 1 つでないため、検証に失敗しました (${#tarballs[@]} 個)。" >&2
+            exit 1
+          fi
+          "${GITHUB_WORKSPACE}/scripts/ci/verify_release_package.sh" "${tarballs[0]}" "${CHECKED_DIST_DIGEST}"
+          sha256sum vault.wasm "${tarballs[0]}" > SHA256SUMS
+          cat SHA256SUMS
+          echo "tarball=${tarballs[0]}" >> "${GITHUB_OUTPUT}"
+          echo "tarball-sha256=$(sha256sum "${tarballs[0]}" | cut -d ' ' -f 1)" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 7
+
+  # リポジトリのコードを取得せず、照合した tarball だけを扱う。OIDC のトークンを要求できるのは、このジョブだけである。
+  publish:
+    name: Stage the package on npm
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    permissions:
+      id-token: write
+    steps:
+      # 同梱の npm (11.19.1) は、`npm stage publish` (11.15.0 以上) と Trusted Publishing (11.5.1 以上) に対応する。
+      - name: Install Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+
+      - name: Download the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/release
+
+      - name: Verify the downloaded files
+        working-directory: ${{ runner.temp }}/release
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          TARBALL_SHA256: ${{ needs.build.outputs.tarball-sha256 }}
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          echo "${TARBALL_SHA256}  ${TARBALL}" | sha256sum --check --strict
+
+      # tarball を指定した公開では、パッケージのスクリプトは実行されない。
+      - name: Stage the package for publishing
+        working-directory: ${{ runner.temp }}/release
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+        run: npm stage publish --provenance "./${TARBALL}"
