@@ -3,6 +3,7 @@ name = "fidelogic-core"
 description = "Core cryptographic and vault engine for fidelogic-vault"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 
 [features]
 default = ["std", "profile-vault"]

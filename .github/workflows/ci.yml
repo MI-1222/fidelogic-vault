@@ -10,13 +10,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# CIでは差分の再利用が効きにくいインクリメンタルビルドを無効にし、Cargoの出力に色を付ける。
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
 jobs:
   proofs-audit:
     name: Rocq Proofs & Axiom Audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run proofs and axiom audits in isolated container
         run: |
@@ -25,22 +30,23 @@ jobs:
 
   rust-lint-and-test:
     name: Rust Quality & no_std Guard
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # 版、コンポーネント、ターゲットは `rust-toolchain.toml` の指定に従う。
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100.0
-        with:
-          targets: wasm32-unknown-unknown
-          components: rustfmt, clippy
+        run: |
+          rustup set profile minimal
+          rustup toolchain install --no-self-update
+          rustc --version --verbose
 
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-audit
 
@@ -61,18 +67,20 @@ jobs:
 
   wasm-size-and-zeroize-gate:
     name: Wasm Size Gate & Zeroize DSE Audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # 版、コンポーネント、ターゲットは `rust-toolchain.toml` の指定に従う。
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100.0
-        with:
-          targets: wasm32-unknown-unknown
+        run: |
+          rustup set profile minimal
+          rustup toolchain install --no-self-update
+          rustc --version --verbose
 
       - name: Cache cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install system dependencies (brotli)
         run: |
@@ -83,7 +91,7 @@ jobs:
         run: ./scripts/ci/install_wasm_tools.sh
 
       - name: Install cargo-bloat
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-bloat
 
@@ -107,7 +115,7 @@ jobs:
 
       # TypeScript のテストは、サイズゲートが作る本番ビルドの Wasm を読むため、同じジョブで実行する。
       - name: Install Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24.22.3
           package-manager-cache: false
