@@ -11,3 +11,5 @@
 - ブラウザの JIT / AOT コンパイラが生成する機械語、CPU の投機的実行 (Spectre 系)、実行時間、JavaScript 側の処理は保証しない
 
 性質ごとの確認の方法と限界は、[保証の範囲](docs/assurance-scope.md) にまとめている。
+
+ブラウザのアプリに SDK を組み込むときにアプリの側で行うこと (CSP、Trusted Types、SRI、COOP / COEP、平文の扱い、保管と排他) は、[SDK の導入の手引き](docs/sdk-integration.md) にまとめている。
