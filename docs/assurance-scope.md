@@ -55,6 +55,7 @@ TLV のモジュール (`TlvSoundness`、`TlvTotality`、`TlvRoundtrip`) は、`
 
 - `EnvelopeFsm.v` は、状態遷移の手書きのモデルである。`locked_no_auth_dek_confidentiality` は、施錠状態から有効な認証イベントを経ない遷移では DEK が観測できないことを示す。`slot_multiplexing_soundness` は、有効なスロットが 1 つあれば解錠状態へ到達できることを示す
 - モデルは、メモリの内容と C ABI を扱わない。`envelope.rs` との対応は、単体テストで確かめる
+- バックアップ不変条件 (「PRF スロットが設定されているならば、健全な Slot 0 か Slot 2 が少なくとも 1 つある」) は、`EnvelopeFsm.v` の `backup_ok` で定義する。`slots_reachable_backup_ok` は、作成した構成から構成の変更を何回行っても、この条件が保たれることを示す。`prf_only_rejected`、`argon2id_removal_rejected`、`recovery_removal_rejected` は、PRF スロットだけの構成と最後のバックアップの削除が、状態によらず拒否されることを示す。`backup_ok_prf_loss_unlockable` は、条件を満たし、いずれかのスロットが健全な構成で、PRF スロットが未設定や破損になっても、モデルの制御状態が `Locked` から `Unlocked` へ到達できることを示す。Rust の `VaultEngine::set_slots` と `set_slot_status` は、条件を満たさない構成を拒否し、`seal_vault` は、満たさないスロットの一覧の保存を拒否する。モデルが扱うのは構成の変更だけで、保存の入口の検査と、TLV のスロットの一覧から構成を作る検査は扱わない。読み込みと解錠は条件を検査せず、`VaultEngine::new` と `from_slot_entries` も任意の構成を受け取る。そのため、Slot 1 だけの既存のファイルを読み込んだ構成や、`VaultEngine::new` に直接渡した構成は、定理の対象外である。対応は、`envelope.rs` の単体テストと `tests/slot_layout.rs` で確かめる
 
 ### ハンドル表
 

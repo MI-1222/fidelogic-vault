@@ -12,6 +12,8 @@
 //! - [`VaultEngine`] ⇄ `EnvelopeFsm.VaultMachineState` + `step` / `machine_step`
 //! - [`VaultEngine::is_safe_state`] ⇄ `EnvelopeFsm.SafeState` / `safe_stateb`
 //! - [`VaultEngine::observe_dek`] ⇄ `EnvelopeFsm.observe_dek`
+//! - [`KekSlots::satisfies_backup_invariant`] ⇄ `EnvelopeFsm.backup_okb` / `backup_ok`
+//! - [`VaultEngine::set_slots`] / [`VaultEngine::set_slot_status`] ⇄ `EnvelopeFsm.set_slots_model` / `set_slot_status_model` (`guarded_update`)
 
 use core::mem::ManuallyDrop;
 
@@ -278,6 +280,7 @@ impl KekSlots {
     /// Slot 1 が未設定の構成には、制約を課さない。
     ///
     /// 破損している ([`SlotStatus::Invalid`]) Slot 0 と Slot 2 は、バックアップに数えない。
+    /// `EnvelopeFsm.v` の `backup_okb` に対応する。
     /// 読み込みと解錠はこの条件を検査しない。構成を変える操作 ([`VaultEngine::set_slots`] など) だけが拒否に使う。
     #[inline]
     #[must_use]
