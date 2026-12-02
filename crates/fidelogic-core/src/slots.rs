@@ -67,7 +67,7 @@ pub const SLOT0_WRAPPED_DEK_LEN: usize =
 
 /// Slot 0 デコード時に許容する Argon2id メモリコスト安全上限 (KiB単位: 1 GiB)。
 ///
-/// 不正な Vault データによる Wasm 環境やネイティブ環境でのメモリ枯渇(OOM)を防止する。
+/// 不正な Vault データによる過大な指定を拒否する。上限内の値でも、環境によっては確保に失敗しうる。
 pub const MAX_SLOT0_M_COST: u32 = 1_048_576;
 
 /// Slot 0 デコード時に許容する Argon2id 時間コスト安全上限。
@@ -228,7 +228,7 @@ impl From<KdfKind> for u8 {
 ///
 /// [`KekSlotEntry::wrapped_dek`] 内に格納される固定長 100 バイトのバイナリ表現を扱う。
 /// KDF パラメータとソルトは AEAD 関連データ (AAD) にもバインドされ、
-/// パラメータダウングレードやスロット間のすり替えを検知する。
+/// パラメータの引き下げと、ヘッダーの不変部やスロット種別の不一致を検知する。
 ///
 /// ## バイナリ構造 (100バイト)
 /// | フィールド | サイズ | 内容 |
@@ -632,9 +632,10 @@ pub const SLOT_HEADER_BINDING_LEN: usize = 6;
 /// 保存のたびに進む世代カウンター `epoch_id` は含めない。
 /// これにより `epoch_id` を更新しても、各スロットの秘密による再ラップなしに既存スロットを解錠できる。
 ///
-/// スロットの AAD は巻き戻しを検知しない。巻き戻しの検知は
-/// [`VaultHeader::verify_epoch_progression`] と、`epoch_id` を含む [`VaultHeader::associated_data`] を
-/// 結合するエントリ側の AAD が担う。
+/// スロットの AAD は巻き戻しを検知しない。世代の混在の検知は、
+/// `epoch_id` を含む [`VaultHeader::associated_data`] を結合するエントリ側の AAD が担う。
+/// 保存する世代の検査には [`VaultHeader::verify_epoch_progression`] を使う。
+/// 読み込みの巻き戻しは、呼び出し側が確認済みの世代と比べる。
 #[inline]
 #[must_use]
 pub const fn slot_header_binding(header: &VaultHeader) -> [u8; SLOT_HEADER_BINDING_LEN] {
@@ -782,7 +783,7 @@ impl<const STACK_CAP: usize> core::ops::Deref for AadBuffer<STACK_CAP> {
 ///
 /// ドメイン分離プレフィックス, スロット識別子, KDF 種別, Argon2id パラメータ,
 /// ソルト, 呼び出し元が指定した `vault_aad` (通常は [`slot_header_binding`]) を結合し、
-/// パラメータのダウングレード攻撃やヘッダーとスロットの間のすり替えを検知する。
+/// パラメータの引き下げや、ヘッダーの不変部、スロット種別の不一致を検知する。
 /// 通常時はスタックバッファ ([`Slot0AadBuffer`]) 内でゼロアロケーションにて構築される。
 fn build_slot0_aad(
     params: &Argon2Params,
@@ -1579,7 +1580,7 @@ fn resolve_safe_hkdf_aad(
     }
 }
 
-/// Slot 0 (Argon2id + XChaCha20-Poly1305) と同等コストのダミー暗号演算を 1 回実行する。
+/// Slot 0 (Argon2id + XChaCha20-Poly1305) と同じ種別のダミー暗号演算を 1 回実行する。
 fn dummy_unwrap_slot0_traced(params: &Argon2Params, vault_aad: &[u8], trace: &mut SlotEvalTrace) {
     let effective_params = resolve_valid_argon2_params(params);
     let aad = resolve_safe_slot0_aad(&effective_params, &DUMMY_SLOT0_SALT, vault_aad);
@@ -1594,7 +1595,7 @@ fn dummy_unwrap_slot0_traced(params: &Argon2Params, vault_aad: &[u8], trace: &mu
     }
 }
 
-/// Slot 1 / Slot 2 (HKDF-SHA256 + XChaCha20-Poly1305) と同等コストのダミー暗号演算を 1 回実行する。
+/// Slot 1 / Slot 2 (HKDF-SHA256 + XChaCha20-Poly1305) と同じ種別のダミー暗号演算を 1 回実行する。
 fn dummy_unwrap_hkdf_slot_traced(spec: &HkdfSlotSpec, vault_aad: &[u8], trace: &mut SlotEvalTrace) {
     let aad = resolve_safe_hkdf_aad(spec, &DUMMY_HKDF_SALT, vault_aad);
     trace.dummy_hkdf_ops += 1;
@@ -2205,7 +2206,7 @@ impl VaultEngine {
         }
     }
 
-    /// [`Vault`] 内の指定資格情報スロットを評価して DEK 復号を試行し、不在・重複・無効時もダミー暗号演算を保証する。
+    /// [`Vault`] 内の指定資格情報スロットを評価して DEK 復号を試行し、不在・重複・無効時はダミー暗号演算を実行する。
     fn eval_vault_credential_traced(
         &self,
         vault: &Vault,
@@ -2237,8 +2238,9 @@ impl VaultEngine {
 
     /// 指定された単一の [`SlotCredential`] に対応するスロットを [`Vault`] から検索して解錠する。
     ///
-    /// 対象スロットの不在, 重複, 破損, 入力長不正のいずれで失敗する場合でも、
-    /// 当該スロット種別と同等コストのダミー暗号演算を実行し、特定スロットの有無に伴うタイミング漏洩を抑制する。
+    /// 対象スロットの不在, 重複, 破損, 入力長不正のいずれかで失敗する場合は、
+    /// 当該スロット種別のダミー暗号演算を実行し、特定スロットの有無に伴う所要時間の差を小さくする。
+    /// Slot 0 のパラメータを読めない場合は、実行環境の既定のパラメータを使うため、所要時間は一致しない。
     ///
     /// # Errors
     ///

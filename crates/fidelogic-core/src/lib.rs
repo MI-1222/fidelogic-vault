@@ -10,7 +10,8 @@
 //! アプリケーションの要件およびリソース制約に応じて、フィーチャーフラグによる二重プロファイル構成を提供する。
 //!
 //! - **profile-lite**: エッジ環境およびブラウザ初期認証向けの極小バイナリプロファイル。
-//!   PRECIS フレームワーク (ユーザー名・パスワード正準化) および Curve25519 スカラー乗算のみを含み、
+//!   共通基盤 (TLV、エラー、ゼロ消去、定数時間、NFC) に加えて、PRECIS フレームワーク (ユーザー名・パスワード正準化) と、
+//!   Curve25519 スカラー乗算を含み、Argon2id と AEAD は含まない。
 //!   メモリ・ストレージ制約の極めて厳しい実行環境に最適化される。
 //! - **profile-vault**: 完全な暗号化ストレージ (Vault) 運用および多重暗号スイートを提供するプロファイル。
 //!   TLV パース、Argon2id / HKDF 鍵導出、XChaCha20-Poly1305 / AES-256-GCM-SIV AEAD、
@@ -104,27 +105,29 @@ pub use memlock::LockedBuffer;
 #[cfg_attr(doc, aquamarine::aquamarine)]
 /// 現在コンパイル時に有効化されているプロファイルの識別子を返す。
 ///
-/// 本クレートは Cargo のフィーチャーフラグ制御に基づき、実行環境に応じた最適な機能セットを
-/// 決定論的に選択する。
+/// 本クレートの機能セットは、コンパイル時の Cargo のフィーチャーフラグで決まる。
+/// 実行時には選択しない。
 ///
 /// # プロファイル構成とモジュール包含関係
 ///
 /// ```mermaid
 /// stateDiagram-v2
 ///     state "FidelogicCore （コアクレート）" as Core {
-///         state "共通基盤層" as Common {
+///         state "常にコンパイルする部分" as Common {
 ///             error
 ///             zeroize
 ///             constant_time
+///             tlv
+///             nfc
+///             precis
+///         }
+///         state "memlock （別のフィーチャー。ネイティブ限定）" as Memlock {
 ///             memlock
 ///         }
-///         state "profile-lite （極小フットプリント）" as Lite {
-///             precis
-///             nfc
-///             curve25519
-///         }
-///         state "profile-vault （完全機能Vault）" as Vault {
-///             tlv
+///         state "profile-vault （profile-lite を含む完全機能Vault）" as Vault {
+///             state "profile-lite （極小フットプリント）" as Lite {
+///                 curve25519
+///             }
 ///             vault_load
 ///             vault_create
 ///             recovery_code

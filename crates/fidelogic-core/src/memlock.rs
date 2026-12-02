@@ -40,7 +40,7 @@ enum BufferStorage<const N: usize> {
     HeapFallback(Box<SecretBytes<N>>),
 }
 
-/// OSレベルでページロック (スワップ防止) およびダンプ抑止が適用された固定長セキュアバッファ。
+/// OSレベルでページロック (スワップ防止) を試み、対応する OS ではダンプ抑止も試みる固定長セキュアバッファ。
 ///
 /// Unix環境では `libc::mmap` により他のバッファや通常ヒープとページを共有しない独立ページ上に配置され、
 /// 破棄時 (`Drop`) には内部メモリを即座にゼロ消去した上で `libc::munlock` および `libc::munmap` を実行する。
@@ -50,9 +50,10 @@ enum BufferStorage<const N: usize> {
 /// flowchart TD
 ///   Init["LockedBuffer 生成"] --> Alloc{"Unix環境 ＆＆ N > 0"}
 ///   Alloc -->|Yes| Mmap["mmap （独立匿名ページ確保）"]
-///   Mmap --> Lock["mlock （RAM固定） ＆＆ madvise （ダンプ抑止）"]
-///   Lock -->|成功| Locked["PageLocked （ロック保護有効）"]
-///   Lock -->|失敗| Fallback["HeapFallback （通常ヒープ保管）"]
+///   Mmap --> Lock["mlock （RAM固定）"]
+///   Lock -->|成功| Dump["madvise （ダンプ抑止。対応 OS だけで、失敗は無視）"]
+///   Dump --> Locked["PageLocked （ロック保護有効）"]
+///   Lock -->|失敗| Fallback["HeapFallback （通常ヒープ保管。strict 生成は Err）"]
 ///   Alloc -->|No| Fallback
 ///   Fallback --> Unlocked["is_locked == false"]
 /// ```
@@ -61,7 +62,7 @@ enum BufferStorage<const N: usize> {
 /// 各インスタンスは独立性を保証するため、最低1システムページ (通常4 KiB〜16 KiB) の仮想メモリと
 /// `RLIMIT_MEMLOCK` クォータを消費する。DEKやKEKなど、少数の極小暗号鍵専用として使用すること。
 ///
-/// Linux/Android/FreeBSD では `madvise` により対象ページがコアダンプから除外されるが、
+/// Linux/Android/FreeBSD では `madvise` で対象ページのコアダンプからの除外を試みる (失敗は無視する)。
 /// macOS では個別メモリ領域のダンプ抑止フラグが存在しないため、
 /// プロセス側で `RLIMIT_CORE = 0` を設定してコアダンプ生成自体を無効化する必要がある。
 ///
@@ -89,7 +90,7 @@ impl<const N: usize> LockedBuffer<N> {
     /// # Notes
     /// 値渡しされた引数配列の内部バッファは生成処理完了時にゼロ消去されるが、
     /// 呼び出し元スタックフレーム上の元の配列がコピーされている場合、呼び出し元側のスタック残留は防げない。
-    /// 呼び出し元バッファを確実に消費・消去するには [`Self::from_consumed_secret`] の使用を推奨する。
+    /// 呼び出し元バッファを消費・消去するには [`Self::from_consumed_secret`] の使用を推奨する。
     #[must_use]
     pub fn new(mut bytes: [u8; N]) -> Self {
         let mut secret = SecretBytes::new(bytes);
@@ -100,7 +101,8 @@ impl<const N: usize> LockedBuffer<N> {
     /// 呼び出し元の [`SecretBytes<N>`] からデータをコピーして [`LockedBuffer`] を生成し、
     /// コピー完了後に呼び出し元の秘密バッファを即座にゼロ消去する。
     ///
-    /// 呼び出し元のスタック上に平文秘密情報が残留することを構造的に防止する。
+    /// 渡された [`SecretBytes<N>`] を消去し、呼び出し元のバッファに平文秘密情報が残らないようにする。
+    /// コンパイラが作る複製は対象外である。
     /// 非特権環境やリソース制限によりメモリロックに失敗した場合は、
     /// アンロック状態のセキュアバッファとしてフォールバック生成する (呼び出し側で [`Self::is_locked`] を検査可能)。
     /// メモリロック失敗を許容しない場合は [`Self::try_from_consumed_secret`] を使用すること。
@@ -132,14 +134,15 @@ impl<const N: usize> LockedBuffer<N> {
 
     /// 厳格なセキュリティポリシーのもとで新しい [`LockedBuffer`] を生成する。
     ///
-    /// メモリロックまたはダンプ抑止の適用に失敗した場合はフォールバックを行わず、
-    /// 即座に [`SystemError::MemoryLockFailed`] を返却する。
+    /// ページの確保または `mlock` に失敗した場合はフォールバックを行わず、
+    /// 即座に [`SystemError::MemoryLockFailed`] を返却する。ダンプ抑止 (`madvise`) の失敗は無視する。
+    /// 長さ 0 の場合はロックせずに成功を返す。
     ///
     /// # Notes
-    /// 呼び出し元バッファを確実に消費・消去するには [`Self::try_from_consumed_secret`] の使用を推奨する。
+    /// 呼び出し元バッファを消費・消去するには [`Self::try_from_consumed_secret`] の使用を推奨する。
     ///
     /// # Errors
-    /// OSシステムコール (`mmap`, `mlock` 等) が失敗した場合に [`SystemError::MemoryLockFailed`] を返す。
+    /// OSシステムコール (`sysconf`, `mmap`, `mlock`) が失敗した場合に [`SystemError::MemoryLockFailed`] を返す。
     pub fn new_strict(mut bytes: [u8; N]) -> Result<Self, SystemError> {
         let mut secret = SecretBytes::new(bytes);
         volatile_zeroize(&mut bytes);
@@ -149,11 +152,12 @@ impl<const N: usize> LockedBuffer<N> {
     /// 厳格なセキュリティポリシーのもとで呼び出し元の [`SecretBytes<N>`] からデータをコピーし、
     /// コピー完了後に呼び出し元の秘密バッファを即座にゼロ消去する。
     ///
-    /// メモリロックまたはダンプ抑止の適用に失敗した場合はフォールバックを行わず、
-    /// 即座に [`SystemError::MemoryLockFailed`] を返却する (その場合も呼び出し元の秘密バッファは確実にゼロ消去される)。
+    /// ページの確保または `mlock` に失敗した場合はフォールバックを行わず、
+    /// 即座に [`SystemError::MemoryLockFailed`] を返却する (その場合も呼び出し元の秘密バッファはゼロ消去される)。
+    /// ダンプ抑止 (`madvise`) の失敗は無視する。長さ 0 の場合はロックせずに成功を返す。
     ///
     /// # Errors
-    /// OSシステムコール (`mmap`, `mlock` 等) が失敗した場合に [`SystemError::MemoryLockFailed`] を返す。
+    /// OSシステムコール (`sysconf`, `mmap`, `mlock`) が失敗した場合に [`SystemError::MemoryLockFailed`] を返す。
     pub fn try_from_consumed_secret(secret: &mut SecretBytes<N>) -> Result<Self, SystemError> {
         secret.consume_with(|bytes| {
             if N == 0 {
@@ -182,7 +186,7 @@ impl<const N: usize> LockedBuffer<N> {
     /// ゼロ埋めされた新しい [`LockedBuffer`] を厳格モードで生成する。
     ///
     /// # Errors
-    /// OSシステムコール (`mmap`, `mlock` 等) が失敗した場合に [`SystemError::MemoryLockFailed`] を返す。
+    /// OSシステムコール (`sysconf`, `mmap`, `mlock`) が失敗した場合に [`SystemError::MemoryLockFailed`] を返す。
     pub fn zero_strict() -> Result<Self, SystemError> {
         Self::new_strict([0u8; N])
     }
@@ -343,7 +347,7 @@ impl<const N: usize> LockedBuffer<N> {
         std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
     }
 
-    /// 指定されたページアライン済みメモリ領域に対して `mlock` および `madvise` を適用する。
+    /// 指定されたページアライン済みメモリ領域に対して `mlock` を適用し、対応する OS では `madvise` も試みる (`madvise` の失敗は無視する)。
     ///
     /// # コアダンプ抑止のプラットフォーム差異
     /// - Linux/Android: `libc::MADV_DONTDUMP` を適用し、コアダンプから除外する。

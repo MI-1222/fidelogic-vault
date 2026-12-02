@@ -21,7 +21,7 @@ use crate::zeroize::SecretBytes;
 /// X25519 (RFC 7748) の公開鍵 (Montgomery u座標32バイト) を表すNewtype。
 ///
 /// 素の `[u8; 32]` や秘密鍵 ([`SecretBytes<32>`])・共有秘密 ([`X25519SharedSecret`]) と型レベルで区別し、
-/// 鍵種別の誤用や引数順序の取り違えをコンパイル時に防止する。
+/// 鍵種別の誤用や引数順序の取り違えを、型の違いで起こしにくくする。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct X25519PublicKey([u8; 32]);
@@ -107,9 +107,10 @@ impl ConstantTimeEq for X25519PublicKey {
 
 /// X25519 Diffie-Hellman鍵共有により導出された共有秘密 (32バイト) を表すNewtype。
 ///
-/// 内部に [`SecretBytes<32>`] を保持し、Drop時の自動ゼロ消去および `Debug` マスキングを保証する。
+/// 内部に [`SecretBytes<32>`] を保持し、Drop時の自動ゼロ消去と `Debug` のマスキングを行う。
 /// 秘密鍵 ([`SecretBytes<32>`]) や公開鍵 ([`X25519PublicKey`]) と型レベルで区別することで、
-/// 導出された共有秘密を別の鍵交換の秘密鍵へ誤って渡す事故をコンパイル時に防止する。
+/// 導出された共有秘密を別の鍵交換の秘密鍵へ誤って渡す事故を、型を分けて起こしにくくする。
+/// [`Self::as_secret_bytes`] で取り出した値は、秘密鍵と同じ型であり、区別されない。
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 #[repr(transparent)]
 pub struct X25519SharedSecret(SecretBytes<32>);
@@ -201,11 +202,11 @@ pub fn x25519_basepoint_mul(secret_key: &SecretBytes<32>) -> X25519PublicKey {
 ///
 /// [`SecretBytes<32>`] の秘密鍵とピアの公開鍵 ([`X25519PublicKey`]) からクランプ乗算を行い、
 /// 共有秘密 ([`X25519SharedSecret`]) を導出する。
-/// 秘密鍵・公開鍵・共有秘密を型レベルで区別することで、引数順序の取り違えや鍵種別の誤用をコンパイル時に防止する。
-/// RFC 7748 Section 6.1 の規定に基づき、低位数点攻撃を防御するため、
+/// 秘密鍵・公開鍵・共有秘密を型レベルで区別し、引数順序の取り違えや鍵種別の誤用を起こしにくくする。
+/// RFC 7748 Section 6.1 を参照し、低位数点に由来する全ゼロの出力を拒否するため、
 /// 導出された共有秘密が全ゼロ (All-zero output) であるかを定数時間で検証する。
 /// 全ゼロが検出された場合は処理を中断し、[`CryptoError::InvalidParameter`] を返却する。
-/// 正常に導出された共有秘密は、メモリ自動ゼロ消去が保証された [`X25519SharedSecret`] でラップして返却する。
+/// 正常に導出された共有秘密は、破棄時にゼロ消去される [`X25519SharedSecret`] でラップして返却する。
 ///
 /// ```mermaid
 /// flowchart LR

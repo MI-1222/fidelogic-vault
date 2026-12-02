@@ -61,7 +61,7 @@ pub const VAULT_HEADER_LEN: usize = 14;
 ///     state "epoch_id （8B, BE: 単調増加世代）" as Epoch
 ///   }
 ///   Header --> AAD: associated_data （14Bそのまま結合）
-///   AAD --> VaultCipher: AEAD認証タグ計算にバインド （巻き戻し検知）
+///   AAD --> VaultCipher: AEAD認証タグ計算にバインド （ヘッダー改変と世代の混在を検知）
 /// ```
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,8 +91,8 @@ impl VaultHeader {
     /// AEAD暗号化・復号時にバインドする関連データ (Associated Data / AD) のバイト配列を生成する。
     ///
     /// フォーマット: `magic(4B) | version(1B) | suite_id(1B) | epoch_id(8B, BE)` (計14バイト)。
-    /// これをAEADのADに投入することで、暗号化コンテナとヘッダー情報 (世代カウンター含む) が
-    /// 暗号学的に強固にバインドされ、スナップショット巻き戻し攻撃やヘッダー改変を検知・防御する。
+    /// これをAEADのADに投入することで、エントリの認証タグがヘッダー情報 (世代カウンター含む) に結び付き、
+    /// ヘッダーの改変と世代の混在を、エントリの復号の際に検知する。ファイル全体を古い内容へ差し替える巻き戻しは検知できない。
     #[inline]
     #[must_use]
     pub const fn associated_data(&self) -> [u8; VAULT_HEADER_LEN] {
@@ -432,7 +432,7 @@ pub type TlvPayload = EntryPayload;
 /// flowchart LR
 ///   Input["バイト列入力"] --> Check{"タグ判別"}
 ///   Check -->|TAG_ENTRY （0x01）| EntryRec["Entry （平文暗号化 ＋ 16B認証タグ）"]
-///   Check -->|未知タグ （0x02〜0xFF）| UnknownRec["Unknown （生バイト列を無加工保持）"]
+///   Check -->|TAG_ENTRY以外 （未知タグ）| UnknownRec["Unknown （生バイト列を無加工保持）"]
 ///   UnknownRec -->|ラウンドトリップ| Output["元のバイナリを完全復元"]
 /// ```
 ///
@@ -566,6 +566,7 @@ fn record_payload_len(record: &TlvRecord) -> Result<u8, TlvParseError> {
 /// # Errors
 ///
 /// - ペイロード長が `u8::MAX` (255バイト) を超過する場合は [`TlvParseError::InvalidLength`] を返す。
+/// - 未知レコードのタグが [`TAG_ENTRY`] の場合は [`TlvParseError::InvalidFormat`] を返す。
 #[cfg(feature = "alloc")]
 pub fn record_serialized_len(record: &TlvRecord) -> Result<usize, TlvParseError> {
     let payload_len = record_payload_len(record)? as usize;
@@ -583,6 +584,7 @@ pub fn record_serialized_len(record: &TlvRecord) -> Result<usize, TlvParseError>
 /// # Errors
 ///
 /// - ペイロード長が `u8::MAX` (255バイト) を超過する場合は [`TlvParseError::InvalidLength`] を返す。
+/// - 未知レコードのタグが [`TAG_ENTRY`] の場合は [`TlvParseError::InvalidFormat`] を返す。
 #[cfg(feature = "alloc")]
 pub fn serialize_record_into(
     record: &TlvRecord,
@@ -613,6 +615,7 @@ pub fn serialize_record_into(
 /// # Errors
 ///
 /// - ペイロード長が `u8::MAX` (255バイト) を超過する場合は [`TlvParseError::InvalidLength`] を返す。
+/// - 未知レコードのタグが [`TAG_ENTRY`] の場合は [`TlvParseError::InvalidFormat`] を返す。
 #[cfg(feature = "alloc")]
 pub fn serialize_record(record: &TlvRecord) -> Result<alloc::vec::Vec<u8>, TlvParseError> {
     let len = record_serialized_len(record)?;

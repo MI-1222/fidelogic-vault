@@ -35,16 +35,16 @@ pub const SLOT_ID_RECOVERY: u8 = 2;
 /// DEKのライフサイクル状態を表す列挙型。
 ///
 /// `EnvelopeFsm.v` の帰納型 `VaultState` に対応し、
-/// 未認証状態でのDEK保持やゼロ消去後の不正復帰を構造的に排除する。
+/// 未認証状態でのDEK保持やゼロ消去後の不正復帰を、状態の検査で拒否する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VaultState {
-    /// 施錠状態。メモリ上に平文DEKは存在しない。
+    /// 施錠状態。エンジンの DEK バッファはゼロである。
     Locked,
-    /// 解錠処理中の過渡状態。認証と鍵導出を実行中であり、平文DEKはまだ存在しない。
+    /// 解錠処理中の過渡状態。エンジンの DEK バッファはゼロで、復号した DEK は遷移を終えるまで呼び出し側の一時領域にある。
     Unlocking,
     /// 解錠状態。有効なKEKスロット経由で復号された平文DEKを保持する。
     Unlocked,
-    /// ゼロ消去隔離状態。平文DEKはメモリ上で即時消去され、`reset` なしに解錠へ遷移できない。
+    /// ゼロ消去隔離状態。エンジンの DEK バッファは消去され、`reset` なしに解錠へ遷移できない。
     Zeroized,
 }
 
@@ -149,9 +149,9 @@ impl From<SlotKind> for u8 {
 /// `EnvelopeFsm.v` の `SlotStatus` に対応する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SlotStatus {
-    /// ラップ済みDEKが復号可能で健全な状態。
+    /// 形式 (長さ、種別、パラメータ) の検査に通った状態。復号できるかは、認証で初めて分かる。
     Valid,
-    /// データ破損やフォーマット不正により復号不能な状態。
+    /// 形式の検査に通らない状態 (データ破損、フォーマット不正、重複など)。
     Invalid,
     /// 未設定または未登録の状態。
     #[default]
@@ -173,7 +173,8 @@ impl SlotStatus {
 /// 3つの KEK スロット全体の健全性構成を保持する構造体。
 ///
 /// `EnvelopeFsm.v` のレコード型 `KekSlots` に対応し、
-/// いずれか 1 つのスロットが [`SlotStatus::Valid`] であれば DEK の復号が可能となる。
+/// モデルでは、いずれか 1 つのスロットが [`SlotStatus::Valid`] であれば解錠状態へ至る遷移がある。
+/// 実装の `Valid` は形式の検査に通ったことを表し、復号の成否は認証で決まる。
 ///
 /// ```mermaid
 /// stateDiagram-v2
@@ -309,7 +310,10 @@ pub enum VaultEvent {
 ///   Unlocking --> Unlocked: complete_unlock （有効スロット認証成功）
 ///   Unlocking --> Locked: fail_unlock （認証失敗）
 ///   Unlocked --> Locked: lock （再施錠）
-///   Unlocked --> Zeroized: zeroize_key （緊急ゼロ消去）
+///   Unlocked --> Zeroized: zeroize_key （明示的なゼロ消去）
+///   Locked --> Zeroized: emergency_zeroize （モデル外）
+///   Unlocking --> Zeroized: emergency_zeroize （モデル外）
+///   Unlocked --> Zeroized: emergency_zeroize （モデル外）
 ///   Zeroized --> Locked: reset （再初期化）
 /// ```
 ///
@@ -463,7 +467,8 @@ impl VaultEngine {
         self.observe_dek().ok_or(VaultError::InvalidState)
     }
 
-    /// 解錠状態の平文DEKを用いたクロージャを実行し、所有権を外部へ逃がさず結果を返す。
+    /// 解錠状態の平文DEKを用いたクロージャを実行し、DEK の参照だけを渡して結果を返す。
+    /// クロージャが DEK の複製を返すことは防がない。
     ///
     /// # Errors
     ///
@@ -522,7 +527,7 @@ impl VaultEngine {
     /// 認証と復号の成功に伴い平文DEKをロードし、`Unlocking` から `Unlocked` へ遷移する (`StepUnlockSuccess`)。
     ///
     /// 呼び出し元の秘密情報バッファ `dek` は [`SecretBytes::consume_with`] により消費され、
-    /// 状態不正やスロット無効等により遷移が拒絶された場合も含め、返却前に確実に `volatile_zeroize` される。
+    /// 状態不正やスロット無効等により遷移が拒絶された場合も含め、返却前に `volatile_zeroize` される。
     ///
     /// # Errors
     ///

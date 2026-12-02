@@ -31,8 +31,8 @@ pub const TAG_LEN: usize = 16;
 /// 認証タグ (16バイト) 付加時の加算オーバーフロー (`len + TAG_LEN`) を防止し、
 /// かつ 32-bit (Wasm) アーキテクチャおよび AEAD アルゴリズム規格 (RFC 8439 / RFC 8452) の
 /// アドレス空間制約を満たす安全上限値。
-/// RFC 8452 (AES-GCM-SIV) における平文/暗号文上限 (2^36 - 31 バイト) に合わせて、
-/// 64-bit 環境では 68,719,476,705 バイトに制限する。
+/// RFC 8452 (AES-GCM-SIV) の上限 (2^36 バイト) より小さい 2^36 - 31 バイトに制限する。
+/// 64-bit 環境では 68,719,476,705 バイトである。
 #[cfg(target_pointer_width = "64")]
 pub const MAX_PAYLOAD_LEN: usize = 68_719_476_705;
 #[cfg(not(target_pointer_width = "64"))]
@@ -40,7 +40,7 @@ pub const MAX_PAYLOAD_LEN: usize = usize::MAX - TAG_LEN;
 
 /// 関連データ (AAD: Associated Authenticated Data) の最大バイト長。
 ///
-/// RFC 8452 (AES-GCM-SIV) における AAD 上限 (2^36 - 1 バイト) および
+/// RFC 8452 (AES-GCM-SIV) の AAD 上限 (2^36 バイト) より小さい 2^36 - 1 バイトに制限し、
 /// 32-bit 環境でのオーバーフローを防止する。
 #[cfg(target_pointer_width = "64")]
 pub const MAX_AAD_LEN: usize = 68_719_476_735;
@@ -178,7 +178,7 @@ enum VaultCipherInner {
 ///
 /// ```mermaid
 /// flowchart TD
-///   Input["平文 / 暗号文バッファ"] --> Check{"引数検証 （ノンス長・AAD長）"}
+///   Input["平文 / 暗号文バッファ"] --> Check{"引数検証 （ノンス長・AAD長・ペイロード長・タグ長）"}
 ///   Check -->|エラー| Ret["バッファ非破壊で Err 返却"]
 ///   Check -->|合格| Op["AEAD 暗号化 / 復号処理 （ADバインド）"]
 ///   Op -->|成功| Success["暗号文 ＋ 認証タグ / 平文"]
@@ -196,7 +196,8 @@ impl Drop for VaultCipher {
     fn drop(&mut self) {
         // 先に各プリミティブの Drop を実行して内部鍵・拡張ラウンド鍵を消去した後、
         // バリアント差パディングやタグ領域を含む self.inner 領域のみを揮発性ゼロ書込みで消去する。
-        // ManuallyDrop<T> は内部バイト列の validity invariant を要求しないため安全にゼロ化できる。
+        // ManuallyDrop<T> のビット妥当性は T と同じである。ここでは drop の後にゼロを書き込み、
+        // 以後この値を読まないため、全ゼロが T として有効であることには依存しない。
         unsafe {
             core::mem::ManuallyDrop::drop(&mut self.inner);
             crate::zeroize::volatile_zeroize_raw(
@@ -480,7 +481,7 @@ impl VaultCipher {
         self.encrypt_with_detached_inner(nonce, plaintext, aad, encrypt_detached)
     }
 
-    /// 認証タグ付き暗号文 (Ciphertext || Tag) を復号し、Drop時自動ゼロ消去が保証された [`SecretVec`] を返す。
+    /// 認証タグ付き暗号文 (Ciphertext || Tag) を復号し、破棄時にゼロ消去される [`SecretVec`] を返す。
     ///
     /// 通常はゼロアロケーションなインプレース復号 ([`Self::decrypt_in_place_detached`] または [`Self::decrypt_in_place_detached_tag`]) の利用を推奨する。
     /// 本メソッドは `alloc` 環境向けの利便性補助APIであり、返却した平文バッファの破棄時に
