@@ -604,6 +604,19 @@ export class SessionWorker {
    *
    * 変更はセッションの中の Vault にだけ反映する。保存するバイト列は {@link SessionWorker.seal} で取り出す。
    *
+   * ユーザー名とパスワードは Wasm の中で PRECIS により正準化する。実装は RFC 8265 の一部である。
+   *
+   * ユーザー名 (`UsernameCaseMapped`) の正準化は、次の点で RFC 8265 と異なる。
+   * 保存されるユーザー名は、渡した文字列と違う場合がある。
+   *
+   * - 幅の写像を行わない。全角の `ＡＬＩＣＥ` は、そのまま保存する。
+   * - Case Folding は、ASCII、Latin-1、ギリシャ文字、キリル文字の大文字だけを小文字にする。
+   * - 合成は定めた組だけで、完全な NFC ではない。分解された `U+304B U+3099` は、`U+304C` と別の値になる。
+   * - Bidi 規則を適用せず、全角の文字を `IdentifierClass` の禁止の対象にしない。
+   *
+   * 同じユーザー名とみなしたい値は、呼び出し側が渡す前にそろえる。
+   * パスワード (`OpaqueString`) には、完全な NFC を適用する。
+   *
    * @param entryId 更新するエントリの識別子 (16 バイト)。長さ 0 の場合は追加する。
    * @param fields `(tag u8 | len (符号なし LEB128) | value)` をタグの昇順に並べた列。
    *   タグは `1` (title)、`2` (username)、`3` (password)、`4` (url)、`5` (totp)、`6` (notes) で、値は UTF-8。
