@@ -22,7 +22,7 @@ import {
   firefox,
   webkit,
 } from "playwright-core";
-import type { Harness } from "../page/harness.ts";
+import type { Harness, ObservedEntry } from "../page/harness.ts";
 import { type ScenarioName, type Site, startSite } from "./site.ts";
 
 export const ENGINES = { chromium, firefox, webkit } satisfies Record<string, BrowserType>;
@@ -60,6 +60,44 @@ export function nativeFixture(): Fixture {
     recoveryCode: found.recovery_code,
     entries,
   };
+}
+
+/** Slot 1 (WebAuthn PRF) を持つ相互運用フィクスチャのうち、テストが使う項目。 */
+export interface PrfFixture {
+  /** Slot 1 の鍵導出に使う PRF の出力 (16 進数)。固定の値で、秘密ではない。 */
+  readonly prfSecretHex: string;
+  /** `fidelogic-cli export` が出力したエントリ。 */
+  readonly entries: readonly Record<string, unknown>[];
+}
+
+/** `v1-prf` のフィクスチャを読む。 */
+export function prfFixture(): PrfFixture {
+  const read = (name: string): unknown =>
+    JSON.parse(readFileSync(new URL(name, FIXTURE_DIR), "utf8"));
+  const { fixtures } = read("fixtures.json") as {
+    fixtures: { name: string; prf_secret_hex: string | null }[];
+  };
+  const found = fixtures.find((item) => item.name === "v1-prf");
+  assert.ok(found?.prf_secret_hex, "フィクスチャの検索に失敗。");
+  const { entries } = read("v1-prf.export.json") as {
+    entries: Record<string, unknown>[];
+  };
+  return { prfSecretHex: found.prf_secret_hex, entries };
+}
+
+/** CLI の export の 1 件を、ページが観測する形 ({@link ObservedEntry}) にする。 */
+export function expectedEntry(entry: Record<string, unknown>): ObservedEntry {
+  const expected: Record<string, string> = { id: entry["id"] as string };
+  for (const name of ["title", "username", "url", "password", "totp", "notes"]) {
+    const value = entry[name];
+    if (value !== undefined) {
+      expected[name] = value as string;
+    }
+  }
+  if (entry["updated_at"] !== undefined) {
+    expected["updatedAt"] = String(entry["updated_at"]);
+  }
+  return expected as unknown as ObservedEntry;
 }
 
 /** 開いたテストのページ。 */

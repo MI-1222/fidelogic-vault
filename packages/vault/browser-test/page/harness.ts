@@ -97,8 +97,8 @@ async function failureOf(operation: PromiseLike<unknown>): Promise<Failure | nul
   }
 }
 
-async function fetchFixture(): Promise<Uint8Array<ArrayBuffer>> {
-  const response = await fetch(new URL("./fixtures/native.fvl", import.meta.url));
+async function fetchFixture(name = "native.fvl"): Promise<Uint8Array<ArrayBuffer>> {
+  const response = await fetch(new URL(`./fixtures/${name}`, import.meta.url));
   if (!response.ok) {
     throw new Error("フィクスチャの取得に失敗しました。");
   }
@@ -226,6 +226,52 @@ function guardedState(): NonNullable<typeof guarded> {
   return guarded;
 }
 
+/** Worker へ転送した、PRF の出力を含む要求の記録。送信の直後の、転送元の領域の長さを持つ。 */
+export interface TransferRecord {
+  readonly op: string;
+  /** 送信の前の長さ。空の領域を送った場合に、送信の後の 0 と区別するために記録する。 */
+  readonly sentByteLengths: number[];
+  /** 送信の後の長さ。転送で切り離されると 0 になる。 */
+  readonly byteLengths: number[];
+}
+
+/**
+ * `Worker.prototype.postMessage` を包み、PRF の出力を含む要求 (`unlockPrf`、`addPrfSlot`) の転送を記録する。
+ * 転送された `ArrayBuffer` は、送信側で切り離されて長さが 0 になる。
+ */
+function recordTransfers(): TransferRecord[] {
+  const records: TransferRecord[] = [];
+  const original = Worker.prototype.postMessage;
+  Object.defineProperty(Worker.prototype, "postMessage", {
+    configurable: true,
+    value(this: Worker, message: unknown, transfer: Transferable[] = []): void {
+      const sentByteLengths = transfer.map((item) => (item as ArrayBuffer).byteLength);
+      (original as (message: unknown, transfer: Transferable[]) => void).call(
+        this,
+        message,
+        transfer,
+      );
+      const op = (message as { op?: unknown } | null)?.op;
+      if (op === "unlockPrf" || op === "addPrfSlot") {
+        records.push({
+          op,
+          sentByteLengths,
+          byteLengths: transfer.map((item) => (item as ArrayBuffer).byteLength),
+        });
+      }
+    },
+  });
+  return records;
+}
+
+/** 長さを保ったまま、すべて 0 であること。切り離されて空になった配列は含めない。 */
+const isZero = (value: Uint8Array): boolean =>
+  value.length > 0 && value.every((byte) => byte === 0);
+
+function fromHex(hex: string): Uint8Array<ArrayBuffer> {
+  return Uint8Array.from(hex.match(/../g) ?? [], (pair) => Number.parseInt(pair, 16));
+}
+
 /** 故障の前後で同じページの状態を使うための、クライアントとセッション。 */
 let faulted: { client: VaultClient; session: VaultSession } | undefined;
 
@@ -340,6 +386,102 @@ const operations = {
     const entries = await readEntries(session);
     await session.lock();
     return entries;
+  },
+
+  /**
+   * Slot 1 を持つ相互運用フィクスチャを、PRF の出力で解錠して読む。
+   * 解錠の前に、31 バイトと誤った 32 バイトの出力での失敗と、渡した配列の消去を観測する。
+   */
+  async prfFixture(integrity: string, prfHex: string) {
+    const client = await loadClient(integrity);
+    const transfers = recordTransfers();
+    const session = await client.openVault(await fetchFixture("prf.fvl"));
+    const salt = await session.prfSalt();
+    const prf = fromHex(prfHex);
+    const wrong = prf.slice().reverse();
+    const attempts = [];
+    for (const [label, input] of [
+      ["31 バイト", prf.slice(0, 31)],
+      ["誤った 32 バイト", wrong],
+    ] as const) {
+      attempts.push({
+        label,
+        failure: await failureOf(session.unlockWithPrf(input)),
+        wiped: isZero(input),
+      });
+    }
+    const correct = prf.slice();
+    const unlock = await failureOf(session.unlockWithPrf(correct));
+    const entries = await readEntries(session);
+    const saltAfterUnlock = await failureOf(session.prfSalt());
+    await session.lock();
+    return {
+      saltLength: salt.length,
+      attempts,
+      unlock,
+      correctWiped: isZero(correct),
+      entries,
+      saltAfterUnlock,
+      transfers,
+    };
+  },
+
+  /**
+   * 新しい Vault で、再認証の前と後の Slot 1 の追加、保存、読み込み直し、PRF での解錠を行う。
+   * 別の PRF の出力での失敗と、パスワードでの解錠も観測する。
+   */
+  async prfRoundTrip(integrity: string, masterPassword: string) {
+    const sdk = await loadSdk();
+    const client = await sdk.VaultClient.load({ integrity });
+    const transfers = recordTransfers();
+    const created = await client.createVault(text(masterPassword), () => {});
+    const session = await client.openVault(created.vault);
+    await session.unlockWithPassword(text(masterPassword));
+    await session.upsertEntry(
+      { title: text("kept entry"), password: text("kept secret") },
+      { now: 1n },
+    );
+    const salt = sdk.generatePrfSalt();
+    const prf = crypto.getRandomValues(new Uint8Array(32));
+
+    const early = prf.slice();
+    const addBeforeReauth = await failureOf(session.addPrfSlot(early, salt));
+    const earlyWiped = isZero(early);
+    await session.reauthWithPassword(text(masterPassword));
+    const registered = prf.slice();
+    const add = await failureOf(session.addPrfSlot(registered, salt));
+    const registeredWiped = isZero(registered);
+    const sealed = await session.seal(session.metadata.epoch);
+    await session.lock();
+
+    const reopened = await client.openVault(sealed.vault);
+    const reopenedSalt = await reopened.prfSalt();
+    const saltMatches =
+      reopenedSalt.length === salt.length &&
+      reopenedSalt.every((byte, index) => byte === salt[index]);
+    const other = crypto.getRandomValues(new Uint8Array(32));
+    const wrong = await failureOf(reopened.unlockWithPrf(other));
+    const unlock = await failureOf(reopened.unlockWithPrf(prf.slice()));
+    const entries = unlock === null ? await readEntries(reopened) : null;
+    await reopened.lock();
+
+    const byPassword = await client.openVault(sealed.vault);
+    const passwordUnlock = await failureOf(byPassword.unlockWithPassword(text(masterPassword)));
+    await byPassword.lock();
+
+    return {
+      addBeforeReauth,
+      earlyWiped,
+      add,
+      registeredWiped,
+      saltMatches,
+      wrong,
+      otherWiped: isZero(other),
+      unlock,
+      entries,
+      passwordUnlock,
+      transfers,
+    };
   },
 
   /**

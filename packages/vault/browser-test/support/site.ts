@@ -16,6 +16,7 @@ import { transform } from "esbuild";
 import { buildPackage, type IntegrityManifest } from "../../scripts/build.ts";
 
 const FIXTURE_URL = new URL("../../../../tests/vectors/interop/v1-native.fvl", import.meta.url);
+const PRF_FIXTURE_URL = new URL("../../../../tests/vectors/interop/v1-prf.fvl", import.meta.url);
 
 /**
  * 配信に付ける厳しい CSP。外部の読み込みをすべて拒否し、同一オリジンのスクリプトと Wasm のコンパイルだけを許す。
@@ -164,6 +165,10 @@ export async function startSite(): Promise<Site> {
     [
       "fixtures/native.fvl",
       { type: "application/octet-stream", body: await readFile(FIXTURE_URL) },
+    ],
+    [
+      "fixtures/prf.fvl",
+      { type: "application/octet-stream", body: await readFile(PRF_FIXTURE_URL) },
     ],
   ]);
 
