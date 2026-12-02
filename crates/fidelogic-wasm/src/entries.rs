@@ -38,7 +38,7 @@
 //! | 長さが 0 | 削除する |
 //! | 長さが 1 以上 | 置き換える |
 //!
-//! `username` は PRECIS の `UsernameCaseMapped`、`password` は `OpaqueString` で正準化する。
+//! `username` は PRECIS の `UsernameCaseMapped`、`password` は `OpaqueString` で正準化する。実装は RFC 8265 の一部である。
 //! `created_at` と未知のフィールドは保ち、`updated_at` は呼び出し元が渡す現在時刻にする。
 //! タイトルの空、重複、制御文字は調べない。
 

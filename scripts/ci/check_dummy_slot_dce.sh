@@ -143,7 +143,7 @@ if not sha_funcs:
     sys.exit(1)
 print(f"==> [{profile}] [SUCCESS] Verified dummy HKDF-SHA256 reachability -> funcs {sorted(sha_funcs)}")
 
-# (B) Argon2id / Blake2b コア関数の検証: Blake2b 初期化定数 (7640891576956012808) または 64bit ローテーション/排他的論理和
+# (B) Argon2id のダミー演算への到達の確認: Blake2b 初期化定数 (7640891576956012808)、または 64bit の回転と排他的論理和を持つ関数への到達 (どちらかで通る)。
 argon_funcs = set()
 for fid in dummy_chain:
     body = "\n".join(funcs[fid][1])
@@ -157,10 +157,10 @@ if not argon_funcs:
 print(f"==> [{profile}] [SUCCESS] Verified dummy Argon2id reachability -> funcs {sorted(argon_funcs)}")
 
 # (C) XChaCha20-Poly1305 AEAD 復号コア関数の検証:
-# 本番復号シンボル 'fidelogic_wasm_vault_decrypt' との共通暗号関数および ChaCha20/Poly1305 ローテーション演算
+# 検査用ビルドの復号シンボル 'fidelogic_wasm_vault_decrypt' と共通の関数への到達数 (5 以上) を確かめる。ChaCha20/Poly1305 の演算そのものは調べない。
 dec_fid = resolve_export("fidelogic_wasm_vault_decrypt")
 if not dec_fid:
-    print(f"Error: [{profile}] 本番復号シンボル 'fidelogic_wasm_vault_decrypt' が見つかりません。", file=sys.stderr)
+    print(f"Error: [{profile}] 検査用ビルドの復号シンボル 'fidelogic_wasm_vault_decrypt' が見つかりません。", file=sys.stderr)
     sys.exit(1)
 
 dec_chain = trace_reachable(dec_fid)
@@ -169,7 +169,7 @@ if len(common_aead) < 5:
     print(f"Error: [{profile}] '{target_sym}' と 'fidelogic_wasm_vault_decrypt' の共通 AEAD 復号関数群 ({len(common_aead)}) が不足しています！", file=sys.stderr)
     print("ダミー AEAD 復号演算がコンパイラ最適化 (DCE) により除去された可能性があります。", file=sys.stderr)
     sys.exit(1)
-print(f"==> [{profile}] [SUCCESS] Verified dummy AEAD unwrap reachability -> {len(common_aead)} shared cipher/MAC functions with production decrypt")
+print(f"==> [{profile}] [SUCCESS] Verified dummy AEAD unwrap reachability -> {len(common_aead)} shared cipher/MAC functions with the decrypt export of the inspection build")
 
 # (D) zeroize (メモリ消去揮発性ストア) への到達検証
 zero_loop_funcs = set()
@@ -232,16 +232,17 @@ EOF
 # GitHub Actions Step Summary の出力
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
-    echo "### Dummy Slot Timing Equalisation & DCE Prevention Verification Summary"
+    echo "### Dummy Slot Operations & DCE Verification Summary"
     echo ""
     echo "| Profile | Target Symbol | Dummy KDF / AEAD Preserved | Zeroize Stores | Result |"
     echo "| :--- | :--- | :--- | :--- | :--- |"
     echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` | Argon2id, HKDF-SHA256, XChaCha20-Poly1305 | Preserved | **PASS** |"
-    echo "| \`profile-vault\` | \`vault_unlock_password\`, \`vault_unlock_recovery_code\` | Dummy constants (Argon2id, HKDF, AEAD) referenced | - | **PASS** |"
+    echo "| \`profile-vault\` | \`vault_unlock_password\` | Dummy constants (Slot 0 password, AEAD tag) referenced | - | **PASS** |"
+    echo "| \`profile-vault\` | \`vault_unlock_recovery_code\` | Dummy constants (HKDF, AEAD tag) referenced | - | **PASS** |"
     echo ""
-    echo "WebAssembly逆アセンブル解析により、ダミー暗号演算パイプライン (Argon2id, HKDF-SHA256, AEAD復号) および鍵メモリ消去処理がコンパイラ最適化 (DCE) で除去されず残存していることを確認しました。"
+    echo "WebAssembly逆アセンブル解析により、ダミー暗号演算パイプライン (Argon2id, HKDF-SHA256, AEAD復号) および鍵メモリ消去処理がコンパイラ最適化 (DCE) で除去されず残存していることを確認しました。検査は定数の参照と関数への到達の確認で、所要時間は確かめません。"
   } >> "${GITHUB_STEP_SUMMARY}"
 fi
 
 echo ""
-echo "==> [SUCCESS] Verified dummy slot crypto operations (Argon2id, HKDF, AEAD, Zeroize) are fully preserved in Wasm."
+echo "==> [SUCCESS] Verified dummy slot crypto operations (Argon2id, HKDF, AEAD, Zeroize) are preserved in the Wasm inspection build."

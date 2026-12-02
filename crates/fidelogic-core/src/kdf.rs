@@ -2,8 +2,8 @@
 //!
 //! Argon2id (RFC 9106) に基づくパスワード鍵導出機能、
 //! および HKDF-SHA256 (RFC 5869) に基づく鍵展開機能を提供する。
-//! Native環境におけるマルチコア並列化 (`parallel` フィーチャーおよびレーン並列度) と、
-//! WebAssembly (Wasm) やエッジ環境におけるシングルスレッド実行の差異を吸収する、
+//! Native環境向けの既定パラメータ (`parallel` フィーチャーによる選択と、レーン並列度 4) と、
+//! WebAssembly (Wasm) やエッジ環境向けの既定パラメータの差異を吸収する、
 //! パラメータ抽象化構造体 [`Argon2Params`] を定義する。
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
@@ -43,7 +43,7 @@ pub const DEFAULT_WASM_P_COST: u32 = 1;
 /// 高速テスト用の極小メモリコスト (KiB単位: 64 KiB)。
 pub const FAST_TEST_M_COST: u32 = 64;
 
-/// 高速テスト用の極小時問コスト。
+/// 高速テスト用の極小時間コスト。
 pub const FAST_TEST_T_COST: u32 = 1;
 
 /// 高速テスト用の極小並列度。
@@ -55,17 +55,17 @@ pub const DEFAULT_KEY_LEN: usize = 32;
 #[cfg_attr(doc, aquamarine::aquamarine)]
 /// Argon2id 鍵導出パラメータ抽象化構造体。
 ///
-/// Native 環境でのマルチスレッド並列実行と、Wasm 環境でのシングルスレッド制約を
-/// 透過的に切り替え可能にし、RFC 9106 準拠の鍵導出を実行する。
+/// Native 環境向けと Wasm 環境向けの既定パラメータを切り替えられるようにし、Argon2id (RFC 9106) の鍵導出を実行する。
+/// 計算は単一のスレッドで行い、レーン並列度 `p` のレーンは順に処理する。
 ///
 /// ```mermaid
 /// flowchart TD
 ///   Target{"ターゲット環境 （default_for_target）"}
 ///   Target -->|wasm32 または parallel無効| Wasm["for_wasm （46 MiB, t=1, p=1）"]
 ///   Target -->|Native かつ parallel有効| Native["for_native （64 MiB, t=3, p=4）"]
-///   Wasm --> Validate["validate （RFC 9106 最小メモリ検証）"]
-///   Native --> Validate
-///   Validate --> Derive["derive_key_32 / derive_key_vec （Secret領域へ出力）"]
+///   Wasm --> Build["Params::new （argon2 によるパラメータの検査）"]
+///   Native --> Build
+///   Build --> Derive["derive_key_32 / derive_key_vec （Secret領域へ出力）"]
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Argon2Params {
@@ -93,9 +93,11 @@ impl Default for Argon2Params {
 impl Argon2Params {
     /// ターゲット環境およびフィーチャー設定に応じた既定パラメータを定数関数として返す。
     ///
-    /// - `wasm32` ターゲット: シングルスレッド実行用の [`Argon2Params::for_wasm`] を自動選択。
-    /// - 非 `wasm32` ターゲットかつ `parallel` フィーチャー有効: マルチコア並列化用の [`Argon2Params::for_native`] を自動選択。
-    /// - 非 `wasm32` ターゲットかつ `parallel` フィーチャー無効: シングルスレッド用の [`Argon2Params::for_wasm`] を安全に選択。
+    /// - `wasm32` ターゲット: 並列度 1 の [`Argon2Params::for_wasm`] を選択する。
+    /// - 非 `wasm32` ターゲットかつ `parallel` フィーチャー有効: 並列度 4 の [`Argon2Params::for_native`] を選択する。
+    /// - 非 `wasm32` ターゲットかつ `parallel` フィーチャー無効: [`Argon2Params::for_wasm`] を選択する。
+    ///
+    /// どの場合も、計算は単一のスレッドで行う。
     #[must_use]
     pub const fn default_for_target() -> Self {
         #[cfg(target_arch = "wasm32")]
@@ -114,7 +116,7 @@ impl Argon2Params {
             }
         }
     }
-    /// Native環境向けの推奨マルチコア並列化パラメータを構築する。
+    /// Native環境向けの推奨パラメータ (並列度 4) を構築する。
     ///
     /// メモリコスト 64 MiB (65536 KiB)、反復回数 3、並列度 4、鍵長 32 バイト (Argon2id v0x13)。
     #[must_use]
@@ -355,6 +357,7 @@ impl Argon2Params {
     ///
     /// # Errors
     /// - `out` の長さが `self.output_len` と不一致の場合は [`CryptoError::InvalidKeySize`]。
+    /// - パラメータまたはペッパーが不正な場合は [`CryptoError::InvalidParameter`]。
     /// - 鍵導出処理に失敗した場合は [`CryptoError::KeyDerivationFailed`]。
     pub fn derive_key_with_secret(
         &self,
@@ -371,7 +374,7 @@ impl Argon2Params {
         Self::hash_into_buffer(&argon2, password, salt, out)
     }
 
-    /// 32バイト固定長の鍵を導出し、メモリゼロ消去が保証された [`SecretBytes<32>`] で返す。
+    /// 32バイト固定長の鍵を導出し、破棄時にゼロ消去される [`SecretBytes<32>`] で返す。
     ///
     /// 本メソッドは `output_len == 32` のパラメータ設定を要求する。
     ///
@@ -401,7 +404,7 @@ impl Argon2Params {
         Ok(key_bytes)
     }
 
-    /// 任意の出力長の鍵を導出し、メモリゼロ消去が保証された [`SecretVec`] で返す。
+    /// 任意の出力長の鍵を導出し、破棄時にゼロ消去される [`SecretVec`] で返す。
     #[cfg(feature = "alloc")]
     pub fn derive_key_vec(&self, password: &[u8], salt: &[u8]) -> Result<SecretVec, CryptoError> {
         self.derive_key_vec_with_secret(password, salt, &[])
@@ -410,7 +413,8 @@ impl Argon2Params {
     /// ペッパーを併用して任意の出力長の鍵を導出し、[`SecretVec`] で返す。
     ///
     /// バッファは最初から [`SecretVec::zeroed`] として確保するため、
-    /// 鍵導出途中でエラーやパニックが発生した場合でも RAII により確実にゼロ消去される。
+    /// 鍵導出がエラーを返した場合は、破棄の際にゼロ消去される。
+    /// `panic = "abort"` のビルドでは、パニック時に `Drop` が実行されず、消去されない。
     #[cfg(feature = "alloc")]
     pub fn derive_key_vec_with_secret(
         &self,
@@ -460,7 +464,8 @@ impl Argon2Params {
 
 /// RFC 5869 準拠の HKDF-SHA256 (Extract-and-Expand) により鍵を導出し、`out` へ格納する。
 ///
-/// Extract 段階で生成された疑似乱数鍵 (PRK) は直ちに [`volatile_zeroize`] で消去し、
+/// Extract 段階で返された疑似乱数鍵 (PRK) の配列は直ちに [`volatile_zeroize`] で消去する。
+/// `Hkdf` が内部に持つ PRK 由来の状態は消去しない。
 /// 出力長不正や Expand 失敗時は `out` 全体を即座にゼロクリアする。
 ///
 /// # Errors

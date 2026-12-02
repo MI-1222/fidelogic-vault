@@ -20,7 +20,7 @@ shasum -a 256 out/vault.wasm out/fidelogic-vault-*.tgz    # Linux では sha256s
 ## 一致する条件
 
 - 基準の成果物は `Dockerfile.dist` の linux/amd64 の環境で作る
-- OS、CPU アーキテクチャ、ツールの版が同じなら、チェックアウト先と `CARGO_HOME` が違っても一致する
+- OS、CPU アーキテクチャ、ツールの版が同じなら、チェックアウト先と `CARGO_HOME` が違っても `vault.wasm` は一致する (CI が確かめる)。tarball の一致は、CI では確かめていない
 - macOS (arm64) と linux/amd64 の `vault.wasm` は一致しないため、パッケージの tarball も一致しない。macOS で作った成果物は、基準の成果物との比較に使えない。パッケージの JS と型定義の出力は、2 つの環境で一致した
 
 次の一致は確かめていない。
@@ -68,7 +68,7 @@ CI は [check_reproducible_build.sh](../scripts/ci/check_reproducible_build.sh) 
 4. さらに別のジョブで、タグ `v<版>` と、同じ版の Release (下書きを含む) が無いことを確かめる。そのうえで Release の下書きを作り、`vault.wasm`、tarball、両者の SHA-256 の一覧 (`SHA256SUMS`) を添付する
 5. 下書きの Release は一覧に出ない。タグ `v<版>` は Release の公開の時に作られ、手順 1 で検査したコミットを指す。公開の前に同じ名前のタグが作られた場合は、そのタグが使われる
 
-手順 3 と 4 のジョブはリポジトリのコードを取得せず、手順 2 のジョブから受け取ったファイルのハッシュを照合してから使う。証明を付ける権限 (`id-token: write`、`attestations: write`) と Release を作る権限 (`contents: write`) は、それぞれのジョブにだけ与える。手順 2 の 3 つのファイルは、ワークフローの実行結果の成果物としても 7 日間取得できる。
+手順 3 と 4 のジョブはリポジトリのコードを取得せず、手順 2 のジョブから受け取ったファイルのハッシュを照合してから使う。照合の基準は、同じ成果物に入る `SHA256SUMS` と、tarball についての手順 2 のジョブの出力である。`vault.wasm` は、同じ成果物の `SHA256SUMS` とだけ照合する。証明を付ける権限 (`id-token: write`、`attestations: write`) と Release を作る権限 (`contents: write`) は、それぞれのジョブにだけ与える。手順 2 の 3 つのファイルは、ワークフローの実行結果の成果物としても 7 日間取得できる。
 
 来歴の証明は、下書きと違い、作った時点で公開される。公開リポジトリのため、Sigstore の公開の透明性ログにも記録される。記録されるのはファイルのハッシュ、ワークフロー、コミットで、ファイルそのものは含まない。
 

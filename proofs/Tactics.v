@@ -1,4 +1,4 @@
-(** * Fidelogic プロジェクト共通 Ltac 証明タクティックおよび記法定義。 *)
+(** * Fidelogic プロジェクト共通 Ltac 証明タクティック。 *)
 (** [SPEC]
     本モジュールは `.agent/skills/rocq-ltac-*` スタイルガイドに準拠し、
     コンテキストの清浄性 (Context Cleanliness) や決定論的自動化階層を提供する。 *)

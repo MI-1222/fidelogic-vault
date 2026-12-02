@@ -155,9 +155,10 @@ pub const fn is_out_of_bounds(cp: u32) -> bool {
 /// `FreeformClass` (`OpaqueString`) における総合禁止コードポイント判定を行う。
 ///
 /// `proofs/Theories/PrecisProfile.v` のモデルに対応し、
-/// RFC 7564 (RFC 8264) Section 4.3.3 および RFC 8265 Section 4.2 に基づき、
+/// RFC 7564 (RFC 8264) Section 4.3.3 および RFC 8265 Section 4.2 の一部として、
 /// ASCII 空白 (`0x20`) を許可しつつ、範囲外文字、ASCII/非ASCII制御文字、
 /// サロゲート、私用領域、非文字を禁止する。
+/// ほかの禁止区分 (未割り当てのコードポイントなど) は拒否しない。
 #[inline]
 #[must_use]
 pub const fn is_opaque_disallowed_cp(cp: u32) -> bool {
@@ -172,8 +173,9 @@ pub const fn is_opaque_disallowed_cp(cp: u32) -> bool {
 /// `IdentifierClass` (`UsernameCaseMapped`) における総合禁止コードポイント判定を行う。
 ///
 /// `proofs/Theories/PrecisProfile.v` のモデルに対応し、
-/// RFC 7564 (RFC 8264) Section 4.2.3 および RFC 8265 Section 3.3 に基づき、
+/// RFC 7564 (RFC 8264) Section 4.2.3 および RFC 8265 Section 3.3 の一部として、
 /// `FreeformClass` の禁止文字に加えて Unicode `Zs` カテゴリの空白文字全般 (`is_zs_space`) を禁止する。
+/// ほかの禁止区分 (未割り当てのコードポイントなど) は拒否しない。
 #[inline]
 #[must_use]
 pub const fn is_disallowed_cp(cp: u32) -> bool {
@@ -642,6 +644,7 @@ fn enforce_str_to_secret(profile: PrecisProfile, input: &str) -> Result<SecretVe
 }
 
 /// コードポイント列に対して PRECIS プロファイル正準化を適用し、[`Vec<u32>`] を生成する。
+/// 生成する [`Vec<u32>`] は、破棄時に消去されない。
 ///
 /// `UsernameCaseMapped` は中間のコードポイント列を確保しない。
 /// `OpaqueString` は完全な NFC のために、消去される作業領域を 1 つ確保する。
@@ -676,7 +679,7 @@ fn enforce_cps_to_vec(profile: PrecisProfile, cps: &[u32]) -> Result<Vec<u32>, P
 /// 処理手順を以下に示す。
 /// 1. 空入力を拒絶 ([`PrecisError::EmptyInput`])。
 /// 2. Case Folding (`precis_fold_cp`) を適用。
-/// 3. Unicode NFC 正規化 (`PrecisNfcIter`) を適用。
+/// 3. 有界な正準合成 (`PrecisNfcIter`。完全な NFC ではない) を適用。
 /// 4. 禁止コードポイント検査 (`is_disallowed_cp`) を実施し、違反時は [`PrecisError::DisallowedCodePoint`] を返却。
 ///
 /// # Errors
@@ -694,7 +697,7 @@ pub fn precis_username_case_mapped(cps: &[u32]) -> Option<Vec<u32>> {
     enforce_username_case_mapped_cps(cps).ok()
 }
 
-/// UTF-8 文字列に対して `UsernameCaseMapped` プロファイル正準化 (RFC 8265 Section 3.3) を適用する。
+/// UTF-8 文字列に対して `UsernameCaseMapped` プロファイル正準化 (RFC 8265 Section 3.3 の一部。幅の写像と Bidi 規則は対象外) を適用する。
 ///
 /// 中間コードポイント列のヒープアロケーションを行わず、イテレータパイプラインから直接 [`Zeroizing<String>`] を生成する。
 ///
@@ -706,10 +709,10 @@ pub fn username_case_mapped(input: &str) -> Result<Zeroizing<String>, PrecisErro
     enforce_str_to_string(PrecisProfile::UsernameCaseMapped, input)
 }
 
-/// UTF-8 文字列に対して `UsernameCaseMapped` プロファイル正準化 (RFC 8265 Section 3.3) を適用し、
-/// メモリ残留を防ぐセキュアバッファ [`SecretVec`] として正準化済み UTF-8 バイト列を返却する。
+/// UTF-8 文字列に対して `UsernameCaseMapped` プロファイル正準化 (RFC 8265 Section 3.3 の一部。幅の写像と Bidi 規則は対象外) を適用し、
+/// 消去されるセキュアバッファ [`SecretVec`] として正準化済み UTF-8 バイト列を返却する。呼び出し元の入力は消去しない。
 ///
-/// 中間コードポイント列のアロケーションを行わず、直接セキュアバッファへ書き込むことでヒープ残留を防止する。
+/// 中間コードポイント列のアロケーションを行わず、直接セキュアバッファへ書き込む。
 ///
 /// # Errors
 ///
@@ -761,7 +764,7 @@ pub fn opaque_string(input: &str) -> Result<Zeroizing<String>, PrecisError> {
 }
 
 /// UTF-8 文字列に対して `OpaqueString` プロファイル正準化 (RFC 8265 Section 4.2) を適用し、
-/// メモリ残留を防ぐセキュアバッファ [`SecretVec`] として正準化済み UTF-8 バイト列を返却する。
+/// 消去されるセキュアバッファ [`SecretVec`] として正準化済み UTF-8 バイト列を返却する。呼び出し元の入力は消去しない。
 ///
 /// NFC の作業領域としてコードポイント列を 1 つ確保する。作業領域は破棄時に消去する。
 ///
@@ -775,20 +778,22 @@ pub fn opaque_string_secret(input: &str) -> Result<SecretVec, PrecisError> {
 
 /// PRECIS プロファイル正準化の種別を表す列挙型。
 ///
-/// RFC 8265 で規定される `UsernameCaseMapped` (Section 3.3) および
-/// `OpaqueString` (Section 4.2) の正準化戦略を表現する。
+/// RFC 8265 の `UsernameCaseMapped` (Section 3.3) および `OpaqueString` (Section 4.2) について、
+/// 本クレートが実装する範囲の正準化戦略を表現する。実装は一部で、幅の写像と Bidi 規則を含まない。
 /// 列挙型のメソッドを経由してゼロコスト静的ディスパッチによる一貫した正準化インターフェースを提供する。
 ///
 /// ```mermaid
 /// flowchart LR
-///   Input["入力文字列 / コードポイント"] --> Profile{"プロファイル選択"}
+///   Input["入力 （文字列またはコードポイント列）"] --> Profile{"プロファイル選択"}
+///   Input -->|空| Empty["PrecisError::EmptyInput"]
 ///   Profile -->|UsernameCaseMapped| Map1["Case Folding （小文字化）"]
 ///   Profile -->|OpaqueString| Map2["Zs空白マッピング （U+0020統一）"]
 ///   Map1 --> Bounded["PrecisNfcIter （有界な正準合成）"]
 ///   Map2 --> Full["nfc （完全なNFC）"]
 ///   Bounded --> Check{"禁止文字検査"}
 ///   Full --> Check
-///   Check -->|合格| Out["Zeroizing （保護文字列） / SecretVec"]
+///   Check -->|合格 （文字列入力）| Out["Zeroizing （保護文字列） / SecretVec"]
+///   Check -->|合格 （コードポイント列入力）| Cps["Vec （u32。消去されない）"]
 ///   Check -->|違反| Err["PrecisError::DisallowedCodePoint"]
 /// ```
 #[cfg_attr(doc, aquamarine::aquamarine)]
@@ -846,6 +851,7 @@ impl PrecisProfile {
     }
 
     /// コードポイント列に対して対象プロファイルの正準化を適用する。
+    /// 結果の [`Vec<u32>`] は、破棄時に消去されない。
     ///
     /// # Errors
     ///

@@ -2,6 +2,7 @@
 # 最適化済みWasmバイナリが、許可した命令セットの範囲に収まることを判定するスクリプト。
 # `wasm-tools validate` で、MVPと許可した拡張だけを有効にして検証する。
 # 許可していない拡張 (`v128.*` などのSIMD、参照型、複数値など) の命令があれば失敗する。
+# 対象は検査用ビルド (`*_opt.wasm`) で、配布するビルドは調べない。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,7 +14,7 @@ LITE_WASM="${TARGET_DIR}/fidelogic_lite_opt.wasm"
 VAULT_WASM="${TARGET_DIR}/fidelogic_vault_opt.wasm"
 
 # 許可する命令セット。MVPに、現在のバイナリが必要とする拡張だけを加えたもの。
-# 拡張の追加は検査の緩和にあたる。命令の出どころと、逆アセンブル検査への影響を確認してから行うこと。
+# 拡張の追加は検査の緩和にあたる。追加の条件は、命令の出どころと、逆アセンブル検査への影響が確かめられていることである。
 ALLOWED_FEATURES="mvp,sign-extension,bulk-memory"
 
 # ビルド成果物が存在しない場合は先にサイズゲートスクリプトでビルドを実行。

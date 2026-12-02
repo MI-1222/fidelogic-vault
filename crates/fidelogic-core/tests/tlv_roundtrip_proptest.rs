@@ -1,7 +1,7 @@
 //! # TLVラウンドトリップ・未知タグ不変性プロパティテストスイート。
 //!
-//! `proofs/Theories/TlvRoundtrip.v` で形式証明された以下の定理群を、
-//! ランダム生成 Vault データに対するプロパティテストとして検証する。
+//! `proofs/Theories/TlvRoundtrip.v` の以下の定理群と同じ性質を、Rust の関数に対して、
+//! ランダム生成 Vault データ (生成範囲内) のプロパティテストで確かめる。Rocq の定理を検証するものではない。
 //!
 //! 1. ヘッダー可逆性 (`tlv_header_roundtrip_sound` / `tlv_header_chain_roundtrip`)。
 //! 2. 単一スロット・既知/未知レコード連鎖可逆性 (`tlv_slot_roundtrip_sound` / `tlv_record_chain_roundtrip`)。

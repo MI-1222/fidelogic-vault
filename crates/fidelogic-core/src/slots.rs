@@ -67,7 +67,7 @@ pub const SLOT0_WRAPPED_DEK_LEN: usize =
 
 /// Slot 0 デコード時に許容する Argon2id メモリコスト安全上限 (KiB単位: 1 GiB)。
 ///
-/// 不正な Vault データによる Wasm 環境やネイティブ環境でのメモリ枯渇(OOM)を防止する。
+/// 不正な Vault データによる過大な指定を拒否する。上限内の値でも、環境によっては確保に失敗しうる。
 pub const MAX_SLOT0_M_COST: u32 = 1_048_576;
 
 /// Slot 0 デコード時に許容する Argon2id 時間コスト安全上限。
@@ -228,7 +228,7 @@ impl From<KdfKind> for u8 {
 ///
 /// [`KekSlotEntry::wrapped_dek`] 内に格納される固定長 100 バイトのバイナリ表現を扱う。
 /// KDF パラメータとソルトは AEAD 関連データ (AAD) にもバインドされ、
-/// パラメータダウングレードやスロット間のすり替えを検知する。
+/// パラメータの引き下げと、ヘッダーの不変部やスロット種別の不一致を検知する。
 ///
 /// ## バイナリ構造 (100バイト)
 /// | フィールド | サイズ | 内容 |
@@ -632,9 +632,10 @@ pub const SLOT_HEADER_BINDING_LEN: usize = 6;
 /// 保存のたびに進む世代カウンター `epoch_id` は含めない。
 /// これにより `epoch_id` を更新しても、各スロットの秘密による再ラップなしに既存スロットを解錠できる。
 ///
-/// スロットの AAD は巻き戻しを検知しない。巻き戻しの検知は
-/// [`VaultHeader::verify_epoch_progression`] と、`epoch_id` を含む [`VaultHeader::associated_data`] を
-/// 結合するエントリ側の AAD が担う。
+/// スロットの AAD は巻き戻しを検知しない。世代の混在の検知は、
+/// `epoch_id` を含む [`VaultHeader::associated_data`] を結合するエントリ側の AAD が担う。
+/// 保存する世代の検査には [`VaultHeader::verify_epoch_progression`] を使う。
+/// 読み込みの巻き戻しは、呼び出し側が確認済みの世代と比べる。
 #[inline]
 #[must_use]
 pub const fn slot_header_binding(header: &VaultHeader) -> [u8; SLOT_HEADER_BINDING_LEN] {
@@ -782,7 +783,7 @@ impl<const STACK_CAP: usize> core::ops::Deref for AadBuffer<STACK_CAP> {
 ///
 /// ドメイン分離プレフィックス, スロット識別子, KDF 種別, Argon2id パラメータ,
 /// ソルト, 呼び出し元が指定した `vault_aad` (通常は [`slot_header_binding`]) を結合し、
-/// パラメータのダウングレード攻撃やヘッダーとスロットの間のすり替えを検知する。
+/// パラメータの引き下げや、ヘッダーの不変部、スロット種別の不一致を検知する。
 /// 通常時はスタックバッファ ([`Slot0AadBuffer`]) 内でゼロアロケーションにて構築される。
 fn build_slot0_aad(
     params: &Argon2Params,
@@ -827,7 +828,7 @@ pub fn wrap_dek_slot0(
 /// 導出済み KEK を用いて 256-bit DEK を XChaCha20-Poly1305 で暗号化ラップする共通コア。
 ///
 /// KEK は [`VaultCipher::from_consumed_secret`] により直ちにゼロ消去され、
-/// 作業バッファも正常終了時とエラー終了時を問わず確実に [`volatile_zeroize`] で消去する。
+/// 作業バッファも、正常終了時とエラー終了時の両方で [`volatile_zeroize`] により消去する。
 fn wrap_dek_with_kek(
     dek: &SecretBytes<DEK_LEN>,
     kek: &mut SecretBytes<DEK_LEN>,
@@ -877,7 +878,7 @@ fn unwrap_dek_with_kek(
 /// ペッパー (`secret`) を併用し、Slot 0 により KEK を導出して 256-bit DEK を暗号化ラップする。
 ///
 /// 処理中に生成される KEK および作業バッファは, [`SecretBytes`] と [`volatile_zeroize`] により、
-/// 正常終了時とエラー終了時を問わず確実にゼロ消去される。
+/// 正常終了時とエラー終了時の両方でゼロ消去される。
 ///
 /// # Errors
 ///
@@ -1395,17 +1396,19 @@ pub fn inspect_kek_slots(entries: &[KekSlotEntry]) -> KekSlots {
 /// Vault 解錠試行時に呼び出し元が提示する各 KEK スロット向けの認証資格情報。
 ///
 /// 3種のスロット (Argon2id, WebAuthn PRF, リカバリーコード) のうちいずれかを指定して解錠を試みる。
-/// 解錠処理中、選択されなかった残余スロットに対しては自動的にダミー暗号演算が実行され、
-/// 実行時間の差分によるスロット特定やタイミング攻撃を遮断する。
+/// 解錠の関数は、提示された資格情報の対象のスロットが無いか無効な場合に、ダミー暗号演算を実行する。
+/// 提示していないスロット種別のダミー暗号演算まで実行するのは、
+/// [`VaultEngine::unlock_vault_with_all_slots`] だけである。
+/// ダミー暗号演算は所要時間の差を小さくするためのもので、実行時間の一致は保証しない。
 ///
 /// ```mermaid
 /// flowchart TD
-///   Cred["SlotCredential （提示された認証資格情報）"] --> Match{"スロット照合"}
-///   Match -->|Slot 0 / 1 / 2| Decrypt["有効スロット復号 （DEK導出）"]
-///   Match -->|未指定スロット| Dummy["ダミー暗号演算補完 （タイミング平滑化）"]
-///   Decrypt --> Merge["単一DEK確定"]
-///   Dummy --> Merge
-///   Merge --> Out["VaultEngine::complete_unlock"]
+///   Cred["SlotCredential （提示された認証資格情報）"] --> Match{"対象スロットの検査"}
+///   Match -->|有効| Decrypt["スロット復号 （DEK導出）"]
+///   Match -->|不在または無効| Dummy["ダミー暗号演算"]
+///   Decrypt -->|成功| Out["VaultEngine::complete_unlock"]
+///   Decrypt -->|失敗| Fail["認証の失敗"]
+///   Dummy --> Fail
 /// ```
 #[cfg_attr(doc, aquamarine::aquamarine)]
 #[derive(Clone, Copy)]
@@ -1517,7 +1520,7 @@ impl SlotEvalTrace {
     }
 }
 
-/// コンパイラ最適化によるダミー暗号演算の除去 (DCE) を防ぎつつ、
+/// ダミー暗号演算の除去 (DCE) を抑止する意図で、
 /// KEK とダミー復号結果のメモリを即座に揮発性ゼロ消去する。
 fn consume_dummy_aead_unwrap(
     kek: &mut SecretBytes<DEK_LEN>,
@@ -1577,7 +1580,7 @@ fn resolve_safe_hkdf_aad(
     }
 }
 
-/// Slot 0 (Argon2id + XChaCha20-Poly1305) と同等コストのダミー暗号演算を 1 回実行する。
+/// Slot 0 (Argon2id + XChaCha20-Poly1305) と同じ種別のダミー暗号演算を 1 回実行する。
 fn dummy_unwrap_slot0_traced(params: &Argon2Params, vault_aad: &[u8], trace: &mut SlotEvalTrace) {
     let effective_params = resolve_valid_argon2_params(params);
     let aad = resolve_safe_slot0_aad(&effective_params, &DUMMY_SLOT0_SALT, vault_aad);
@@ -1592,7 +1595,7 @@ fn dummy_unwrap_slot0_traced(params: &Argon2Params, vault_aad: &[u8], trace: &mu
     }
 }
 
-/// Slot 1 / Slot 2 (HKDF-SHA256 + XChaCha20-Poly1305) と同等コストのダミー暗号演算を 1 回実行する。
+/// Slot 1 / Slot 2 (HKDF-SHA256 + XChaCha20-Poly1305) と同じ種別のダミー暗号演算を 1 回実行する。
 fn dummy_unwrap_hkdf_slot_traced(spec: &HkdfSlotSpec, vault_aad: &[u8], trace: &mut SlotEvalTrace) {
     let aad = resolve_safe_hkdf_aad(spec, &DUMMY_HKDF_SALT, vault_aad);
     trace.dummy_hkdf_ops += 1;
@@ -1629,7 +1632,7 @@ pub struct DummySlotEvalSummary {
 
 /// 静的解析および検査向けに、Slot 0/1/2 のダミー暗号演算パイプラインを実行する。
 ///
-/// コンパイラ最適化によるダミー暗号演算呼び出しの除去 (DCE) を防ぐため、
+/// ダミー暗号演算呼び出しの除去 (DCE) を抑止する意図で、検査用ビルドの検査の起点にする。残存は CI の逆アセンブル検査 (一部の経路) で確かめる。
 /// ダミー Argon2id, HKDF-SHA256, AEAD 復号演算を明示的に呼び出し、
 /// その実行回数サマリを返す。
 #[cfg(any(test, feature = "test-hooks"))]
@@ -1770,8 +1773,9 @@ fn eval_hkdf_slot_or_dummy(
 
 /// Slot 2 (整形済みリカバリーコード) の正準化と復号を試行し、失敗時もダミー暗号演算で補完する。
 ///
-/// スロット有効性に関わらず提示されたリカバリーコードの正準化処理を常に実行し、
-/// 演算時間やアロケーションパターンの差異によるスロット有無のサイドチャネル漏洩を防止する。
+/// 本関数は、スロットの有効性に関わらず、提示されたリカバリーコードを先に正準化する。
+/// [`Vault`] の解錠で対象のスロットが無いか重複する場合は、本関数を呼ばず、固定のコードを使うダミー演算を実行する。
+/// 演算時間とアロケーションパターンの一致は保証しない。
 fn eval_slot2_code_or_dummy(
     entry: Option<&KekSlotEntry>,
     is_slot_valid: bool,
@@ -1799,7 +1803,7 @@ fn eval_slot2_code_or_dummy(
     res
 }
 
-/// 単一エントリと提示された資格情報を評価して DEK 復号を試行し、無効時やエラー時もダミー暗号演算を保証する。
+/// 単一エントリと提示された資格情報を評価して DEK 復号を試行し、無効時やエラー時はダミー暗号演算を実行する。
 fn eval_entry_credential_traced(
     entry: Option<&KekSlotEntry>,
     slot_valid: bool,
@@ -1943,8 +1947,9 @@ impl VaultEngine {
     ///
     /// # 前提条件
     ///
-    /// 現在の状態が [`crate::envelope::VaultState::Locked`] であり、
+    /// 解錠に成功するには、現在の状態が [`crate::envelope::VaultState::Locked`] であり、
     /// かつ本エンジン上で Slot 0 が [`SlotStatus::Valid`] として登録されている必要がある。
+    /// 満たさない場合はパニックせず、ダミー演算を実行して [`VaultError::AuthenticationFailed`] を返す。
     ///
     /// # Errors
     ///
@@ -2202,7 +2207,7 @@ impl VaultEngine {
         }
     }
 
-    /// [`Vault`] 内の指定資格情報スロットを評価して DEK 復号を試行し、不在・重複・無効時もダミー暗号演算を保証する。
+    /// [`Vault`] 内の指定資格情報スロットを評価して DEK 復号を試行し、不在・重複・無効時はダミー暗号演算を実行する。
     fn eval_vault_credential_traced(
         &self,
         vault: &Vault,
@@ -2234,8 +2239,9 @@ impl VaultEngine {
 
     /// 指定された単一の [`SlotCredential`] に対応するスロットを [`Vault`] から検索して解錠する。
     ///
-    /// 対象スロットの不在, 重複, 破損, 入力長不正のいずれで失敗する場合でも、
-    /// 当該スロット種別と同等コストのダミー暗号演算を実行し、特定スロットの有無に伴うタイミング漏洩を抑制する。
+    /// 対象スロットの不在, 重複, 破損, 入力長不正のいずれかで失敗する場合は、
+    /// 当該スロット種別のダミー暗号演算を実行し、特定スロットの有無に伴う所要時間の差を小さくする。
+    /// Slot 0 のパラメータを読めない場合は、エンジンに設定したダミー用のパラメータ (既定は実行環境の既定値) を使うため、所要時間は一致しない。
     ///
     /// # Errors
     ///
@@ -2351,10 +2357,13 @@ impl VaultEngine {
     /// 提示された複数の [`SlotCredential`] を順次評価し、いずれか 1 スロットで解錠可能な多重化解錠を実行する。
     ///
     /// 先行スロットが認証成功した場合であっても早期リターンせず、
-    /// 残余の資格情報に対応するスロットへダミー暗号演算 (KDF + AEAD 復号) を実行して実行時間を平滑化する。
-    /// また、先行スロットが未設定, 破損, 重複, 認証失敗のいずれであっても同種別のダミー演算を挟みつつ、
-    /// 後続スロットの試行を継続し、全候補完了後に最初に成功した DEK で `Unlocked` へ遷移する。
-    /// `EnvelopeFsm.v` の `slot_multiplexing_soundness` 定理に対応する実行時パイプライン。
+    /// 残余の資格情報に対応するスロットへダミー暗号演算 (KDF + AEAD 復号) を実行し、所要時間の差を小さくする。
+    /// 提示していないスロット種別の演算は実行しない。
+    /// 対象のスロットが未設定、破損、重複の場合はダミー暗号演算を実行し、認証に失敗した場合は実際の演算だけを行う。
+    /// どの場合も後続の候補の試行を続け、全候補の完了後に、最初に成功した DEK で `Unlocked` へ遷移する。
+    ///
+    /// 手書きのモデル `EnvelopeFsm.v` の `slot_multiplexing_soundness` は、
+    /// いずれかのスロットが有効なら解錠状態へ至る遷移列があることを示す。本関数の評価の順序や演算は扱わない。
     ///
     /// # Errors
     ///
@@ -2371,12 +2380,13 @@ impl VaultEngine {
     }
 
     /// 提示された資格情報リストに加え、未提示のスロット種別 (Slot 0 / 1 / 2) にもダミー暗号演算を実行し、
-    /// 常に全 3 スロット種別分の演算コストで解錠を評価する完全平滑化解錠を実行する。
+    /// 全 3 スロット種別の演算を実行して解錠を評価する。
     ///
     /// 提示された `credentials` が特定スロットのみを含む場合でも、
-    /// Vault 内の他スロット構成や認証成功スロットの種別に伴う実行時間差を隠蔽したい場合に使用する。
+    /// Vault 内の他スロット構成や認証成功スロットの種別に伴う所要時間の差を小さくしたい場合に使用する。
+    /// 実行時間の一致は保証しない。
     /// 同一 [`SlotKind`] の資格情報が複数提示された場合(旧・新パスワード候補など)もすべての候補を順次評価(またはダミー演算)し、
-    /// さらに未提示のスロット種別に対するダミー暗号演算を補完して実行時間を平滑化する。
+    /// さらに未提示のスロット種別に対するダミー暗号演算を補完する。
     ///
     /// # Errors
     ///
@@ -3187,7 +3197,7 @@ mod tests {
         let unwrapped = unwrap_dek_slot1(&entry, &prf, b"aad").unwrap();
         assert_eq!(unwrapped.as_bytes(), dek.as_bytes());
 
-        // 低エントロピー防止のため 32バイト未満の PRF 入力の拒絶を確認。
+        // 32バイト未満の PRF 入力の拒絶を確認。
         let short_prf = [0x11; SLOT1_MIN_PRF_LEN - 1];
         assert_eq!(
             wrap_dek_slot1(&dek, &short_prf, &salt, &nonce, b"aad"),
@@ -3709,7 +3719,7 @@ mod tests {
         assert_eq!(trace_rec.dummy_aead_ops, 1);
         assert_eq!(empty_engine.state(), VaultState::Locked);
 
-        // 重複スロットおよび短小入力, 破損フォーマットでもダミー演算がちょうど 1 回実行され、
+        // 重複スロットおよび短小入力でもダミー演算がちょうど 1 回実行され、
         // 外部境界では単一の AuthenticationFailed へ一様マスキングされる。
         let slot1 =
             wrap_dek_slot1_for_header(&dek, &prf, &test_salt32(), &test_nonce(), &header).unwrap();
@@ -3728,7 +3738,7 @@ mod tests {
         assert_eq!(trace_dup.dummy_hkdf_ops, 1);
         assert_eq!(trace_dup.dummy_aead_ops, 1);
 
-        // 単一スロットメソッドの Unset/Invalid/入力不正に対するダミー演算保証を確認。
+        // 単一スロットメソッドの Unset と入力不正で、ダミー演算が 1 回走ることを確認。
         let mut unset_engine = VaultEngine::locked().with_dummy_argon2_params(test_params());
         let valid_slot0 = wrap_dek_slot0_for_header(
             &dek,
@@ -4200,7 +4210,7 @@ mod tests {
             wrap_dek_slot1_for_header(&dek, &prf, &test_salt32(), &test_nonce(), &header).unwrap();
         let vault = Vault::new(header, vec![slot0.clone(), slot1], vec![]);
 
-        // 並列テスト実行時のOSスケジューリング揺らぎを排除するため、複数回計測の最小値で比較する。
+        // 並列テスト実行時のOSスケジューリング揺らぎの影響を減らすため、複数回計測の最小値で比較する。
         let mut baseline_argon2_ns = u128::MAX;
         for _ in 0..3 {
             let start_base = std::time::Instant::now();
@@ -4373,7 +4383,7 @@ mod tests {
         let fallback_params = test_params();
         let mut trace = SlotEvalTrace::default();
 
-        // is_slot_valid == false のとき、エントリの minimal_params ではなく fallback_params でダミー演算が実行される。
+        // is_slot_valid == false のとき、ダミー演算が 1 回、実演算が 0 回であることを確かめる (使ったパラメータは確かめない)。
         let res = eval_slot0_or_dummy(
             Some(&entry),
             false,
@@ -4502,7 +4512,7 @@ mod tests {
         .expect("Slot 0 ラップに成功。");
         let vault = Vault::new(header, vec![entry], vec![]);
 
-        // 1. スロット無効化状態のエンジンでも、Vault内のカスタムパラメータでダミー演算が実行される。
+        // 1. スロット無効化状態のエンジンでも、ダミー演算が 1 回、実演算が 0 回であることを確かめる (使ったパラメータは確かめない)。
         let invalid_engine = VaultEngine::locked();
         let mut trace = SlotEvalTrace::default();
         let header_aad = slot_header_binding(&vault.header);
@@ -4716,7 +4726,7 @@ mod tests {
         ) {
             // 任意の2つのスロット構成 A, B (不在, 有効, 破損, 重複の任意の組み合わせ) に対し、
             // 認証失敗時に外部公開API境界から観測されるエラー型は常に単一の AuthenticationFailed であり、
-            // スロットの有無や破損状態の差異が一切漏洩しないことを検証する。
+            // スロットの有無や破損状態の差が、エラー型には現れないことを検証する。
             let dek = test_dek();
             let header = test_header();
             let valid_entries = [

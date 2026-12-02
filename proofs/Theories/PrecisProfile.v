@@ -1,8 +1,10 @@
 (** * PRECIS プロファイル正準化仕様モジュール (RFC 7564 / RFC 8265)。 *)
 (** [SPEC]
-    本モジュールは RFC 8265 で規定される UsernameCaseMapped プロファイルの
-    大文字小文字マッピング (Case Folding) および禁止コードポイント検査を
-    決定論的な純粋関数として形式定義し、その健全性および代数的特性 (冪等性) を証明する。 *)
+    本モジュールは、UsernameCaseMapped と OpaqueString の限定した手書きのモデルとして、
+    小文字化、有界な正準合成、禁止コードポイント検査を定義し、その冪等性などを証明する。
+    写像、合成、禁止の範囲は RFC と Unicode の一部で、幅マッピングと Bidi 規則は含まない。
+    Rust との一致は定理では示さず、ゴールデンベクタで確かめる。
+    Rust の OpaqueString は完全な NFC で、定理の範囲を超える。 *)
 
 From Stdlib Require Import Bool.
 From Stdlib Require Import List.
@@ -67,7 +69,7 @@ Definition is_ascii_control (cp : CodePoint) : bool :=
   ((0 <=? cp) && (cp <=? 31)) || (cp =? 127).
 
 (** [MODEL]
-    非 ASCII 制御文字・フォーマット文字 (0x80..0x9F) の判定関数。 *)
+    非 ASCII 制御文字 (C1: 0x80..0x9F) の判定関数。 *)
 Definition is_non_ascii_control (cp : CodePoint) : bool :=
   (128 <=? cp) && (cp <=? 159).
 
@@ -127,8 +129,9 @@ Definition is_out_of_bounds (cp : CodePoint) : bool :=
 
 (** [MODEL]
     総合禁止コードポイント判定関数 (IdentifierClass 向けモデル)。
-    RFC 7564 (RFC 8264) Section 4.2.3 および RFC 8265 Section 3.3 に基づき、
-    制御文字、Unicode Zs 空白、サロゲート、私用領域、非文字、および範囲外文字を禁止とする。 *)
+    RFC 7564 (RFC 8264) Section 4.2.3 および RFC 8265 Section 3.3 の一部として、
+    制御文字、Unicode Zs 空白、サロゲート、私用領域、非文字、および範囲外文字だけを禁止とするモデルである。
+    ほかの区分 (未割り当てのコードポイントなど) は禁止しない。 *)
 Definition is_disallowed_cp (cp : CodePoint) : bool :=
   is_out_of_bounds cp ||
   is_ascii_control cp ||
@@ -426,7 +429,7 @@ Qed.
 (** [MODEL]
     FreeformClass 用の禁止コードポイント判定関数 (RFC 7564 / RFC 8264 Section 4.3.3, RFC 8265 Section 4.2 向けモデル)。
     OpaqueString プロファイルでは ASCII 空白文字 (0x20) を許可するため、
-    is_space を除外し、制御文字、サロゲート、私用領域、非文字、範囲外文字のみを禁止とする。 *)
+    is_space を除外し、制御文字、サロゲート、私用領域、非文字、範囲外文字のみを禁止とする。ほかの区分は禁止しない。 *)
 Definition is_opaque_disallowed_cp (cp : CodePoint) : bool :=
   is_out_of_bounds cp ||
   is_ascii_control cp ||
@@ -622,7 +625,7 @@ Qed.
     連続結合文字に対する正準結合クラス (CCC) 順の並べ替えや NFD 再分解は扱わない。
     - Latin 基底文字 ('A', 'C', 'E', 'I', 'N', 'O', 'U', 'Y', 'a', 'c', 'e', 'i', 'n', 'o', 'u', 'y') と
       ダイアクリティカルマーク (Grave, Acute, Circumflex, Tilde, Diaeresis, Ring above, Cedilla) の合成。
-    - ハングル Jamo (L, V) の音節合成 (0x1100..0x1112 + 0x1161..0x1175 -> 0xAC00..0xD7A3)。
+    - ハングル Jamo (L, V) の音節合成 (0x1100..0x1112 + 0x1161..0x1175 -> 0xAC00..0xD788)。
     - ハングル音節 LV と終声 Jamo T (0x11A8..0x11C2) の音節合成 (LV + T -> LVT)。
     - 合成不可能なペアに対しては None を返却する。 *)
 Definition compose_pair (c1 c2 : CodePoint) : option CodePoint :=
@@ -848,7 +851,7 @@ Qed.
 
 (** [SPEC]
     Latin 合成文字の左側不活性性補題。
-    Latin 合成文字 (192..255) は更なる合成の左オペランドになり得ないことを示す。 *)
+    モデルの compose_pair では、Latin 合成文字 (192..255) は更なる合成の左オペランドになり得ないことを示す。 *)
 Lemma compose_latin_terminal_left : forall (c' : CodePoint),
   192 <= c' <= 255 ->
   forall (x : CodePoint), compose_pair c' x = None.
@@ -902,8 +905,8 @@ Qed.
 
 (** [SPEC]
     合成後コードポイントの終端性補題 (左側オペランドとしての不活性性)。
-    Unicode 正準合成において、2段階合成された文字 (LVT 音節) は、
-    更なる合成規則の左オペランドになり得ないことを数学的に保証する。 *)
+    モデルの正準合成 (compose_pair) において、2段階合成された文字 (LVT 音節) は、
+    更なる合成規則の左オペランドになり得ないことを示す。 *)
 Lemma compose_pair_terminal_left : forall (c1 c2 c' c3 c'' : CodePoint),
   compose_pair c1 c2 = Some c' ->
   compose_pair c' c3 = Some c'' ->
@@ -944,7 +947,7 @@ Qed.
 
 (** [SPEC]
     合成後コードポイントに対する FreeformClass 許可性保証補題。
-    正準合成によって生成されたコードポイントは、一切の禁止領域 (制御文字、サロゲート、私用領域、非文字) に含まれないことを示す。 *)
+    モデルの正準合成が生成するコードポイントは、モデルの禁止判定が対象とする区分 (制御文字、サロゲート、私用領域、非文字) に含まれないことを示す。 *)
 Lemma composed_code_point_opaque_allowed : forall (c1 c2 c' : CodePoint),
   compose_pair c1 c2 = Some c' ->
   is_opaque_disallowed_cp c' = false.
@@ -1243,8 +1246,9 @@ Proof.
 Qed.
 
 (** [SPEC]
-    Unicode 正規化形式 NFC の不動点性 (冪等性) 主定理。
-    任意の文字列に対し、NFC 正規化を再帰的に適用しても結果が不変であることを数学的に保証する。 *)
+    モデルの NFC (precis_nfc_normalize) の不動点性 (冪等性) 主定理。
+    任意の文字列に対し、モデルの正規化を再度適用しても結果が不変であることを示す。
+    実際の Unicode の NFC についてではない。 *)
 Theorem nfc_normalize_idempotent : forall (s : PrecisString),
   precis_nfc_normalize (precis_nfc_normalize s) = precis_nfc_normalize s.
 Proof.
@@ -1255,7 +1259,7 @@ Qed.
 
 (** [SPEC]
     合成後コードポイントに対する IdentifierClass 許可性保証補題。
-    正準合成によって生成されたコードポイントは、空白や禁止領域に含まれず合法であることを示す。 *)
+    モデルの正準合成が生成するコードポイントは、モデルの禁止判定 (is_disallowed_cp) に含まれないことを示す。 *)
 Lemma composed_code_point_allowed : forall (c1 c2 c' : CodePoint),
   compose_pair c1 c2 = Some c' ->
   is_disallowed_cp c' = false.
@@ -1535,12 +1539,13 @@ Qed.
 (******************************************************************************)
 
 (** [MODEL]
-    UsernameCaseMapped 正準化関数 (RFC 8265 Section 3.3)。
+    UsernameCaseMapped 正準化関数 (RFC 8265 Section 3.3 の一部)。
     1. 空文字列は拒絶 (None)。
     2. 大文字小文字マッピング (Case Folding) を適用。
-    3. Unicode 正規化形式 NFC を適用。
+    3. モデルの有界な正準合成 (NFC の一部) を適用。
     4. 正規化後の文字列に対して禁止コードポイント検査を実施。
-    5. 禁止文字が含まれていれば拒絶 (None)、全文字合法であれば正準化結果 (Some) を返却する。 *)
+    5. 禁止文字が含まれていれば拒絶 (None)、全文字合法であれば正準化結果 (Some) を返却する。
+    幅マッピングと Bidi 規則は含まない。 *)
 Definition precis_username_case_mapped (s : PrecisString) : option PrecisString :=
   match s with
   | [] => None
@@ -1649,7 +1654,8 @@ Proof.
 Qed.
 
 (** [SPEC]
-    大文字小文字の差異しかない2つの入力文字列に対する正準化結果の一致性 (大文字小文字不変性) 主定理。 *)
+    モデルの小文字化 precis_fold_string の結果が一致する2つの入力文字列は、正準化結果も一致する (大文字小文字不変性) 主定理。
+    写像の範囲外の大文字小文字の差は対象外である。 *)
 Theorem username_case_mapped_case_insensitive : forall (s1 s2 : PrecisString),
   precis_fold_string s1 = precis_fold_string s2 ->
   precis_username_case_mapped s1 = precis_username_case_mapped s2.
@@ -1751,12 +1757,13 @@ Proof.
 Qed.
 
 (** [MODEL]
-    OpaqueString 正準化関数 (RFC 8265 Section 4.2)。
+    OpaqueString 正準化関数 (RFC 8265 Section 4.2 の一部)。
     1. 空文字列は拒絶 (None)。
     2. Unicode Zs (Space_Separator) カテゴリ文字を ASCII 空白 (0x20) へマッピング (Section 4.2.2)。
-    3. 大文字小文字マッピングは適用せず、Unicode 正規化形式 NFC を適用。
+    3. 大文字小文字マッピングは適用せず、モデルの有界な正準合成 (NFC の一部) を適用。
     4. 正規化後の文字列に対して FreeformClass 禁止コードポイント検査を実施。
-    5. 禁止文字が含まれていれば拒絶 (None)、全文字合法であれば正準化結果 (Some) を返却する。 *)
+    5. 禁止文字が含まれていれば拒絶 (None)、全文字合法であれば正準化結果 (Some) を返却する。
+    幅マッピングと Bidi 規則は含まない。 *)
 Definition precis_opaque_string (s : PrecisString) : option PrecisString :=
   match s with
   | [] => None
@@ -1911,7 +1918,7 @@ Proof.
   reflexivity.
 Qed.
 
-(** PRECIS 既知テストベクタ決定性補題群 (RFC 7564 / RFC 8265)。 *)
+(** PRECIS のテストベクタ決定性補題群。 *)
 
 Section PrecisTestVectors.
 
@@ -2162,7 +2169,7 @@ Qed.
 
 (** [SPEC]
     UsernameCaseMapped プロファイル正準化の計算的決定性定理。
-    純粋関数型モデルにおいて、同一入力に対する正準化結果の一意性を数学的に保証する。 *)
+    同一入力に対する正準化結果の一意性を示す。同じ関数を同じ入力に適用した結果の等式から直ちに従う。 *)
 Theorem username_case_mapped_deterministic : forall (s : PrecisString) (o1 o2 : option PrecisString),
   precis_username_case_mapped s = o1 ->
   precis_username_case_mapped s = o2 ->
@@ -2175,7 +2182,7 @@ Qed.
 
 (** [SPEC]
     OpaqueString プロファイル正準化の計算的決定性定理。
-    純粋関数型モデルにおいて、同一入力に対する正準化結果の一意性を数学的に保証する。 *)
+    同一入力に対する正準化結果の一意性を示す。同じ関数を同じ入力に適用した結果の等式から直ちに従う。 *)
 Theorem opaque_string_deterministic : forall (s : PrecisString) (o1 o2 : option PrecisString),
   precis_opaque_string s = o1 ->
   precis_opaque_string s = o2 ->
@@ -2202,7 +2209,7 @@ Definition test_case_valid (tc : PrecisTestCase) : Prop :=
   precis_opaque_string (tc_input tc) = tc_expected_opaque tc.
 
 (** [MODEL]
-    RFC 7564 / RFC 8265 既知テストベクタ集合 (Golden Test Suite)。 *)
+    PRECIS のテストベクタ集合 (Golden Test Suite)。 *)
 Definition precis_golden_suite : list PrecisTestCase := [
   {| tc_input := [85; 115; 101; 114];
      tc_expected_user := Some [117; 115; 101; 114];

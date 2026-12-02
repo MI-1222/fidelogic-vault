@@ -7,10 +7,10 @@
 //! ## 認証の失敗を 1 つにまとめる
 //!
 //! Vault の解錠と読み込みで起きた [`VaultError`] は、[`CliError::from_unlock_error`] で変換する。
-//! 誤ったパスワード、未設定のスロット、改ざん (ヘッダーの解析失敗、認証タグの不一致、チャンクの欠損など) は、
+//! 認証の段階で分かる失敗 (誤ったパスワード、未設定のスロット、認証タグの不一致、チャンクの欠損など) は、
 //! すべて [`CliError::AuthenticationFailed`] になり、同じメッセージと同じ終了コードを返す。
-//! 出力の違いから、どのスロットが設定されているかを推測させないためである。
-//! ファイルのどこを改ざんすれば検知されるかも、同じ理由で推測させない。コアの [`VaultError::mask_auth_error`] と同じ規則に従う。
+//! 出力の違いから、どのスロットが設定されているかを推測させないためである。コアの [`VaultError::mask_auth_error`] と同じ規則に従う。
+//! ただし、ヘッダーなどを解析できないファイルは、パスワードを尋ねる前に拒否するため、プロンプトの有無で区別できる。
 //!
 //! ## 対応していないフォーマットバージョン
 //!
@@ -40,7 +40,7 @@ pub const AUTHENTICATION_FAILED_MESSAGE: &str = "Vault の解錠に失敗しま�
 
 /// サブコマンドの実行で起きる失敗。
 ///
-/// 値はフィールドを持たないか、固定の文字列だけを持つ。
+/// 値は、フィールドを持たないか、秘密を含まない診断用の値 (OS のエラー番号など) だけを持つ。
 /// 秘密や、失敗の理由を細かく区別できる値 (オフセット、長さ、スロット番号など) を持たせない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliError {
@@ -387,7 +387,7 @@ impl fmt::Display for CliError {
             Self::EntryAmbiguous => formatter
                 .write_str("同じタイトルのエントリが複数あるため、処理を中止しました。"),
             Self::InvalidEntryName => formatter
-                .write_str("エントリのタイトルに、空の文字列と制御文字は使えません。"),
+                .write_str("エントリのタイトルに、空の文字列、制御文字、表示の向きを変える文字は使えません。"),
             Self::MalformedEntry => formatter
                 .write_str("Vault に解釈できないエントリがあるため、処理を中止しました。"),
             Self::FieldNotSet => formatter.write_str("指定された項目は設定されていません。"),

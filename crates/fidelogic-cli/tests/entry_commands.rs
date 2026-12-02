@@ -1006,7 +1006,7 @@ fn test_get_clip_copies_the_field_on_a_display() -> TestResult {
         );
         assert_eq!(
             String::from_utf8(output.stdout)?,
-            format!("{label} をクリップボードにコピーしました。30 秒後に消去します。\n")
+            format!("{label} をクリップボードにコピーしました。30 秒後に消去を試みます。\n")
         );
         assert_eq!(arboard::Clipboard::new()?.get_text()?, value);
     }

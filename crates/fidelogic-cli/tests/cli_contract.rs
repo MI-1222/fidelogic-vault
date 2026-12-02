@@ -160,7 +160,7 @@ fn test_sources_do_not_use_bpaf_env_fallback() -> TestResult {
     // `bpaf` の `NamedArg::env` は、引数が無いときに環境変数から値を読む。
     // 秘密を環境変数で受け取る経路にならないよう、呼び出しそのものを禁止する。
     // メソッド呼び出し (`.env(`) と関数呼び出し (`NamedArg::env(`) の両方を、空白を除いてから探す。
-    // `std::env::var` などは検査の対象外とする (Vault の既定のパスの解決に使うため)。
+    // `std::env::var` などは検査の対象外とする (テスト用の故障注入の有効化の判定に使うため)。
     let forbidden = [concat!(".", "env("), concat!("::", "env(")];
     for path in sources {
         let text = std::fs::read_to_string(&path)?;

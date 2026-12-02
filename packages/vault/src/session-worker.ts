@@ -34,7 +34,7 @@ import type { SessionRequest, SessionResponse, WorkerPort } from "./protocol.ts"
  * - `startFailed`: Worker を起動できないか、モジュールを初期化できない。
  * - `crashed`: Worker が故障した。セッションは失われている。
  * - `closed`: 施錠を始めた後の要求か、施錠の終了までに応答の無かった要求。
- * - `lockNotConfirmed`: Worker を停止したが、秘密の消去の完了を確認できていない。
+ * - `lockNotConfirmed`: Worker を停止したが、施錠と破棄の成功を確認できていない。
  * - `allocationFailed`: Wasm の領域を確保できず、要求を実行しなかった。セッションは使い続けられる。
  * - `timedOut`: Vault の作成の応答が、上限の時間までに無かった。Worker は停止している。
  */
@@ -45,7 +45,7 @@ const ERROR_MESSAGES: Record<SessionWorkerErrorCode, string> = {
   startFailed: "Worker の開始に失敗しました。",
   crashed: "Worker の故障が原因で失敗しました。",
   closed: "終了したセッションへの要求に失敗しました。",
-  lockNotConfirmed: "秘密の消去の確認に失敗しました。",
+  lockNotConfirmed: "施錠と破棄の確認に失敗しました。",
   allocationFailed: "Wasm の領域の確保に失敗しました。",
   timedOut: "応答の上限時間の経過が原因で失敗しました。",
 };
@@ -524,10 +524,10 @@ export class SessionWorker {
   /**
    * セッションを施錠して破棄し、Worker を停止する。
    *
-   * Worker が秘密の消去を終えた応答を待ってから停止する。上限の時間まで応答が無い場合は、
+   * Worker が施錠と破棄の結果を返すまで待ってから停止する。上限の時間まで応答が無い場合は、
    * 応答を待たずに停止する。重複した呼び出しは、最初の呼び出しと同じ結果になる。
    *
-   * @throws {SessionWorkerError} `lockNotConfirmed`: 消去の完了を確認できない場合。Worker は停止している。
+   * @throws {SessionWorkerError} `lockNotConfirmed`: 施錠と破棄の成功を確認できない場合。Worker は停止している。
    */
   lock(): Promise<void> {
     if (this.#phase === "crashed") {

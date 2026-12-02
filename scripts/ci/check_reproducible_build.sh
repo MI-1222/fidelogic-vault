@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 配布する本番ビルドのWasmが、場所に依存せず再現できることの検査。
+# 配布する本番ビルドのWasmが、チェックアウト先と `CARGO_HOME` を変えても再現できることの検査。
 #
 # このリポジトリでのビルドと、一時ディレクトリへ複製したソースを空の `CARGO_HOME` でビルドしたものを比べる。
 # 次のいずれかで失敗する。
@@ -72,7 +72,8 @@ if [ "${ORIGINAL_HASH}" != "${RELOCATED_HASH}" ]; then
   exit 1
 fi
 
-# 逆アセンブル検査と配布が同じバイナリを指すことの確認。
+# サイズゲートが作る本番ビルド (サイズとエクスポートの検査の対象) と、配布するビルドが同じバイナリであることの確認。
+# 逆アセンブル検査の対象は検査用のビルドで、別のバイナリである。
 GATE_WASM="${REPO_ROOT}/target/wasm-size/fidelogic_vault_prod_opt.wasm"
 if [ -f "${GATE_WASM}" ] && [ "$(sha256_of "${GATE_WASM}")" != "${ORIGINAL_HASH}" ]; then
   echo "Error: サイズゲートの本番ビルドと一致しないため失敗しました。check_wasm_size.sh を実行し直してください。" >&2

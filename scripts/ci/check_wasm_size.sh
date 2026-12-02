@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Wasmバイナリの最適化および静的容量上限の判定スクリプト。
-# `profile-lite` (Raw < 70KB) および `profile-vault` (Raw < 220KB) のサイズ超過を機械的に遮断する。
+# `profile-lite` (Raw 70,000 B 以下) および `profile-vault` (Raw 225,280 B = 220 KiB 以下) のサイズ超過を機械的に遮断する。
 # 上限は、検査用ビルドと本番ビルドの両方に適用する。
 set -euo pipefail
 
@@ -13,10 +13,10 @@ source "${SCRIPT_DIR}/lib_wasm_build.sh"
 TARGET_DIR="${REPO_ROOT}/target/wasm-size"
 mkdir -p "${TARGET_DIR}"
 
-MAX_LITE_RAW=70000       # 70 KB
-MAX_VAULT_RAW=225280     # 220 KB
-MAX_LITE_WIRE=25600      # 25 KB
-MAX_VAULT_WIRE=71680     # 70 KB
+MAX_LITE_RAW=70000       # 70,000 B
+MAX_VAULT_RAW=225280     # 220 KiB
+MAX_LITE_WIRE=25600      # 25 KiB
+MAX_VAULT_WIRE=71680     # 70 KiB
 
 # 計測の対象。"出力名|プロファイル|ビルド種別|フィーチャー|Raw 上限|Wire 上限" の順。
 # `inspection` は `ci-inspection` を有効にした検査用ビルドで、逆アセンブル検査の対象。

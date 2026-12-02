@@ -841,6 +841,8 @@ Axiom slice_update_subslice: forall {T : Type} (x : slice T) (r : core_ops_range
 Definition slice_empty {T : Type} : slice T :=
   exist _ [] le_0_usize_max.
 
+(** 配列とスライスの変換に関する公理 3 つ (array_to_slice_len、array_to_slice_index、mk_array_index_nth) は、
+    このプロジェクトが加えた。証明はしていない。TlvRoundtrip.v のヘッダーの証明が使う。 *)
 Axiom array_to_slice_len : forall {T : Type} {n : usize} (a : array T n),
   slice_len (array_to_slice a) = n.
 
@@ -1041,8 +1043,10 @@ Definition core_slice_index_SliceIndexRangeToUsizeSliceInst (T : Type) :
 (* [core::slice::index::RangeFrom::get]: forward function *)
 Axiom core_slice_index_SliceIndexRangeFromUsizeSlice_get : forall {T : Type} (i : core_ops_range_RangeFrom usize) (s : slice T), result (option (slice T)).
 
-(** [core::slice::index::RangeFrom::get] に関する Rust 言語仕様モデル。
-    開始インデックスがスライス長と一致する場合、必ず空スライスの Some を返す。 *)
+(** [core::slice::index::RangeFrom::get] の動作を仮定する公理 (このプロジェクトが追加した)。
+    開始インデックスがスライス長と一致する場合に、空スライスの Some を返すと仮定する。
+    Rust の標準ライブラリの仕様に沿うが、証明はしていない。
+    この公理は、どの証明も使わない (TlvRoundtrip.v に、抽出された定義向けの同じ内容の公理がある)。 *)
 Axiom core_slice_index_SliceIndexRangeFromUsizeSlice_get_at_len :
   forall {T : Type} (s : slice T) (r : core_ops_range_RangeFrom usize),
     core_ops_range_RangeFrom_start r = slice_len s ->
@@ -1170,7 +1174,7 @@ Definition alloc_vec_Vec_IndexMutInst {T Idx Output : Type}
   core_ops_index_IndexMut_index_mut := alloc_vec_Vec_index_mut inst;
 |}.
 
-(*** Theorems *)
+(*** Theorems (公理として仮定する。証明はしていない) *)
 
 Axiom alloc_vec_Vec_index_eq : forall {a : Type} (v : alloc_vec_Vec a) (i : usize) (x : a),
   alloc_vec_Vec_index (core_slice_index_SliceIndexUsizeSliceInst a) v i =

@@ -1,7 +1,7 @@
 //! # TLVパーサー全域性(Totality)プロパティテストスイート。
 //!
 //! `proptest` を用いて以下の3カテゴリの入力を生成するカスタムストラテジを構築し、
-//! 各テストケース 100,000 件(10万件)の走査で一切パニックしない全域性(Panic-Freedom)を実証する。
+//! 各テストケース 100,000 件(10万件)の無作為な入力で、パニックしないこと(Panic-Freedom)を確かめる。標本の検査で、全入力は網羅しない。
 //!
 //! 1. 任意の乱数バイト列(空・極小長・境界長・大サイズ)。
 //! 2. 切り詰めヘッダーおよび構造境界切り詰めバイト列(`VaultHeader`, `TlvHeader`, `KekSlotEntry`, `Vault`)。
@@ -475,7 +475,7 @@ mod alloc_totality_tests {
         #![proptest_config(totality_proptest_config())]
 
         /// `deserialize_slot_entry` および `deserialize_record` が 10万件の
-        /// 乱数・切り詰め・壊れた長フィールド入力に対して一切パニックしないことを検証。
+        /// 乱数・切り詰め・壊れた長フィールド入力に対してパニックしないことを検証。
         #[test]
         fn prop_slot_entry_and_record_totality_100k(
             slot_bytes in arb_adversarial_slot_entry_bytes(),
@@ -517,7 +517,7 @@ mod alloc_totality_tests {
         }
 
         /// `deserialize` (`Vault` 全体パーサー) が 10万件の任意乱数バイト列・切り詰めヘッダー・
-        /// 壊れたTLV長フィールドおよびカウント不整合入力に対して一切パニックしない全域性を実証。
+        /// 壊れたTLV長フィールドおよびカウント不整合入力に対してパニックしないことを検証。
         #[test]
         fn prop_deserialize_vault_totality_100k(bytes in arb_adversarial_vault_bytes()) {
             match deserialize(&bytes) {

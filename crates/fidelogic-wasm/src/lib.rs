@@ -5,15 +5,17 @@
 //!
 //! ## アーキテクチャと実行モデル
 //!
-//! 本クレートは、ホスト環境 (JavaScript 等) と Wasm リニアメモリを直接共有するゼロコピーモデルを採用する。
+//! 本クレートは、ホスト環境 (JavaScript 等) と Wasm リニアメモリを共有し、ポインタと長さの組で値を受け渡す。
+//! 出力は、呼び出しごとにホスト向けの領域へ複写する。
 //! メモリ確保・解放および暗号パラメータの引き渡しはすべてポインタと長さのペアとして管理され、
 //! アドレス空間のラップアラウンドやバッファ重複 (overlap) は厳格に事前検証される。
 //!
 //! - **アロケータ戦略**: `dlmalloc` ([`dlmalloc::GlobalDlmalloc`]) をグローバルアロケータとして採用。
-//!   断片化耐性に優れ、長期稼働する暗号化ストレージや動的ワークスペースにおいて安定したメモリ回収を保証する。
+//!   解放した領域が次の確保に再利用されるとは限らず、線形メモリが増えることがある。
 //! - **パニックハンドリング**: Wasm ターゲット (`no_std`) ではパニック発生時に即座に
-//!   `core::arch::wasm32::unreachable()` をトラップ発行する。パニック文字列のフォーマットコードを
-//!   排除することでバイナリフットプリントを極限まで削減し、例外発生時の機密情報漏洩を防止する。
+//!   `core::arch::wasm32::unreachable()` をトラップ発行する。
+//!   ハンドラーはパニックの内容を出力しない (標準ライブラリ由来のメッセージ文字列は、バイナリに残りうる)。
+//!   トラップは `Drop` を実行せず、線形メモリを消去しない。
 //! - **二重プロファイル構成**:
 //!   - `profile-lite`: コアの軽量な機能だけを含む極小バイナリ。本番の C ABI は、プロファイルの識別とヘッダーの解析である。
 //!   - `profile-vault`: Argon2id、多重スロットエンベロープ暗号、AEAD 暗号スイートを統括するフル機能バイナリ。
@@ -27,7 +29,8 @@
 //! - **乱数**: モジュールは乱数源を持たない。乱数を使うエクスポートは、
 //!   ホストが `env.fidelogic_host_random` として提供する関数から取得する。
 //! - **セッション**: 読み込んだ Vault と解錠の状態はモジュールの中の表に置き、
-//!   ホストには世代付きの `u32` のハンドルだけを渡す。セッションの DEK はホストへ出さない。
+//!   ホストには世代付きの `u32` のハンドルだけを渡す。セッションの DEK を返す API は無い。
+//!   ホストは線形メモリを読めるため、ホストが信頼できることが前提である。
 //! - **エントリ**: 解錠状態のセッションは、秘密を含まない一覧と、要求された秘密のフィールド 1 つを返す。
 //!   追加、更新、削除はセッションの中の Vault に反映し、保存するバイト列は世代を進めて取り出す。
 //!   セッションは、復号したエントリを呼び出しをまたいで保持しない。
@@ -48,7 +51,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 
 /// Wasm 環境 (`target_arch = "wasm32"` かつ `not(feature = "std")`) 向けのグローバルアロケータ。
 ///
-/// 断片化耐性に優れた `dlmalloc` へ一本化し、長期稼働 Vault や可変長ワークスペースでの安定したメモリ回収を保証する。
+/// `dlmalloc` に一本化する。解放した領域が次の確保に再利用されるとは限らない。
 #[cfg(all(target_arch = "wasm32", not(feature = "std")))]
 #[global_allocator]
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
@@ -101,7 +104,7 @@ pub enum WasmStatusCode {
     Success = 0,
     /// 引数ポインタが NULL であるか、アドレス空間を逸脱またはラップアラウンドしていることを表す。
     InvalidPointer = 1,
-    /// 指定された暗号スイート ID、鍵長、パラメータ値、または TLV 形式が不正であることを表す。
+    /// 指定された暗号スイート ID、鍵長、パラメータ値のいずれか、またはヘッダーの長さ不足やマジックの不一致 (`header_parse`) を表す。
     InvalidParameter = 2,
     /// 認証タグ不一致、暗号演算エラー、鍵導出失敗、またはデシリアライズ失敗を表す。
     ExecutionFailed = 3,
@@ -393,7 +396,8 @@ fn ranges_overlap(a_ptr: *const u8, a_len: usize, b_ptr: *const u8, b_len: usize
 
 /// 現在リンクされているコアエンジンのプロファイル有効状態を取得する。
 ///
-/// ホスト環境が Wasm モジュールを初期化した直後に、必要なプロファイルが組み込まれているかを検証するために用いる。
+/// ホスト環境が Wasm モジュールを初期化した直後に、いずれかのプロファイルが有効かを確かめるために用いる。
+/// `profile-lite` と `profile-vault` は区別できない。
 ///
 /// # Returns
 ///
@@ -474,6 +478,7 @@ pub unsafe extern "C" fn fidelogic_wasm_constant_time_eq_32(
 ///
 /// ホスト環境から渡されたバイナリ列の先頭から Vault ヘッダー (マジックナンバー、バージョン、
 /// スイート ID、エポック ID) を抽出し、指定の出力先ポインタへ書き込む。
+/// バージョンとスイート ID の値は検査しない。
 ///
 /// # Safety
 ///
@@ -488,7 +493,7 @@ pub unsafe extern "C" fn fidelogic_wasm_constant_time_eq_32(
 /// - `header_bytes_ptr`: Vault ヘッダーバイナリ列の先頭ポインタ。
 /// - `len`: 入力バッファのバイト長 ([`fidelogic_core::tlv::VAULT_HEADER_LEN`] 以上である必要がある)。
 /// - `out_suite_id`: 抽出された暗号スイート ID (1 バイト) の書き込み先ポインタ。
-/// - `out_epoch_id`: 抽出されたエポック番号 (8 バイト、リトル/ビッグエンディアンを問わず安全に書き込み) の書き込み先ポインタ。
+/// - `out_epoch_id`: 抽出されたエポック番号 (8 バイト) の書き込み先ポインタ。実行環境のバイト順 (wasm32 はリトルエンディアン) で書き、アラインされていない領域にも書き込める。
 ///
 /// # Returns
 ///
@@ -563,8 +568,7 @@ pub unsafe extern "C" fn fidelogic_wasm_header_parse(
 /// RFC 7748 X25519 Diffie-Hellman 鍵共有演算の外部 C ABI エクスポート関数。
 ///
 /// 秘密鍵スカラーと相手方の公開鍵点から 32 バイトの共有秘密を導出する。
-/// 低位数点等の無効な入力により演算が失敗した場合は、出力先バッファを揮発性ゼロ消去して
-/// 不完全な中間データの漏洩を防止する。
+/// 低位数点等の無効な入力により演算が失敗した場合は、出力先バッファを揮発性ゼロ書き込みで消去する。
 ///
 /// 秘密鍵と共有秘密を呼び出し元のバッファと受け渡すため、本番のビルドには含めない。
 /// 逆アセンブル検査の起点として、`ci-inspection` を有効にしたビルドとテストだけに含める。
@@ -780,8 +784,8 @@ unsafe fn parse_vault_params<'a>(
 ///
 /// - `0` ([`WasmStatusCode::Success`]): 暗号化成功。
 /// - `1` ([`WasmStatusCode::InvalidPointer`]): 不正ポインタまたは領域重複。
-/// - `2` ([`WasmStatusCode::InvalidParameter`]): スイート ID またはノンス長不正。
-/// - `3` ([`WasmStatusCode::ExecutionFailed`]): 暗号化処理の失敗。
+/// - `2` ([`WasmStatusCode::InvalidParameter`]): スイート ID 不正。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): ノンス長不正、暗号化処理の失敗。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fidelogic_wasm_vault_encrypt(
     suite_id: u8,
@@ -861,8 +865,8 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_encrypt(
 ///
 /// - `0` ([`WasmStatusCode::Success`]): 復号および認証タグ検証に成功。
 /// - `1` ([`WasmStatusCode::InvalidPointer`]): 不正ポインタまたは領域重複。
-/// - `2` ([`WasmStatusCode::InvalidParameter`]): スイート ID またはノンス長不正。
-/// - `3` ([`WasmStatusCode::ExecutionFailed`]): 認証タグ不一致等の復号失敗。
+/// - `2` ([`WasmStatusCode::InvalidParameter`]): スイート ID 不正。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): ノンス長不正、認証タグ不一致等の復号失敗。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fidelogic_wasm_vault_decrypt(
     suite_id: u8,
@@ -901,9 +905,10 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_decrypt(
 }
 
 #[cfg(feature = "profile-vault")]
-/// Vault 全体のゼロコピー TLV デシリアライズ検証を行う外部 C ABI エクスポート関数。
+/// Vault 全体の TLV デシリアライズによる形式の検査を行う外部 C ABI エクスポート関数。
 ///
-/// 与えられたバイト列が、対応するフォーマットバージョンの完全で整合性のある Vault TLV バイナリであるかを検証する。
+/// 与えられたバイト列が、対応するフォーマットバージョンの Vault TLV バイナリとして、構造、版、末尾のバイトを満たすかを検査する。
+/// 認証はしない。
 /// 判定は [`fidelogic_core::load_vault`] による。
 ///
 /// # Safety
@@ -918,7 +923,7 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_decrypt(
 ///
 /// # Returns
 ///
-/// - `0` ([`WasmStatusCode::Success`]): 完全な Vault として正常にデシリアライズ完了。
+/// - `0` ([`WasmStatusCode::Success`]): 構造、版、末尾のバイトの検査に通った (認証はしない)。
 /// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタが NULL または長さ 0。
 /// - `3` ([`WasmStatusCode::ExecutionFailed`]): TLV 形式不正、マジック番号不一致、または余剰バイト存在。
 /// - `8` ([`WasmStatusCode::UnsupportedVersion`]): 非対応のフォーマットバージョン。
@@ -1000,7 +1005,8 @@ fn with_table<R>(
 /// [`with_stack_wipe`] が消去するスタックの大きさ (バイト)。
 ///
 /// 処理が使うスタックの深さより大きくする。本番ビルドの実測では、
-/// 最も深い作成とパスワードでの解錠で約 10 KiB である。鍵導出の作業メモリはヒープにあり、深さは鍵導出パラメータによらない。
+/// 最も深い作成とパスワードでの解錠で約 10 KiB だった。鍵導出の作業メモリはヒープにあり、深さは鍵導出パラメータによらない。
+/// この値は測定の時点のもので、CI は深さを確かめない。
 #[cfg(feature = "profile-vault")]
 const STACK_WIPE_LEN: usize = 64 * 1024;
 
@@ -1011,7 +1017,7 @@ const STACK_WIPE_LEN: usize = 64 * 1024;
 /// Wasm の線形メモリのスタックは呼び出しの後も内容を保つため、施錠や破棄の後も残る。
 ///
 /// 消去は、`body` を実行したフレームと同じ位置に [`STACK_WIPE_LEN`] バイトの局所配列を置き、ゼロで上書きして行う。
-/// 消去の範囲は `body` が使ったスタックを覆う。ただし、`body` の戻り値はこの関数を呼んだフレームに残るため、秘密を返さない。
+/// 消去の範囲は `body` が使ったスタックを覆うことを意図している。ただし、`body` の戻り値はこの関数を呼んだフレームに残るため、秘密を返さない。
 /// レジスタと、Wasm エンジンが内部に置く値は対象外である。
 #[cfg(feature = "profile-vault")]
 fn with_stack_wipe<T>(body: impl FnOnce() -> T) -> T {
@@ -1186,7 +1192,8 @@ where
 /// パスワードは UTF-8 として読み、PRECIS の `OpaqueString` で正準化する。
 /// リカバリーコードはモジュールの中で乱数から作り、5 文字ずつ `-` で区切った 35 文字で返す。
 /// コードは単独で Vault を復号できる秘密である。ホストは表示などに使った後、すぐに解放する。
-/// 乱数はホストの `env.fidelogic_host_random` から読む。ネイティブのビルドには乱数源が無く、常に `7` を返す。
+/// 乱数はホストの `env.fidelogic_host_random` から読む。ネイティブのビルドには乱数源が無く、
+/// ポインタと入力の検査を通った呼び出しは `7` を返す。
 ///
 /// `password_ptr` の領域は、結果によらず戻る前にゼロ消去する (`password_ptr` 自体の検証に失敗した場合を除く)。
 ///
@@ -1707,7 +1714,7 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_get_secret_field(
 /// 入力は `(tag u8 | len (符号なし LEB128、最短の表現) | value)` を、タグの昇順に並べた列である。
 /// タグは `1` (title)、`2` (username)、`3` (password)、`4` (url)、`5` (totp)、`6` (notes) で、
 /// 値は UTF-8 である。無いフィールドは現在の値を保ち、長さ 0 の値はフィールドを削除する。
-/// ユーザー名は PRECIS の `UsernameCaseMapped`、パスワードは `OpaqueString` で正準化する。
+/// ユーザー名は PRECIS の `UsernameCaseMapped`、パスワードは `OpaqueString` で正準化する。実装は RFC 8265 の一部である。
 ///
 /// 変更はセッションの中の Vault にだけ反映する。保存するバイト列は [`fidelogic_wasm_vault_seal`] で取り出す。
 /// 乱数はホストの `env.fidelogic_host_random` から読む。ネイティブのビルドには乱数源が無く、
@@ -1885,8 +1892,8 @@ pub unsafe extern "C" fn fidelogic_wasm_size_anchor(bytes_ptr: *const u8, len: u
 #[cfg(all(feature = "profile-vault", any(test, feature = "ci-inspection")))]
 /// CI 静的解析用エクスポート: ダミー暗号演算のデッドコード除去 (DCE) 抑止検証用スタブ。
 ///
-/// 未選択スロットのタイミング平滑化処理 (Argon2id, HKDF-SHA256, XChaCha20-Poly1305 AEAD) が
-/// コンパイラ最適化で消去されず確実にリンクされているかを検証する。
+/// ダミー暗号演算 (Argon2id, HKDF-SHA256, XChaCha20-Poly1305 AEAD) について、
+/// コンパイラ最適化で消去されず、検査用ビルドに残っているかを、逆アセンブル検査で確かめるための対象である。
 ///
 /// # Safety
 ///

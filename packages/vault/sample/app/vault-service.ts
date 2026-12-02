@@ -87,7 +87,7 @@ export async function createStoredVault(
     await replaceOrFail(target.store, created.vault, null);
     return created.metadata;
   } finally {
-    // SDK に渡す前に失敗した場合も、パスワードを残さない。
+    // SDK に渡す前に失敗した場合も、パスワードの配列を残さない。
     password.fill(0);
     await lock?.release();
   }

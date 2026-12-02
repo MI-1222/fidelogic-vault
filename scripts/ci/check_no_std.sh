@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# `no_std` 環境でのコンパイル健全性を検証するスクリプト。
-# `wasm32-unknown-unknown` ターゲットにおいて `std` の混入が発生していないかを検査する。
+# `no_std` 構成でクレートがコンパイルできることを確かめるスクリプト。
+# `wasm32-unknown-unknown` ターゲットは `std` を持つため、依存クレートの `std` の使用は検出しない。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

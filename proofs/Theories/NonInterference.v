@@ -4,7 +4,12 @@
     情報流制御 (Information Flow Control: IFC) に基づく2レベルセキュリティ格子 (Low / High)、
     高位機密 (平文データ・マスター鍵・存在フラグ) と低位観測値 (エラー型・メッセージ長・公開ヘッダー) の型付け、
     低位観測射影関数、および低位等価関係 (Low-Equivalence: ≈_L) を形式定義し、
-    その代数的健全性 (同値関係・束構造・決定可能性) を純粋直観主義論理の枠組みで証明する。 *)
+    その代数的健全性 (同値関係・束構造・決定可能性) を純粋直観主義論理の枠組みで証明する。
+    定理の対象は本モジュールの手書きのモデルで、Rust の実装との一致は定理では示さない。
+    モデルのバケットパディング (pad_to_bucket) は Rust の実装に無く、長さの隠蔽は保証しない。
+    実行時間などの副次的な経路は、モデルの対象外である。
+    Unlocked 状態で秘密に依存する観測値は、パディング後の長さだけである。
+    非干渉性の定理はその長さの一致を前提とし、長さが隠れることは示さない。 *)
 
 From Stdlib Require Import Bool.
 From Stdlib Require Import List.
@@ -208,7 +213,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    High から Low への情報流不成立補題 (機密流出禁止)。 *)
+    High から Low への情報流不成立補題 (順序の定義から直ちに従う)。 *)
 Lemma sec_le_high_low_false : ~ sec_le High Low.
 Proof.
   intros H. inv H.
@@ -425,7 +430,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    High ラベル付き値は Low レベルへ流出不可能である補題 (機密保持保証)。 *)
+    High ラベル付き値は Low レベルへ流せないことを示す補題 (順序の定義から直ちに従う)。 *)
 Lemma high_val_cannot_flow_to_low : forall {A : Type} (v : SecVal A),
   sec_val_level v = High ->
   ~ flows_to v Low.
@@ -475,7 +480,7 @@ Qed.
 (** [MODEL]
     公開Vaultヘッダーの純粋メタデータ構造体 (LowHeader)。
     マジックバイト、バージョン番号、暗号スイート識別子を整数型 Z で表現し、
-    外部公理への依存を排除して完全な純粋直観主義モデルを担保する。 *)
+    外部公理に依存しないモデルにする。 *)
 Record LowHeader : Type := mkLowHeader {
   hdr_magic : Z;
   hdr_version : Z;
@@ -711,7 +716,7 @@ Qed.
 
 (** [MODEL]
     固定長パディング (Bucket Padding) の計算モデル。
-    メッセージ長を bucket_size の倍数境界に切り上げる。 *)
+    メッセージ長を bucket_size の倍数境界に切り上げる。Rust の実装に対応する処理は無い。 *)
 Definition pad_to_bucket (bucket_size : nat) (len : nat) : nat :=
   match bucket_size with
   | O => len
@@ -786,7 +791,8 @@ Qed.
 (** [SPEC]
     高位機密の独立性補題:
     状態 s1, s2 において高位機密 (HighSecret) や実行時マシン状態 (VaultMachineState) が任意に異なっていても、
-    低位観測値 (LowObservation) が一致していれば低位同値 (s1 ≈_L s2) が成立する。 *)
+    低位観測値 (LowObservation) が一致していれば低位同値 (s1 ≈_L s2) が成立する。
+    low_equiv は低位観測値だけを比べるため、定義から直ちに従う。 *)
 Lemma high_secrets_independent_of_low_obs : forall (m1 m2 : VaultMachineState) (h1 h2 : HighSecret) (obs : LowObservation),
   low_equiv (mkVaultSecurityState m1 h1 obs) (mkVaultSecurityState m2 h2 obs).
 Proof.
@@ -836,7 +842,7 @@ Qed.
 
 (** [SPEC]
     平文データに関する低位非干渉性基礎補題:
-    平文の内容や長さが異なっていても、パディング等により同一の低位観測値が生成されるならば区別不能である。 *)
+    平文の内容や長さが異なっていても、同じ低位観測値 obs を持つ状態は低位同値である (low_equiv の定義から直ちに従う。パディングは扱わない)。 *)
 Lemma plaintext_low_equiv : forall (m : VaultMachineState) (k1 k2 : option DekBytes) (p1 p2 : list Z) (u1 u2 e1 e2 : bool) (obs : LowObservation),
   low_equiv
     (mkVaultSecurityState m (mkHighSecret k1 p1 u1 e1) obs)
@@ -962,8 +968,8 @@ Qed.
 
 (** [MODEL]
     エントリ存在摂動関係述語 (Entry Existence Perturbation)。
-    マスター鍵、ユーザー存在フラグが同一であり、
-    エントリ存在フラグ (sec_entry_exists) の真偽値のみが異なり得る入力の組を表す。 *)
+    マスター鍵とユーザー存在フラグが同一の組で、
+    エントリ存在フラグ (sec_entry_exists) と平文は異なり得る入力の組を表す。 *)
 Definition entry_perturbed (h1 h2 : HighSecret) : Prop :=
   sec_master_key h1 = sec_master_key h2 /\
   sec_user_exists h1 = sec_user_exists h2.
@@ -994,11 +1000,11 @@ Qed.
 Definition default_dummy_len : nat := 32%nat.
 
 (** [MODEL]
-    防護的評価におけるシステム既定のバケットパディングサイズ (バイト数)。
+    防護的評価におけるモデルの既定のバケットパディングサイズ (バイト数)。
     低位観測者 (攻撃者) が公開入力 pub_req_length に 0 などを指定して
-    pad_to_bucket 0 len = len とすることでバケットパディングを無効化し、
-    平文長や実鍵長を直接観測・漏洩させる情報漏洩攻撃を防止するため、
-    バケットサイズは外部公開入力に委ねず、システム既定の安全定数 (32バイト) を強制する。 *)
+    pad_to_bucket 0 len = len とすることでバケットパディングを無効化できないように、
+    バケットサイズは外部公開入力に委ねず、モデルの既定の定数 (32バイト) とする。
+    観測される長さは 32 の倍数への切り上げ値で、元の長さが 32 の倍数の場合は変わらない。 *)
 Definition default_bucket_size : nat := 32%nat.
 Arguments default_bucket_size : simpl never.
 
@@ -1010,10 +1016,9 @@ Proof.
 Qed.
 
 (** [MODEL]
-    公開入力長に対する安全バケットサイズクランプ関数 (clamp_bucket_size)。
-    外部要求長を受け入れるプロトコル拡張において、最小安全長 (default_bucket_size) を
-    下回る値 (0 や極小サイズ) が指定されても強制的に default_bucket_size でクランプし、
-    パディング無効化を防ぐ。 *)
+    公開入力長に対するバケットサイズのクランプ関数 (clamp_bucket_size)。
+    要求長が default_bucket_size を下回る場合は default_bucket_size にする。
+    現在の評価関数では使わず、正であることの補題だけがある。 *)
 Definition clamp_bucket_size (req_len : nat) : nat :=
   if (req_len <? default_bucket_size)%nat then default_bucket_size else req_len.
 
@@ -1034,14 +1039,15 @@ Qed.
 (** [MODEL]
     ダミー長を考慮したユーザー認証評価関数 (eval_auth_lookup)。
     Vaultが廃棄状態 (Zeroized) の場合は無効マジックエラー (Some Tlv_VaultError_InvalidMagic) を返し、
-    ダミー長 (dummy_len) をシステム既定バケットサイズ (default_bucket_size) にパディングしたレスポンスを出力して、
-    トラフィック解析防止 (Traffic Uniformity) を維持する。
+    ダミー長 (dummy_len) をモデルの既定バケットサイズ (default_bucket_size) にパディングした長さを出力する。
     それ以外の状態 (Locked / Unlocking / Unlocked) では、
     ユーザーが存在し (sec_user_exists = true) かつマスター鍵が登録されている (Some k) 場合は、
     実際の鍵長 (length k) を採用し、ユーザーが存在しない場合やマスター鍵が未登録の場合は、
     固定ダミー長 (dummy_len) を採用する。
     防護的マスキングにより低位エラーを発生させず (None)、
-    システム既定バケットサイズに強制パディングしたレスポンスを出力することでユーザー列挙オラクルを排除する。 *)
+    モデルの既定バケットサイズにパディングした長さを出力する。
+    公開の入力と状態が同じで、パディング後の長さが一致する入力どうしでは、
+    ユーザーの有無がモデルの観測値に現れない。 *)
 Definition eval_auth_lookup (inp : VaultSecurityInput) (dummy_len : nat) : LowObservation :=
   match input_fsm inp with
   | Zeroized =>
@@ -1078,10 +1084,11 @@ Definition eval_auth (inp : VaultSecurityInput) : LowObservation :=
     ダミー長を考慮したエントリ照会評価関数 (eval_entry_lookup)。
     Vaultマシンのコントロール状態 (input_fsm) と連動し、
     - 解錠状態 (Unlocked): エントリが存在する場合は平文長、非存在時は固定ダミー長を採用し、
-      システム既定バケットサイズ (default_bucket_size) にパディングしたレスポンス長を出力する (エラーなし: None)。
-    - 施錠・認証中状態 (Locked / Unlocking): 平文アクセスを完全に遮断し、施錠時拒絶エラー (Some Tlv_VaultError_InvalidFormat)
+      モデルの既定バケットサイズ (default_bucket_size) にパディングした長さを出力する (エラーなし: None)。
+    - 施錠・認証中状態 (Locked / Unlocking): 平文の長さを使わず、施錠時拒絶エラー (Some Tlv_VaultError_InvalidFormat)、
       およびダミー長 (dummy_len) を出力する。
-    - 廃棄状態 (Zeroized): ゼロ消去・無効マジックエラー (Some Tlv_VaultError_InvalidMagic) およびダミー長 (dummy_len) を出力する。 *)
+    - 廃棄状態 (Zeroized): ゼロ消去・無効マジックエラー (Some Tlv_VaultError_InvalidMagic) およびダミー長 (dummy_len) を出力する。
+    この 2 つのエラーは、モデルの中で状態ごとの拒否を区別するためのラベルである。Rust のエラー型 (VaultError::InvalidState など) とは対応しない。 *)
 Definition eval_entry_lookup (inp : VaultSecurityInput) (dummy_len : nat) : LowObservation :=
   match input_fsm inp with
   | Unlocked =>
@@ -1109,9 +1116,9 @@ Definition eval_entry_lookup (inp : VaultSecurityInput) (dummy_len : nat) : LowO
 
 (** [MODEL]
     防護的エントリ照会評価関数 (eval_query)。
-    エントリ存在フラグ (sec_entry_exists) を実際に評価・分岐し、
-    エントリが存在する場合は平文長、非存在時はデフォルトダミー長を採用して、
-    指定バケットサイズにパディングした低位観測値を出力する。 *)
+    eval_entry_lookup にデフォルトダミー長 (default_dummy_len) を適用した関数である。
+    平文長を使うのは Unlocked 状態でエントリが存在する場合だけで、
+    それ以外の状態は、エラーとダミー長を出力する。バケットサイズはモデルの既定で、指定できない。 *)
 Definition eval_query (inp : VaultSecurityInput) : LowObservation :=
   eval_entry_lookup inp default_dummy_len.
 
@@ -1125,7 +1132,8 @@ Definition eval_vault_query (inp : VaultSecurityInput) : LowObservation :=
 (** [MODEL]
     統合セキュリティ状態遷移関数 (vault_security_step)。
     状態 s と公開入力 req を受け取り、FSM実行時状態 (state_fsm) のコントロール状態
-    (vms_state) を入力セキュリティモデルに反映させて防護的評価を経て次状態を生成する。 *)
+    (vms_state) を入力セキュリティモデルに反映させて防護的評価を行い、低位観測値だけを再計算した状態を返す。
+    FSM の状態と高位の秘密は変えない (FSM の遷移はこのモデルに無い)。 *)
 Definition vault_security_step (s : VaultSecurityState) (req : LowPublic) : VaultSecurityState :=
   mkVaultSecurityState
     (state_fsm s)
@@ -1302,8 +1310,10 @@ Qed.
 
 (** [SPEC]
     1ステップ状態遷移非干渉性主定理 (vault_step_non_interference):
-    低位等価かつFSMコントロール状態が一致する任意の2つの状態 s1, s2 に対し、
-    同一の公開リクエスト req を与えて遷移させた後の状態も低位等価 (s1' ≈_L s2') を維持する。 *)
+    低位等価かつFSMコントロール状態が一致し、パディング後の長さが一致する任意の2つの状態 s1, s2 に対し、
+    同一の公開リクエスト req で評価した後の状態も低位等価 (s1' ≈_L s2') である。
+    vault_security_step は FSM の状態と高位の秘密を変えず、観測値だけを再計算するモデルである。
+    仮定の low_equiv は、結論の証明に使わない。 *)
 Theorem vault_step_non_interference : forall (s1 s2 : VaultSecurityState) (req : LowPublic),
   low_equiv s1 s2 ->
   vms_state (state_fsm s1) = vms_state (state_fsm s2) ->
@@ -1329,9 +1339,10 @@ Proof.
 Qed.
 
 (** [SPEC]
-    ユーザー列挙オラクル排除系 (no_user_enumeration_oracle):
-    低位公開入力およびFSM状態が等しい場合、パディング長一致条件下で観測されるエラー型およびレスポンス長は
-    ユーザー存在フラグやマスター鍵の真偽に依存しない。 *)
+    ユーザー存在の観測値の不変系 (no_user_enumeration_oracle):
+    低位公開入力およびFSM状態が等しく、パディング後の長さが一致する場合、
+    観測されるエラー型とレスポンス長はユーザー存在フラグやマスター鍵の真偽に依存しない。
+    前提を満たさない場合について、この定理は何も示さない (長さで区別できるとも示していない)。 *)
 Corollary no_user_enumeration_oracle : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   pad_to_bucket default_bucket_size
@@ -1351,8 +1362,9 @@ Proof.
 Qed.
 
 (** [SPEC]
-    エントリ有無オラクル排除系 (no_entry_existence_oracle):
-    低位公開入力およびFSM状態が等しい場合、パディング長一致条件下で観測されるエラー型およびレスポンス長はエントリ存在フラグの真偽に依存しない。 *)
+    エントリ有無の観測値の不変系 (no_entry_existence_oracle):
+    低位公開入力およびFSM状態が等しく、パディング後の長さが一致する場合、観測されるエラー型とレスポンス長はエントリ存在フラグの真偽に依存しない。
+    前提を満たさない場合について、この定理は何も示さない (長さで区別できるとも示していない)。 *)
 Corollary no_entry_existence_oracle : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   pad_to_bucket default_bucket_size
@@ -1373,8 +1385,9 @@ Proof.
 Qed.
 
 (** [SPEC]
-    レスポンス長オラクル排除系 (no_length_oracle):
-    同一バケット境界にパディングされたレスポンス長は、平文の実長に依存せず完全に一致する。 *)
+    レスポンス長の系 (no_length_oracle):
+    パディング後の長さが一致するという前提の下で、観測されるレスポンス長が一致する (前提から直ちに従う)。
+    長さが隠れることは示さない。 *)
 Corollary no_length_oracle : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   pad_to_bucket default_bucket_size
@@ -1393,10 +1406,9 @@ Proof.
 Qed.
 
 (** [SPEC]
-    バケットパディング無効化攻撃耐性補題 (eval_auth_bucket_size_constant):
-    公開要求長 pub_req_length が 0 であるリクエストを攻撃者が与えた場合でも、
-    eval_auth_lookup で適用されるバケットサイズはシステム既定の安全定数 (default_bucket_size) に
-    強制され、0 に縮退して生平文長をそのまま露出することがないことを保証する。 *)
+    バケットサイズ固定の補題 (eval_auth_bucket_size_constant):
+    eval_auth_lookup の観測長は、公開要求長 pub_req_length によらず、
+    鍵長またはダミー長を default_bucket_size の倍数へ切り上げた値になる。 *)
 Lemma eval_auth_bucket_size_constant : forall (inp : VaultSecurityInput) (dummy_len : nat),
   obs_length (eval_auth_lookup inp dummy_len) =
   match input_fsm inp with
@@ -1421,9 +1433,9 @@ Proof.
 Qed.
 
 (** [SPEC]
-    エントリ照会におけるバケットパディング無効化攻撃耐性補題 (eval_entry_bucket_size_constant):
-    公開要求長 pub_req_length の値によらず、eval_entry_lookup で適用されるバケットサイズは
-    常にシステム既定定数 (default_bucket_size) に強制される。 *)
+    エントリ照会におけるバケットサイズ固定の補題 (eval_entry_bucket_size_constant):
+    公開要求長 pub_req_length の値によらず、
+    eval_entry_lookup の観測長は default_bucket_size の倍数への切り上げ値になる。 *)
 Lemma eval_entry_bucket_size_constant : forall (inp : VaultSecurityInput) (dummy_len : nat),
   obs_length (eval_entry_lookup inp dummy_len) =
   match input_fsm inp with
@@ -1451,7 +1463,8 @@ Qed.
     FSMのコントロール状態が Locked である場合、高位平文の内容や長さ、
     エントリ存在フラグが任意に異なっていても (パディング長一致条件すら不要)、
     低位公開入力が一致する限り、評価後の低位観測値は完全に同値となる。
-    (施錠状態での平文アクセス完全遮断の形式証明) *)
+    これは、モデルの eval_query がこの状態では秘密を読まないことの確認である。
+    認証側の eval_auth は Locked でも秘密 (ユーザー存在フラグとマスター鍵の長さ) を読むため、この定理の対象ではない。 *)
 Theorem locked_query_non_interference : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   input_fsm inp1 = Locked ->
@@ -1472,7 +1485,7 @@ Qed.
     FSMのコントロール状態が Zeroized である場合、高位平文の内容や長さ、
     エントリ存在フラグが任意に異なっていても、低位公開入力が一致する限り、
     評価後の低位観測値は完全に同値となる。
-    (廃棄状態での平文アクセス完全遮断の形式証明) *)
+    これは、モデルの eval_query がこの状態では秘密を読まないことの確認である。 *)
 Theorem zeroized_query_non_interference : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   input_fsm inp1 = Zeroized ->
@@ -1490,8 +1503,8 @@ Qed.
 
 (** [SPEC]
     非解錠状態における平文非露出一般定理 (non_unlocked_query_non_interference):
-    FSMのコントロール状態が Unlocked 以外 (Locked, Unlocking, Zeroized) である場合、
-    パディング長一致条件なしに、任意の高位機密に対して低位観測値の完全非干渉性が成立する。 *)
+    低位公開入力が一致し、FSMのコントロール状態が Unlocked 以外 (Locked, Unlocking, Zeroized) である場合、
+    パディング長一致条件なしに、任意の高位機密に対して低位観測値が同値になる。 *)
 Theorem non_unlocked_query_non_interference : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   input_fsm inp1 <> Unlocked ->
@@ -1512,10 +1525,9 @@ Qed.
 (** [SPEC]
     EnvelopeFsm と NonInterference の統合機密性架橋定理 (fsm_confidentiality_bridge):
     FSM実行時状態 m においてコントロール状態が非解錠 (vms_state m <> Unlocked) であり、
-    かつメモリ安全不変条件 (SafeState m) を満たす場合、
-    メモリ上の平文DEKが完全に遮断されている (observe_dek m = None) と同時に、
-    任意の公開リクエストに対するクエリ観測値において、平文長やエントリ存在に依存しない
-    完全な非干渉性 (low_obs_eq) が保証される。 *)
+    かつ DEK の欄の不変条件 (SafeState m) を満たす場合、
+    モデルの DEK の欄が None である (observe_dek m = None。SafeState の定義から従う) と同時に、
+    任意の公開リクエストに対するクエリ観測値が、平文長やエントリ存在によらず同値 (low_obs_eq) になる。 *)
 Theorem fsm_confidentiality_bridge : forall (m : VaultMachineState) (h1 h2 : HighSecret) (req : LowPublic),
   SafeState m ->
   vms_state m <> Unlocked ->

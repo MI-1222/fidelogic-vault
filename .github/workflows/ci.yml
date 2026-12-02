@@ -117,13 +117,13 @@ jobs:
       - name: Verify production Wasm exports and imports (allowlist)
         run: ./scripts/ci/check_wasm_exports.sh
 
-      - name: Verify zeroize volatile store preservation (DSE audit)
+      - name: Verify zeroize store preservation (DSE audit)
         run: ./scripts/ci/check_zeroize_dse.sh
 
-      - name: Verify dummy slot timing equalisation preservation (DCE audit)
+      - name: Verify dummy slot operations preservation (DCE audit)
         run: ./scripts/ci/check_dummy_slot_dce.sh
 
-      - name: Verify constant-time crypto operations (branch-free audit)
+      - name: Verify constant-time comparison structure (branch audit)
         run: ./scripts/ci/check_constant_time.sh
 
       # TypeScript のテストは、サイズゲートが作る本番ビルドの Wasm を読むため、同じジョブで実行する。

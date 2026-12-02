@@ -18,7 +18,7 @@ Local Open Scope Z_scope.
 (** ** ベクタの型 *)
 
 (** [MODEL]
-    期待する出力。ハンドルは整数値、DEK は先頭の 1 要素、付随データは識別子で表す。 *)
+    期待する出力。ハンドルは整数値、DEK は 1 要素の列に限りその値、付随データは識別子で表す。 *)
 Inductive GoldenOutput : Type :=
   | GOpened : Z -> GoldenOutput
   | GDone : GoldenOutput
@@ -238,7 +238,7 @@ Definition handle_table_golden_suite : list GoldenScenario :=
       GState 256 None;
       GOpen Locked SlotValid SlotValid SlotValid 4 (GOpened 256)
     ];
-    (* 無効なハンドルはすべての入力で拒否し、生きたセッションは変化しない。 *)
+    (* 無効なハンドルの入力を拒否し、生きたセッションは変化しない。 *)
     mkGoldenScenario [1; 1; 1] [
       GOpen Locked SlotValid SlotValid SlotValid 17 (GOpened 256);
       GUnlock 256 [OpStartUnlock SlotArgon2id; OpCompleteUnlock SlotArgon2id [117]] None GDone;

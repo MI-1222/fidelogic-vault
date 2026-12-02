@@ -34,7 +34,7 @@ cmake -S "${SOURCE_DIR}" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release -DBUILD_SH
   >/dev/null
 cmake --build "${BUILD_DIR}" --target brotli --parallel >/dev/null
 
-# 展開した実行ファイルがランナー上で起動することと、版の確認。
+# ビルドした実行ファイルがランナー上で起動することと、版の確認。
 INSTALLED="$("${BUILD_DIR}/brotli" --version)"
 if [ "${INSTALLED}" != "brotli ${BROTLI_VERSION}" ]; then
   echo "Error: 版が ${BROTLI_VERSION} でないため、Brotliの導入に失敗しました (${INSTALLED})。" >&2

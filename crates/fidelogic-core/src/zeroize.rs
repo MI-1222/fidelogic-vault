@@ -9,7 +9,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 ///
 /// コンパイラ最適化による Dead Store Elimination (DSE) を抑止するため、
 /// [`zeroize::Zeroize::zeroize`] を呼び出した上でコンパイラフェンス ([`core::sync::atomic::compiler_fence`]) を実行し、
-/// メモリ消去命令の並べ替えや除去を確実に防止する。
+/// 消去の書き込みが取り除かれることや、並べ替えられることを抑える。
 #[inline(never)]
 pub fn volatile_zeroize(buffer: &mut [u8]) {
     buffer.zeroize();
@@ -20,7 +20,7 @@ pub fn volatile_zeroize(buffer: &mut [u8]) {
 ///
 /// コンパイラ最適化による Dead Store Elimination (DSE) を抑止するため、
 /// [`zeroize::Zeroize::zeroize`] を呼び出した上でコンパイラフェンス ([`core::sync::atomic::compiler_fence`]) を実行し、
-/// メモリ消去命令の並べ替えや除去を確実に防止する。
+/// 消去の書き込みが取り除かれることや、並べ替えられることを抑える。
 #[inline(never)]
 pub fn volatile_zeroize_words(buffer: &mut [u32]) {
     buffer.zeroize();
@@ -45,10 +45,12 @@ pub(crate) unsafe fn volatile_zeroize_raw(ptr: *mut u8, len: usize) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// 固定長バイト配列を保持し、スコープ離脱時 (Drop時) にメモリを確実にゼロ消去するセキュアバッファ。
+/// 固定長バイト配列を保持し、スコープ離脱時 (Drop時) に内容をゼロ消去するセキュアバッファ。
 ///
 /// スタック上で管理される暗号鍵 (DEK/KEK等) や認証タグの保持に適しており、
 /// [`zeroize::Zeroize`] および [`zeroize::ZeroizeOnDrop`] により自動消去される。
+/// コンパイラが作る複製は消去の対象に含まない。
+/// `panic = "abort"` のビルドでは、パニック時に `Drop` が実行されず、消去されない。
 ///
 /// ```mermaid
 /// stateDiagram-v2
@@ -57,7 +59,7 @@ pub(crate) unsafe fn volatile_zeroize_raw(ptr: *mut u8, len: usize) {
 ///   state "Zeroized （ゼロ消去済み）" as Zeroized
 ///   [*] --> Active: new / zero
 ///   Active --> Consumed: consume_with
-///   Consumed --> Zeroized: 正常終了 / パニック時 （RAII Guard）
+///   Consumed --> Zeroized: 正常終了 / 巻き戻し時 （RAII Guard）
 ///   Active --> Zeroized: Drop （スコープ離脱）
 ///   Zeroized --> [*]
 /// ```
@@ -133,8 +135,9 @@ impl<const N: usize> SecretBytes<N> {
 
     /// 保持するバイト配列の不変参照を受け取るクロージャを実行し、完了直後に自身をゼロ消去する。
     ///
-    /// クロージャの実行が正常終了した場合はもちろん、早期脱出やパニックが発生した場合でも、
-    /// RAII ガードにより確実に [`volatile_zeroize`] が実行されることを保証する。
+    /// クロージャが戻った場合 (早期の `return` を含む) と、パニックでスタックが巻き戻る場合に、
+    /// RAII ガードが [`volatile_zeroize`] を実行する。
+    /// `panic = "abort"` のビルドでは、パニック時にガードが実行されず、消去されない。
     #[inline]
     pub fn consume_with<F, R>(&mut self, f: F) -> R
     where
@@ -215,9 +218,10 @@ impl<const N: usize> subtle::ConstantTimeEq for SecretBytes<N> {
 }
 
 #[cfg_attr(doc, aquamarine::aquamarine)]
-/// ヒープ上に可変長バイト列を保持し、スコープ離脱時 (Drop時) にメモリを確実にゼロ消去するセキュアバッファ。
+/// ヒープ上に可変長バイト列を保持し、スコープ離脱時 (Drop時) に内容をゼロ消去するセキュアバッファ。
 ///
-/// 容量拡張時の再割り当てにおいても、旧ヒープ領域をゼロ消去してから解放することで平文断片の残留を防ぐ。
+/// 容量拡張時の再割り当てでは、旧ヒープ領域をゼロ消去してから解放する実装である (テストは容量と内容だけを確かめる)。
+/// `panic = "abort"` のビルドでは、パニック時に `Drop` が実行されず、消去されない。
 ///
 /// ```mermaid
 /// flowchart LR
@@ -315,7 +319,7 @@ impl SecretVec {
     /// キャパシティの拡張 (再割り当て) が必要な場合、標準の `Vec::reserve` は
     /// 旧ヒープ領域をゼロ消去せずに解放 (`dealloc`) して平文断片を残留させる恐れがあるため、
     /// 本メソッドでは自前で新バッファを確保した上で、旧バッファの全容量 (`capacity`) を
-    /// `volatile_zeroize_raw` により確実に揮発性ゼロ消去してからアロケータへ解放する。
+    /// `volatile_zeroize_raw` により揮発性ゼロ消去してからアロケータへ解放する。
     ///
     /// # Panics
     /// 容量計算が `usize` の表現範囲を超過した場合はパニックする。
@@ -364,7 +368,7 @@ impl SecretVec {
 
     /// バッファの末尾にバイトを追加する。
     ///
-    /// キャパシティ不足時の再割り当てでは、旧領域のメモリを確実にゼロ消去した上で
+    /// キャパシティ不足時の再割り当てでは、旧領域のメモリをゼロ消去した上で、
     /// 新領域へ移行する。
     #[inline]
     pub fn push(&mut self, value: u8) {
@@ -376,7 +380,7 @@ impl SecretVec {
 
     /// バッファの末尾にバイトスライスを追加する。
     ///
-    /// キャパシティ不足時の再割り当てでは、旧領域のメモリを確実にゼロ消去した上で
+    /// キャパシティ不足時の再割り当てでは、旧領域のメモリをゼロ消去した上で、
     /// 新領域へ移行する。
     #[inline]
     pub fn extend_from_slice(&mut self, slice: &[u8]) {

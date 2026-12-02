@@ -8,8 +8,8 @@
 
 /// TLV および Vault パース処理で発生するフォーマット例外を表す列挙型。
 ///
-/// 形式検証モデル (Rocq 証明理論 `TlvTotality.v` / `TlvRoundtrip.v`) と 1 対 1 で対応するバリアントを保持し、
-/// パニックを完全に排除して境界外アクセスや不正フォーマットを純粋な値として通知する。
+/// 抽出した Rocq のモデル (`FidelogicCore.v`) は、同じバリアントを持つ。
+/// 解析は、入力の不足や不正な形式をこの型の値として返す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlvParseError {
     /// 入力バイト列の長さが不足している。
@@ -18,7 +18,7 @@ pub enum TlvParseError {
     InvalidMagic,
     /// 未知または非対応のフォーマットバージョン。
     UnsupportedVersion,
-    /// 未知または非対応の暗号スイートID。
+    /// 未知または非対応の KDF 種別 (スロットの `kdf_kind`)。
     UnsupportedSuite,
     /// 宣言されたデータ長が不正またはスライス境界を超過している。
     InvalidLength,
@@ -96,18 +96,19 @@ pub enum VaultError {
     SlotNotFound,
     /// 現在のVault状態に対して不正な状態遷移または操作が要求された。
     InvalidState,
-    /// 外部公開境界における一様認証失敗例外 (オラクル排除・情報流非干渉性保証用)。
+    /// 解錠の失敗の原因を区別させないための、一様な認証失敗。
     AuthenticationFailed,
-    /// 世代カウンター (`epoch_id`) の巻き戻し・ロールバック攻撃を検知した例外。
+    /// 世代カウンター (`epoch_id`) が、呼び出し側が渡した世代以下である (巻き戻し) ことを示す。
     RollbackDetected,
 }
 
 impl VaultError {
-    /// 外部公開API境界におけるオラクル排除のため、内部詳細エラーを
+    /// 解錠の失敗の原因を区別させないため、内部詳細エラーを
     /// 単一の [`VaultError::AuthenticationFailed`] へ一様マスキングする。
     ///
-    /// 形式仕様 (`NonInterference.v`) の情報流非干渉性モデルに準拠し、
-    /// 攻撃者に対するサイドチャネル・オラクル漏洩を防止する。
+    /// 下記の 2 つを除き、呼び出し元はエラーの種類から解錠の失敗の原因を区別できない。
+    /// エラーの一様性は `NonInterference.v` の手書きのモデルでも扱うが、実装との一致は定理では示さない。
+    /// 実行時間などのサイドチャネルは対象外である。
     ///
     /// FSMの公開状態契約違反を表す [`VaultError::InvalidState`] および、
     /// 世代巻き戻し検証結果を表す [`VaultError::RollbackDetected`] を除き、

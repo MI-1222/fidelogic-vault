@@ -20,7 +20,7 @@ mkdir -p target
 # Aeneas自動抽出の基本プリミティブ(deserialize_header, deserialize_slot_entry, deserialize_record, ...)
 # を結合する純粋関数型モデルとして、proofs/Theories/TlvTotality.v に、
 # 構造帰納モデル(tlv_deserialize_slots, tlv_deserialize_records, tlv_deserialize)
-# として形式化し、Rust側の saturating_mul 境界検査(core_num_Usize_saturating_mul)と厳密に一致させています。
+# として形式化し、Rust側の saturating_mul 境界検査(core_num_Usize_saturating_mul)に対応させています。Rust の実装との一致は証明していません。
 
 charon cargo --preset aeneas \
   --start-from fidelogic_core::tlv::parse_tlv_header \
@@ -66,7 +66,7 @@ with open(path, "w") as f:
 echo "==> [3/4] Building Rocq proofs via Dune..."
 "${SCRIPT_DIR}/build_proofs.sh"
 
-echo "==> [4/4] Auditing all formal proof theorems against kernel axioms..."
+echo "==> [4/4] Auditing registered theorems against kernel axioms..."
 python3 "${SCRIPT_DIR}/audit_axioms.py" --manifest "${REPO_ROOT}/proofs/audited_theorems.json"
 
 echo "==> [SUCCESS] All TLV extraction, proofs, and axiom audits passed cleanly."

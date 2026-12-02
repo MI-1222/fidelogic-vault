@@ -1,11 +1,12 @@
 # ==============================================================================
 # Fidelogic 統合ドキュメント (Rocq Proofs & Rustdoc) ビルド & デプロイワークフロー
 #
-# main ブランチへの push または手動実行を契機に、
+# 次を集約生成する。
 # 1. Rust ワークスペース全クレートの API ドキュメント (cargo doc -> public/rustdoc/)
 # 2. Rocq 形式検証証明の対話的 HTML (Alectryon -> public/proofs/)
 # 3. 統合ポータル (.github/pages/index.html -> public/index.html)
-# を集約生成し、GitHub Pages へ公開する。
+# main ブランチへの push または手動実行では、生成物を GitHub Pages へ公開する。
+# pull_request では、生成だけを行い、公開しない。
 # ==============================================================================
 
 name: Deploy Documentation to GitHub Pages

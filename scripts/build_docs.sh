@@ -31,7 +31,7 @@ case "${TARGET}" in
     fi
 
     echo "==> [2/3] Building Rocq proof documentation (Alectryon)..."
-    if command -v alectryon >/dev/null 2>&1 || [ -f "${REPO_ROOT}/.local/alectryon/alectryon.py" ]; then
+    if command -v alectryon >/dev/null 2>&1 || [ -f "${REPO_ROOT}/.local/ref/alectryon/alectryon.py" ]; then
       "${SCRIPT_DIR}/build_proofs_alectryon.sh"
     else
       echo "Notice: Alectryon が検出されないため、Rocq 証明ドキュメント生成をスキップします。"

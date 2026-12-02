@@ -22,7 +22,7 @@
 //! ## 保存
 //!
 //! 解錠と全エントリの検査の後に値を尋ね、入力を待つ間は、復号した平文を保持しない。
-//! ロックは入力の間も保持する。変更する項目が無い場合は保存しない。
+//! ロックは入力の間も保持する。既存のエントリで変更する項目が無い場合は保存しない。新規のエントリは、タイトルだけでも保存する。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -101,7 +101,7 @@ pub(crate) enum SetOutcome {
 /// # Errors
 ///
 /// - `--vault` の指定が無い場合は [`CliError::VaultPathRequired`]。
-/// - タイトルが空であるか、制御文字を含む場合は [`CliError::InvalidEntryName`]。
+/// - タイトルが空であるか、制御文字または表示の向きを変える文字を含む場合は [`CliError::InvalidEntryName`]。
 /// - 制御端末を開けない場合は [`CliError::TerminalRequired`]。
 /// - Vault が無い場合は [`CliError::VaultNotFound`]。
 /// - Vault のフォーマットバージョンに対応していない場合は [`CliError::UnsupportedVersion`]。

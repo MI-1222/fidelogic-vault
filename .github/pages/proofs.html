@@ -99,7 +99,7 @@
       <p class="lead">
         Alectryon によって対話型 HTML にコンパイルされた Rocq (Coq)
         形式証明ドキュメントです。
-        各行・タクティックにカーソルを合わせるかクリックすることで、証明途中のゴールや仮定の遷移をステップごとに閲覧できます。
+        各行・タクティックにカーソルを合わせるかクリックすることで、証明途中のゴールや仮定の遷移をステップごとに閲覧できます (生成に失敗したページは、ゴールを含まない静的な表示になります)。
       </p>
 
       <ul>
@@ -133,39 +133,40 @@
           <a class="item-link" href="NonInterference.html">NonInterference.v</a>
           <span class="badge">Security Flow</span>
           <p class="desc">
-            情報流制御 (IFC) 2レベルセキュリティ格子 (Low/High)
-            に基づくマスター鍵・平文データの非干渉性 (Non-Interference) 証明
+            2レベルセキュリティ格子 (Low/High) を使う手書きのモデルでの、
+            非干渉性 (Non-Interference) の検証。パディング後の長さの一致が条件で、
+            モデルのパディングは Rust の実装に無い
           </p>
         </li>
         <li>
           <a class="item-link" href="TlvRoundtrip.html">TlvRoundtrip.v</a>
           <span class="badge">Parsers / Invertibility</span>
           <p class="desc">
-            可変長暗号コンテナの TLV デシリアライザーにおけるデータ復元健全性
-            (Roundtrip) および未知タグに対する構造保存証明
+            直列化の仕様の関係を満たすバイト列について、TLV の解析で値が復元され、
+            未知のレコードが保持されることの検証。Rust の直列化の関数との合成を示すのはヘッダーだけ
           </p>
         </li>
         <li>
           <a class="item-link" href="TlvTotality.html">TlvTotality.v</a>
           <span class="badge">Parsers / Totality</span>
           <p class="desc">
-            TLV 構文解析関数の全域性
-            (Totality)。任意長の不正入力バイト列に対するパニック不能性と停止性の検証
+            TLV の解析のモデルが、任意のバイト列に結果を返すことの検証
+            (全域性)。部品の解析がモデル上で失敗しないという前提が条件で、この前提は未証明
           </p>
         </li>
         <li>
           <a class="item-link" href="TlvSoundness.html">TlvSoundness.v</a>
           <span class="badge">Parsers / Soundness</span>
           <p class="desc">
-            TLV デコード述語の論理健全性と境界値制約充足の形式検証
+            ヘッダーの解析が、2 バイト未満の入力で `None` を返すことと、境界の検査が真のとき `Some` を返すことの検証
           </p>
         </li>
         <li>
           <a class="item-link" href="PrecisProfile.html">PrecisProfile.v</a>
           <span class="badge">RFC 8265</span>
           <p class="desc">
-            RFC 8265 UsernameCaseMapped プロファイルに基づく Unicode
-            文字列正規化仕様の決定性と不変条件モデル
+            UsernameCaseMapped と OpaqueString の、手書きの限定したモデル
+            (小文字化、有界な正準合成、禁止コードポイント検査) の決定性と冪等性の検証
           </p>
         </li>
         <li>
@@ -173,7 +174,7 @@
           <span class="badge">Aeneas Translated</span>
           <p class="desc">
             Aeneas を介して Rust
-            実装から自動変換された純粋関数型モデルおよびデータ構造定義
+            実装の一部 (`tlv.rs` の 8 関数と関連する型) から自動変換した純粋関数型モデルおよびデータ構造定義 (後方互換用の別名を追記している)
           </p>
         </li>
         <li>

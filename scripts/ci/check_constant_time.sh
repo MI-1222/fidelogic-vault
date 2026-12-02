@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# 最適化済みWasmバイナリに対する定数時間暗号照合ブロックの静的検査スクリプト。
-# `wasm2wat` を用いて逆アセンブルし、暗号照合関数内部に条件分岐命令(`br_if`, `if`, `br_table`)が
-# 注入されていないかを機械的・静的に検証する。
+# 最適化済みの検査用Wasmバイナリ (`*_opt.wasm`。配布するビルドとは別のバイナリ) に対する、定数時間の照合の静的検査スクリプト。
+# `wasm2wat` を用いて逆アセンブルし、`constant_time_eq_32` の呼び出し先に条件分岐命令(`br_if`, `if`, `br_table`)が無いことと、
+# タグの照合の処理の分岐が決めた形に収まることを機械的・静的に検証する。
 # 対象のエクスポートのコールグラフ全体に、浮動小数点の命令と型 (`f32`, `f64`) が無いことも検証する。
 set -euo pipefail
 
@@ -182,14 +182,14 @@ for fid in ct_chain:
 
 ct_callees = set(ct_chain) - {ct_func_id}
 
-# 4. 本番 X25519 DH (fidelogic_wasm_x25519_dh) における定数時間全ゼロ比較の到達確認.
+# 4. X25519 DH (fidelogic_wasm_x25519_dh。検査用ビルドだけのエクスポート) から、検証した比較関数かバリアへの到達の確認.
 dh_chain = set(collect_reachable(dh_func_id))
 if not (dh_chain & (ct_callees | barrier_funcs)):
     print(f"Error: [{profile}] 'fidelogic_wasm_x25519_dh' (func {dh_func_id}) が定数時間比較/バリア関数へ到達していません。", file=sys.stderr)
     sys.exit(1)
 print(f"==> [{profile}] [SUCCESS] Verified fidelogic_wasm_x25519_dh reaches verified branch-free comparator/barrier ({sorted(dh_chain & (ct_callees | barrier_funcs))}).")
 
-# 5. 本番の復号と解錠のエクスポートにおけるタグ定数時間検証の確認.
+# 5. 検査用の復号と、本番にもある解錠のエクスポートにおける、タグの照合の処理の検査.
 def verify_tag_comparison(sym, root_id):
     dec_chain = collect_reachable(root_id)
     dec_set = set(dec_chain)
@@ -197,7 +197,7 @@ def verify_tag_comparison(sym, root_id):
         print(f"Error: [{profile}] '{sym}' (func {root_id}) が subtle 定数時間バリアへ到達していません。", file=sys.stderr)
         sys.exit(1)
 
-    # バリアを呼び出すタグ照合関数のループ内部に秘密依存の早期脱出分岐がないことを検証.
+    # バリアを呼び出すタグ照合関数のループ内部の分岐の数と形が、許容する範囲かを検査 (秘密への依存そのものは判定できない).
     checked_tag_funcs = []
     for fid in dec_chain:
         if fid not in funcs or fid in barrier_funcs:
@@ -210,7 +210,7 @@ def verify_tag_comparison(sym, root_id):
 
         # loop ブロックごとに内部の分岐命令数を検査(反復継続用の単一構造化分岐のみ許容).
         # パターン1: 終端条件用 br_if 1件のみ
-        # パターン2: ガード条件用 if 1件のみ (内部で末尾 br によるループ先頭への反復ジャンプを伴う)
+        # パターン2: ガード条件用 if 1件のみ (ループ内に無条件の br が 1 つ以上ある。位置は調べない)。
         # 上記以外の追加の if / br_if / br_table による早期脱出を機械的に禁止する.
         loop_stack = []
         block_depth = 0
@@ -325,7 +325,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| \`profile-lite\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\` | **PASS** |"
     echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\` (tag ct_eq) | **PASS** |"
     echo ""
-    echo "WebAssembly逆アセンブル解析により、暗号照合ブロックの呼び出しチェーン全体の無分岐性および本番復号・解錠・鍵共有での定数時間比較保持を確認しました。"
+    echo "WebAssembly逆アセンブル解析により、検査用ビルドで、\`constant_time_eq_32\` の呼び出し先の無分岐性と、復号、解錠、鍵共有からの比較関数またはバリアへの到達、タグの照合の処理の分岐の形を確認しました。"
     echo "上の表の対象は、コールグラフ全体に浮動小数点の命令と型 (f32 / f64) が無いことも確認しました。"
   } >> "${GITHUB_STEP_SUMMARY}"
 fi

@@ -3,12 +3,14 @@
     本モジュールは、固定長の表と世代付きハンドルの形式モデルである。
     対応する Rust の実装は [crates/fidelogic-wasm/src/handle_table.rs] の [HandleTable] である。
     表の各行は [EnvelopeFsm] の実行時状態 ([VaultMachineState]) を持ち、
-    表の操作が [EnvelopeFsm] の遷移列で模倣できることを示す。
+    入力の前後で残るセッションについて、表の操作が [EnvelopeFsm] の遷移列で模倣できることを示す (破棄で消えるセッションは対象外)。
+    Rust との一致は定理では示さず、ゴールデンベクタ ([HandleTableGolden.v]) とテストで確かめる。
 
     モデルの対象外は次のとおりである。
 
     - 解錠の処理 ([authenticate]) によるスロット構成と付随データの変更、および状態機械そのものの差し替え。
-    - 鍵導出と復号の内容、DEK のメモリ上の消去、静的変数の排他制御。 *)
+    - 鍵導出と復号の内容、DEK のメモリ上の消去、静的変数の排他制御。
+    - 解錠の失敗にかかる時間、DEK を使う処理 (エントリの復号など) の結果、C ABI のポインタの検査。 *)
 
 From Stdlib Require Import Bool.
 From Stdlib Require Import List.
@@ -368,7 +370,7 @@ Context {P : Type}.
 (** ** 表の操作 *)
 
 (** [MODEL]
-    すべての行が空きの行。世代は 1 から始まる。 *)
+    空きの行。世代は 1 から始まる。 *)
 Definition vacant_row : Row P := mkRow 1 None.
 
 (** [MODEL]
@@ -447,8 +449,8 @@ Definition table_open (t : Table P) (state : VaultState) (slots : KekSlots) (pay
   end.
 
 (** [MODEL]
-    解錠。解錠の処理が成功を返し、状態機械が解錠状態の場合だけ成功する。
-    それ以外は施錠状態へ戻して、認証の失敗を返す。 *)
+    解錠。施錠状態のセッションだけを受け付ける。解錠の処理が成功を返し、状態機械が解錠状態の場合だけ成功する。
+    それ以外の結果は施錠状態へ戻して、認証の失敗を返す。受け付けないハンドルは、表を変えずに状態の誤りを返す。 *)
 Definition table_unlock (t : Table P) (h : Handle) (ops : list EngineOp) (result : option AuthError)
   : Table P * TableOutput P :=
   match lookup t h with
@@ -894,7 +896,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    任意の入力列の後も、表の不変条件を満たす。 *)
+    不変条件を満たす表から始めれば、任意の入力列の後も、表の不変条件を満たす。 *)
 Theorem table_run_preserves_wf : forall (inputs : list (TableInput P)) (t : Table P),
   table_wf t ->
   table_wf (table_run t inputs).
@@ -909,7 +911,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    表の操作の前後で観測できる状態は、施錠状態と解錠状態だけである。 *)
+    不変条件を満たす表で、ハンドルが指す状態は、施錠状態か解錠状態のどちらかである。 *)
 Theorem table_observable_states : forall (t : Table P) (h : Handle) (state : VaultState),
   table_wf t ->
   lookup_state t h = Some state ->
@@ -1322,7 +1324,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    任意の入力列の後も、失効したハンドルは失効したままである。 *)
+    不変条件を満たす表で失効したハンドルは、任意の入力列の後も失効したままである。 *)
 Lemma table_run_preserves_expired : forall (inputs : list (TableInput P)) (t : Table P) (h : Handle),
   table_wf t ->
   handle_expired t h ->
@@ -1700,7 +1702,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    解錠の処理がエラーを返すと、エラーの種類と状態機械の停止した位置によらず、
+    施錠状態のセッションを指すハンドルでは、解錠の処理がエラーを返すと、エラーの種類と状態機械の停止した位置によらず、
     認証の失敗を返して施錠状態へ戻す。 *)
 Theorem unlock_error_maps_to_authentication_failed :
   forall (t : Table P) (h : Handle) (s : Session P) (ops : list EngineOp) (error : AuthError),
@@ -1762,7 +1764,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    同じ表と同じハンドルへの失敗する解錠は、原因が異なっても、出力と次の表が一致する。 *)
+    同じ表と同じハンドルへの失敗する解錠は、原因が異なっても、出力と次の表が一致する (所要時間は扱わない)。 *)
 Theorem unlock_failure_indistinguishable :
   forall (t : Table P) (h : Handle)
          (ops1 ops2 : list EngineOp) (result1 result2 : option AuthError),

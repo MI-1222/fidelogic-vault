@@ -16,8 +16,8 @@
 //! | タグ | フィールド   | 値                                              | 保持する型   |
 //! | ---: | :----------- | :---------------------------------------------- | :----------- |
 //! |    1 | `title`      | UTF-8                                           | `SecretVec`  |
-//! |    2 | `username`   | UTF-8 (PRECIS `UsernameCaseMapped` 済み)        | `SecretVec`  |
-//! |    3 | `password`   | UTF-8 (PRECIS `OpaqueString` 済み)              | `SecretVec`  |
+//! |    2 | `username`   | UTF-8 (`set_username` で設定した場合は PRECIS `UsernameCaseMapped` 済み) | `SecretVec`  |
+//! |    3 | `password`   | UTF-8 (`set_password` で設定した場合は PRECIS `OpaqueString` 済み) | `SecretVec`  |
 //! |    4 | `url`        | UTF-8                                           | `SecretVec`  |
 //! |    5 | `totp`       | UTF-8 (シード、または `otpauth://` URI)         | `SecretVec`  |
 //! |    6 | `notes`      | UTF-8                                           | `SecretVec`  |

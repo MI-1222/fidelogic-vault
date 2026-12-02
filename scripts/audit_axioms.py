@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Axiom soundness and kernel assumption audit script for Rocq and Coq theorems.
 
-Executes 'Print Assumptions' in an isolated REPL subprocess and strictly
-verifies the kernel's CONTEXT SUMMARY or legacy Axioms block.
+Executes 'Print Assumptions' in an isolated REPL subprocess and checks
+the kernel's CONTEXT SUMMARY or legacy Axioms block.
 Detects unapproved axioms, unfinished proofs (Admitted / admit),
-and disabled kernel safety mechanisms.
+and some disabled kernel safety mechanisms (see the note below).
+
+注意: 解析するのは `名前 : 型` の形の行だけである。ガード検査を切った定義への依存を示す行
+(`is assumed to be guarded.` など) は読み飛ばすため、承認済みの公理にも依存する対象では、
+検査を切った定義を見落とす場合がある。
 """
 
 import argparse
@@ -47,9 +51,9 @@ STANDARD_APPROVED_AXIOMS: set[str] = {
     "ClassicalConstructiveReals.sig_forall_dec",
 }
 
-# Approved axioms for TLC library in Separation Logic Foundations (SLF).
-
 # Approved axioms for Aeneas pure modeling primitives (slice, array, and arch-specific scalar bounds).
+# 抽出で本体の無い宣言になった標準ライブラリの関数と、本プロジェクトが加えた RangeFrom::get の仕様の公理も含む。
+# 照合は名前の末尾の一致で行う。
 AENEAS_APPROVED_AXIOMS: set[str] = {
     "Primitives.Primitives.isize_min",
     "Primitives.Primitives.isize_max",
