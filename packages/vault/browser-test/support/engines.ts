@@ -14,7 +14,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { type Browser, type BrowserType, chromium, firefox, webkit } from "playwright-core";
+import {
+  type Browser,
+  type BrowserType,
+  type Clock,
+  chromium,
+  firefox,
+  webkit,
+} from "playwright-core";
 import type { Harness } from "../page/harness.ts";
 import { type ScenarioName, type Site, startSite } from "./site.ts";
 
@@ -70,6 +77,11 @@ export interface TestPage {
   assertWorkersClosed(expected: number): Promise<void>;
   /** ページへ伝わった捕捉されない例外。 */
   readonly pageErrors: readonly string[];
+  /**
+   * ページの時計の操作。使う場合は、SDK を使う操作より前に `install` を呼ぶ。
+   * 時計は `install` の後も実時間で進む。進みを止めると、ページの操作の開始 (`setTimeout`) が止まる。
+   */
+  readonly clock: Clock;
 }
 
 /** Worker の終了の通知を待つ上限 (ミリ秒)。 */
@@ -190,6 +202,7 @@ export function describeEachEngine(
             assert.equal(page.workers().length, 0, "残っている Worker の確認に失敗。");
           },
           pageErrors,
+          clock: page.clock,
         };
       }, engine);
     });
