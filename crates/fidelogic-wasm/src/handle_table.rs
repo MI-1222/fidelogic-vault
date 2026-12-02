@@ -479,8 +479,6 @@ impl<T, const N: usize> HandleTable<T, N> {
     /// - `handle` が無効な場合、`Unlocked` でない場合、再認証が無い場合、再認証が窓の外の場合は、
     ///   [`WasmStatusCode::InvalidState`]。`operation` は呼ばず、時刻の状態は変わらない。
     /// - `operation` が返した `Err`。
-    // 特権操作を使うエクスポートはまだ無く、テストからだけ呼ぶ。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn privileged<R>(
         &mut self,
         handle: SessionHandle,

@@ -103,6 +103,21 @@ where
     wrap_dek_slot2_for_header(dek, recovery_code, &salt, &nonce, header)
 }
 
+/// 同じ識別子の最初のスロットの位置に `slot` を置き、同じ識別子の残りを取り除く。無ければ末尾に加える。
+///
+/// スロットを作り直すときに、位置と、他のスロットの内容と順序を保つために使う。
+/// 同じ識別子のスロットが重複していても、置き換えの後は 1 つになる。識別子の異なるスロットは変えない。
+pub fn replace_slot(slots: &mut Vec<KekSlotEntry>, slot: KekSlotEntry) {
+    let slot_id = slot.slot_id();
+    let position = slots
+        .iter()
+        .position(|existing| existing.slot_id() == slot_id)
+        .unwrap_or(slots.len());
+    // `position` より前には同じ識別子が無いため、取り除いた後も挿入の位置は変わらない。
+    slots.retain(|existing| existing.slot_id() != slot_id);
+    slots.insert(position, slot);
+}
+
 /// エントリを持たない新しい Vault を作り、直列化したバイト列を返す。構成はモジュール doc のとおりである。
 ///
 /// # Args
@@ -154,7 +169,9 @@ mod tests {
     use alloc::string::String;
     use alloc::vec::Vec;
 
-    use super::{INITIAL_EPOCH_ID, create_vault, new_password_slot, new_recovery_slot};
+    use super::{
+        INITIAL_EPOCH_ID, create_vault, new_password_slot, new_recovery_slot, replace_slot,
+    };
     use crate::cipher::{CipherSuiteId, VaultCipher};
     use crate::entry::open_entries;
     use crate::envelope::{DEK_LEN, KekSlots, SlotStatus, VaultEngine};
@@ -164,7 +181,7 @@ mod tests {
     use crate::slots::{
         Argon2idSlotPayload, unwrap_dek_slot0_for_header, unwrap_dek_slot2_for_header,
     };
-    use crate::tlv::{Vault, VaultHeader, deserialize};
+    use crate::tlv::{KekSlotEntry, Vault, VaultHeader, deserialize};
     use crate::vault_load::SUPPORTED_VAULT_VERSION;
     use crate::zeroize::SecretBytes;
 
@@ -439,6 +456,70 @@ mod tests {
                 failing + 1
             );
         }
+        Ok(())
+    }
+
+    /// 識別子と、内容の長さで区別できる試験用のスロット。
+    fn marked_slot(slot_id: u8, marker: u8) -> Result<KekSlotEntry, String> {
+        KekSlotEntry::new(slot_id, 9, alloc::vec![marker; usize::from(marker)])
+            .map_err(|error| format!("{error}"))
+    }
+
+    /// スロットの識別子と、内容の長さの組。
+    fn layout(slots: &[KekSlotEntry]) -> Vec<(u8, usize)> {
+        slots
+            .iter()
+            .map(|slot| (slot.slot_id(), slot.wrapped_dek().len()))
+            .collect()
+    }
+
+    #[test]
+    fn test_replace_slot_keeps_position_and_other_slots() -> TestResult {
+        let mut slots = alloc::vec![
+            marked_slot(0, 10)?,
+            marked_slot(1, 11)?,
+            marked_slot(2, 12)?
+        ];
+        replace_slot(&mut slots, marked_slot(0, 20)?);
+        assert_eq!(
+            layout(&slots),
+            [(0, 20), (1, 11), (2, 12)],
+            "先頭のスロットの置き換えの確認に失敗。"
+        );
+        replace_slot(&mut slots, marked_slot(1, 21)?);
+        assert_eq!(
+            layout(&slots),
+            [(0, 20), (1, 21), (2, 12)],
+            "中間のスロットの置き換えの確認に失敗。"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_replace_slot_appends_when_missing() -> TestResult {
+        let mut slots = alloc::vec![marked_slot(7, 13)?];
+        replace_slot(&mut slots, marked_slot(0, 20)?);
+        assert_eq!(layout(&slots), [(7, 13), (0, 20)], "追加の確認に失敗。");
+        let mut empty = Vec::new();
+        replace_slot(&mut empty, marked_slot(2, 12)?);
+        assert_eq!(layout(&empty), [(2, 12)], "空の一覧への追加の確認に失敗。");
+        Ok(())
+    }
+
+    #[test]
+    fn test_replace_slot_collapses_duplicates_into_first_position() -> TestResult {
+        let mut slots = alloc::vec![
+            marked_slot(2, 12)?,
+            marked_slot(0, 10)?,
+            marked_slot(2, 16)?,
+            marked_slot(0, 17)?,
+        ];
+        replace_slot(&mut slots, marked_slot(0, 20)?);
+        assert_eq!(
+            layout(&slots),
+            [(2, 12), (0, 20), (2, 16)],
+            "重複の置き換えの確認に失敗。"
+        );
         Ok(())
     }
 }

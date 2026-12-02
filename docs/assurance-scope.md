@@ -70,7 +70,7 @@ TLV のモジュール (`TlvSoundness`、`TlvTotality`、`TlvRoundtrip`) は、`
 
 ### 時刻つきのハンドル表
 
-- `TimedHandleTableFsm.v` は、ハンドル表のモデルに、無操作の期限、再認証の有効期間、再認証の連続失敗の上限を加えたモデルである。対応する Rust の実装は `handle_table.rs` の `HandleTable` にある。C ABI には、設定、経過時間の通知、全施錠、再認証のエクスポートがあるが、特権操作を使うエクスポートはまだ無く、TypeScript SDK もこれらを呼ばない。ここで示す性質は、モデルについてのものである。再認証の資格情報の照合は、一時の状態機械でスロットを開き直して得た DEK を、セッションの DEK と定数時間で比べる処理で、モデルの対象外である
+- `TimedHandleTableFsm.v` は、ハンドル表のモデルに、無操作の期限、再認証の有効期間、再認証の連続失敗の上限を加えたモデルである。対応する Rust の実装は `handle_table.rs` の `HandleTable` にある。C ABI には、設定、経過時間の通知、全施錠、再認証のエクスポートがあるが、特権操作を使うエクスポートは、マスターパスワードの変更 (`vault_change_password`) だけである。TypeScript SDK は、これらを呼ばない。ここで示す性質は、モデルについてのものである。再認証の資格情報の照合は、一時の状態機械でスロットを開き直して得た DEK を、セッションの DEK と定数時間で比べる処理で、モデルの対象外である
 - モデルは `HandleTableFsm.v` を変えずに、その上に、行ごとの時刻の状態を持つ別の列を足す。`timed_apply_simulates_base` は、時刻の入力が基の表に与える変化が、`InLock` の列で模倣できることを示す。`timed_non_base_never_unlocks` は、経過の通知、全施錠、再認証、特権操作がハンドルを解錠状態にしないことを示す。解錠は、基の解錠の成功でしか起きない
 - 期限: `elapse_locks_expired` は、経過の通知で無操作の経過が上限以上になる解錠状態のハンドルが、施錠状態になることを示す。`expired_handle_rejected` は、その後のエントリの参照、特権操作、再認証が、状態の誤り (5) で拒否されることを示す。経過時間は `u64` の飽和加算で、`elapse_max_locks_all` は、最大値の通知がすべての解錠状態のハンドルを施錠することを示す
 - 権限: `privileged_requires_reauth` は、特権操作が許可されるのが、解錠状態で再認証からの経過が窓未満の場合に限ることを示す。`privileged_without_reauth_rejected` は、再認証が無いか窓以上の場合に、状態の誤り (5) で拒否されることを示す。1 回で使い切る設定は `privileged_single_use_consumes` が扱う
@@ -158,7 +158,7 @@ CI は、固定した版のツール (`rust-toolchain.toml`、`scripts/ci/instal
 
 次の確認は、検査用ビルドと、本番ビルドの `profile-vault` の両方で行う。
 
-- 本番のエクスポートのうち、`dealloc`、`vault_create`、`vault_unlock_password`、`vault_unlock_recovery_code`、`vault_reauth_password`、`vault_reauth_recovery_code`、`vault_upsert_entry` は、消去する長さを指定した消去の呼び出しが本体にあることを確かめる。対象は、解放する領域と、ホストから受け取った入力である。リカバリーコードの解錠と再認証では、読み取りに失敗した場合のコードの消去も含む
+- 本番のエクスポートのうち、`dealloc`、`vault_create`、`vault_unlock_password`、`vault_unlock_recovery_code`、`vault_reauth_password`、`vault_reauth_recovery_code`、`vault_change_password`、`vault_upsert_entry` は、消去する長さを指定した消去の呼び出しが本体にあることを確かめる。対象は、解放する領域と、ホストから受け取った入力である。リカバリーコードの解錠と再認証では、読み取りに失敗した場合のコードの消去も含む
 - `vault_lock`、`vault_destroy`、`vault_seal` は、消去の関数に到達することを確かめる。複数ある消去の一部が欠けても、検出しない
 - 次の消去は個別に確かめない: 鍵導出の作業メモリ、解錠に成功した場合の読み取ったリカバリーコード、復号した平文の破棄、一覧、秘密の取得、削除のエクスポートが扱う秘密。このうち、下の「線形メモリの走査」の操作の列が通るものは、走査の時点に残っていないことを確かめる (作業メモリは、KEK を再計算できる末尾のブロックだけ)
 - 依存クレートの内部やコンパイラが作る複製 (線形メモリの中のスタックにあるものを含む) は、静的検査の対象外である。Wasm エンジンがレジスタやエンジンのスタックに置く値は、どの検査でも確かめない

@@ -32,6 +32,7 @@ func fidelogic_wasm_alloc
 func fidelogic_wasm_dealloc
 func fidelogic_wasm_header_parse
 func fidelogic_wasm_status
+func fidelogic_wasm_vault_change_password
 func fidelogic_wasm_vault_create
 func fidelogic_wasm_vault_delete_entry
 func fidelogic_wasm_vault_deserialize

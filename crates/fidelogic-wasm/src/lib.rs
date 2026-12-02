@@ -1318,7 +1318,7 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_open(
     }
 }
 
-/// 入力の領域を検証して `unlock` で解錠または再認証し、入力をゼロ消去する。
+/// 入力の領域を検証して `unlock` で解錠、再認証またはパスワードの変更をし、入力をゼロ消去する。
 ///
 /// `unlock` は総称の引数で受け取る。関数ポインタにすると最適化後も間接呼び出しが残り、
 /// 逆アセンブル検査が解錠と再認証の処理をたどれない。
@@ -1425,6 +1425,61 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_unlock_recovery_code(
             code_ptr,
             code_len,
             session::unlock_with_recovery_code,
+        )
+    }
+}
+
+#[cfg(feature = "profile-vault")]
+/// 解錠状態のセッションのマスターパスワード (Slot 0) を変える外部 C ABI エクスポート関数。
+///
+/// 特権操作で、直前の再認証 ([`fidelogic_wasm_vault_reauth_password`] または
+/// [`fidelogic_wasm_vault_reauth_recovery_code`]) からの経過が窓 ([`fidelogic_wasm_vault_set_timing`]) 未満の場合だけ実行する。
+/// DEK は変えず、Slot 0 だけを、[`fidelogic_wasm_vault_create`] と同じ規則 (PRECIS で正準化、
+/// [`fidelogic_core::Argon2Params::for_wasm`]) で作り直し、セッションの Vault の同じ位置に置く。
+/// Slot 0 以外のスロットとヘッダーは変えない。ファイルへの書き出しは、次の [`fidelogic_wasm_vault_seal`] が行う。
+/// 乱数 (ソルトとノンス) はホストの `env.fidelogic_host_random` から読む。
+///
+/// 失敗した場合は、セッションの Vault も、再認証の有効期間も変わらない。
+/// 成功すると無操作の経過を 0 に戻し、1 回で使い切る設定では再認証を失効させる。
+///
+/// `password_ptr` の領域は、結果によらず戻る前にゼロ消去する (ポインタの検証に失敗した場合を除く)。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `password_ptr` は `password_len` バイトの読み書き可能な領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `password_ptr`, `password_len`: 正準化前の新しいマスターパスワード。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 変更に成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタの検証の失敗。
+/// - `2` ([`WasmStatusCode::InvalidParameter`]): 新しいパスワードが UTF-8 でないか、正準化で拒否された。
+///   エントリの暗号化し直しで、1 エントリのチャンク数が上限を超えた場合も、この値になる。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): 鍵導出または暗号化の失敗。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、解錠状態でない、再認証が無いか窓の外、表が使用中。
+///   正準化も乱数の取得もしない。
+/// - `7` ([`WasmStatusCode::SystemError`]): 乱数の取得の失敗。ネイティブのビルドでは、ここまで進むと常にこの値になる。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_change_password(
+    handle: u32,
+    password_ptr: *mut u8,
+    password_len: usize,
+) -> u32 {
+    let params = fidelogic_core::Argon2Params::for_wasm();
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    unsafe {
+        unlock_session(
+            handle,
+            password_ptr,
+            password_len,
+            |sessions, handle, input| {
+                session::change_password(sessions, handle, input, &params, fill_random)
+            },
         )
     }
 }
@@ -3909,9 +3964,10 @@ mod session_export_tests {
                 fidelogic_wasm_vault_set_timing(1, 1, 1, 0),
                 fidelogic_wasm_vault_elapse(1),
                 fidelogic_wasm_vault_lock_all(),
+                fidelogic_wasm_vault_change_password(1, password.as_mut_ptr(), password.len()),
             ]
         };
-        assert_eq!(statuses, [busy; 9], "使用中の表に対する拒否に失敗。");
+        assert_eq!(statuses, [busy; 10], "使用中の表に対する拒否に失敗。");
         assert!(
             password.iter().chain(code.iter()).all(|&byte| byte == 0),
             "使用中の拒否での入力の消去に失敗。"

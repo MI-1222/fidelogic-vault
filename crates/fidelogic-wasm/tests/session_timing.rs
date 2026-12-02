@@ -12,11 +12,11 @@ use fidelogic_core::{
     Argon2Params, RECOVERY_CODE_LEN, SystemError, create_vault, parse_recovery_code,
 };
 use fidelogic_wasm::{
-    HostBuffer, WasmStatusCode, fidelogic_wasm_dealloc, fidelogic_wasm_vault_destroy,
-    fidelogic_wasm_vault_elapse, fidelogic_wasm_vault_list_entries, fidelogic_wasm_vault_lock,
-    fidelogic_wasm_vault_lock_all, fidelogic_wasm_vault_open, fidelogic_wasm_vault_reauth_password,
-    fidelogic_wasm_vault_reauth_recovery_code, fidelogic_wasm_vault_set_timing,
-    fidelogic_wasm_vault_unlock_password,
+    HostBuffer, WasmStatusCode, fidelogic_wasm_dealloc, fidelogic_wasm_vault_change_password,
+    fidelogic_wasm_vault_destroy, fidelogic_wasm_vault_elapse, fidelogic_wasm_vault_list_entries,
+    fidelogic_wasm_vault_lock, fidelogic_wasm_vault_lock_all, fidelogic_wasm_vault_open,
+    fidelogic_wasm_vault_reauth_password, fidelogic_wasm_vault_reauth_recovery_code,
+    fidelogic_wasm_vault_set_timing, fidelogic_wasm_vault_unlock_password,
 };
 
 /// テストを直列にするためのロック。
@@ -30,6 +30,7 @@ const RECOVERY_CODE: &[u8] = b"FL000-00000-00000-00000-00000-00014";
 const OTHER_RECOVERY_CODE: &[u8] = b"FLZZZ-ZZZZZ-ZZZZZ-ZZZZZ-ZZZZZ-ZZW10";
 
 const SUCCESS: u32 = WasmStatusCode::Success as u32;
+const SYSTEM_ERROR: u32 = WasmStatusCode::SystemError as u32;
 const INVALID_POINTER: u32 = WasmStatusCode::InvalidPointer as u32;
 const INVALID_PARAMETER: u32 = WasmStatusCode::InvalidParameter as u32;
 const AUTHENTICATION_FAILED: u32 = WasmStatusCode::AuthenticationFailed as u32;
@@ -159,6 +160,10 @@ fn access(handle: u32) -> u32 {
         assert_eq!(freed, SUCCESS, "出力の解放に失敗。");
     }
     status
+}
+
+fn change_password(handle: u32, input: &[u8]) -> (u32, Vec<u8>) {
+    with_input(handle, input, fidelogic_wasm_vault_change_password)
 }
 
 fn is_cleared(buffer: &[u8]) -> bool {
@@ -494,6 +499,83 @@ fn test_reauth_failures_lock_session_at_failure_limit() {
         fidelogic_wasm_vault_destroy(handle),
         SUCCESS,
         "破棄に失敗。"
+    );
+    reset_timing();
+}
+
+#[test]
+fn test_change_password_is_gated_by_reauthentication_and_clears_input() {
+    let _serial = serialize();
+    assert_eq!(set_timing(100_000, 1_000, 5, 0), SUCCESS, "設定に失敗。");
+    let bytes = sample_vault();
+    let handle = open_unlocked(&bytes);
+    let new_password = b"another password entirely";
+
+    // 再認証の前は、入力の形によらず、状態の誤りで拒否する。乱数にも鍵導出にも進まない。
+    for input in [new_password.as_slice(), b"\xff\xfe".as_slice()] {
+        let (status, after) = change_password(handle, input);
+        assert_eq!(status, INVALID_STATE, "再認証の前の拒否に失敗。");
+        assert!(is_cleared(&after), "再認証の前の拒否での入力の消去に失敗。");
+    }
+
+    // 再認証の後は、先へ進む。ネイティブのビルドには乱数源が無いため、乱数の失敗で止まる。
+    assert_eq!(
+        reauth_password(handle, PASSWORD).0,
+        SUCCESS,
+        "再認証に失敗。"
+    );
+    let (status, after) = change_password(handle, new_password);
+    assert_eq!(
+        status, SYSTEM_ERROR,
+        "再認証の後に乱数まで進むことの確認に失敗。"
+    );
+    assert!(is_cleared(&after), "乱数の失敗での入力の消去に失敗。");
+    let (status, after) = change_password(handle, b"\xff\xfe");
+    assert_eq!(status, INVALID_PARAMETER, "形式の誤りの拒否に失敗。");
+    assert!(is_cleared(&after), "形式の誤りでの入力の消去に失敗。");
+
+    // 失敗では、セッションも再認証の有効期間も変わらない。窓の内側の経過は許可される。
+    assert_eq!(
+        access(handle),
+        SUCCESS,
+        "失敗の後のセッションの利用に失敗。"
+    );
+    assert_eq!(
+        fidelogic_wasm_vault_elapse(999),
+        SUCCESS,
+        "経過の通知に失敗。"
+    );
+    assert_eq!(
+        change_password(handle, new_password).0,
+        SYSTEM_ERROR,
+        "窓の内側の確認に失敗。"
+    );
+    // 窓に届くと、再認証が無効になる。
+    assert_eq!(
+        fidelogic_wasm_vault_elapse(1),
+        SUCCESS,
+        "経過の通知に失敗。"
+    );
+    assert_eq!(
+        change_password(handle, new_password).0,
+        INVALID_STATE,
+        "窓の外の拒否に失敗。"
+    );
+
+    // 無効なハンドルと、空でない入力のポインタの検証。
+    assert_eq!(
+        change_password(0, new_password).0,
+        INVALID_STATE,
+        "無効なハンドルの拒否に失敗。"
+    );
+    // SAFETY: NULL と長さ 0 でない組は、関数が検証して拒否する。
+    let status = unsafe { fidelogic_wasm_vault_change_password(handle, core::ptr::null_mut(), 4) };
+    assert_eq!(status, INVALID_POINTER, "NULL の入力の拒否に失敗。");
+
+    assert_eq!(
+        fidelogic_wasm_vault_destroy(handle),
+        SUCCESS,
+        "セッションの破棄に失敗。"
     );
     reset_timing();
 }
