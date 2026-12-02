@@ -41,7 +41,7 @@ Fidelogic Vault のコア (`fidelogic-core`) と Wasm の C ABI (`fidelogic-wasm
 `proofs/audited_theorems.json` に登録した定理と補題は、CI の公理監査で、`Admitted` と未承認の公理に依存しないことを確かめる。登録していない定理と補題は、監査の対象ではない。カーネルの検査 (ガード検査など) を無効にした定義への依存は、見落とす場合がある (「信頼する要素」を参照)。
 TLV のモジュール (`TlvSoundness`、`TlvTotality`、`TlvRoundtrip`) は、`scripts/audit_axioms.py` が承認する公理に依存してよい。他のモジュールの登録分には、公理を許可していない。
 
-承認する公理には、Aeneas の基本定義の公理のほかに、抽出で本体の無い宣言になった標準ライブラリの関数と、本プロジェクトが加えた `RangeFrom::get` の仕様の公理がある。監査は公理を名前 (末尾の一致を含む) で照合する。
+承認する公理には、Aeneas の基本定義の公理のほかに、抽出で本体の無い宣言になった標準ライブラリの関数と、本プロジェクトが加えた公理がある。本プロジェクトが加えた公理は、配列とスライスの変換に関する 3 つ (`array_to_slice_len`、`array_to_slice_index`、`mk_array_index_nth`) と、`RangeFrom::get` の仕様である。`RangeFrom::get` の公理は、`Primitives.v` と `TlvRoundtrip.v` に 1 つずつあり、証明が使うのは後者だけである。監査は公理を名前 (末尾の一致を含む) で照合する。
 
 ### TLV の解析
 

@@ -1,6 +1,6 @@
 # Fidelogic Vault (Fides Logic Vault System)
 
-A cryptographic vault and keychain system whose security invariants are not only tested but also formalized as models and **proven** about those models in Rocq (formerly Coq). The core is implemented in `no_std` Rust, and CI inspects selected paths of the optimized Wasm bytecode.
+A cryptographic vault system whose security invariants are not only tested but also formalized as models and **proven** about those models in Rocq (formerly Coq). The core is implemented in `no_std` Rust, and CI inspects selected paths of the optimized Wasm bytecode.
 
 > **Fidelogic**(/fɪ.dəˈlɑː.dʒɪk/) — _Fides (Latin: Good faith, trust, and confidence) + Logic_
 
