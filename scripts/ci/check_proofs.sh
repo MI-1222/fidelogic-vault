@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rocq定理の形式検証ビルドおよび全対象補題の公理監査を一括実行するCIスクリプト。
+# Rocq定理の形式検証ビルドおよび登録した定理の公理監査を一括実行するCIスクリプト。
 # `Admitted` や未承認公理の混入を機械的に検出し、失敗時に非ゼロ終了コードを返す。
 set -euo pipefail
 
@@ -16,7 +16,7 @@ if [ ! -f "${AUDIT_SCRIPT}" ]; then
   exit 1
 fi
 
-echo "==> Auditing all formal proof theorems against kernel axioms..."
+echo "==> Auditing registered theorems against kernel axioms..."
 MANIFEST_FILE="${REPO_ROOT}/proofs/audited_theorems.json"
 if [ ! -f "${MANIFEST_FILE}" ]; then
   echo "Error: proofs/audited_theorems.json が存在しません。" >&2

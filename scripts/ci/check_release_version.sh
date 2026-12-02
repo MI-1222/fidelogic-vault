@@ -4,7 +4,7 @@
 # 使い方: `./scripts/ci/check_release_version.sh <tarball>`。
 #
 # 版は tarball の `package/package.json` から読む。次のいずれかに当てはまれば失敗する。
-# - 版が `<major>.<minor>.<patch>` か、それに `-<pre-release>` を付けた形でない (ビルドメタデータは認めない)。
+# - 版が `<major>.<minor>.<patch>` か、それに英数字、`.`、`-` からなる `-<pre-release>` を付けた形でない (ビルドメタデータは認めない。pre-release の細かい形式は調べない)。
 # - 版が `0.0.0` である (未公開を表す値)。
 # - tarball の名前が `fidelogic-vault-<版>.tgz` でない。
 set -euo pipefail

@@ -14,7 +14,7 @@ LITE_WASM="${TARGET_DIR}/fidelogic_lite_opt.wasm"
 VAULT_WASM="${TARGET_DIR}/fidelogic_vault_opt.wasm"
 
 # 許可する命令セット。MVPに、現在のバイナリが必要とする拡張だけを加えたもの。
-# 拡張の追加は検査の緩和にあたる。命令の出どころと、逆アセンブル検査への影響を確認してから行うこと。
+# 拡張の追加は検査の緩和にあたる。追加の条件は、命令の出どころと、逆アセンブル検査への影響が確かめられていることである。
 ALLOWED_FEATURES="mvp,sign-extension,bulk-memory"
 
 # ビルド成果物が存在しない場合は先にサイズゲートスクリプトでビルドを実行。

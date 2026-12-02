@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fidelogic Rocq定理の公理・健全性監査スクリプト。
+# Fidelogic Rocq定理の公理監査スクリプト (登録した定理が対象)。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

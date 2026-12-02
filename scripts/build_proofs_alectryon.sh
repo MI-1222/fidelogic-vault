@@ -30,8 +30,8 @@ if command -v alectryon >/dev/null 2>&1; then
   ALECTRYON_CMD="alectryon"
 elif python3 -m alectryon --version >/dev/null 2>&1; then
   ALECTRYON_CMD="python3 -m alectryon"
-elif [ -f "${REPO_ROOT}/.local/alectryon/alectryon.py" ]; then
-  ALECTRYON_CMD="python3 ${REPO_ROOT}/.local/alectryon/alectryon.py"
+elif [ -f "${REPO_ROOT}/.local/ref/alectryon/alectryon.py" ]; then
+  ALECTRYON_CMD="python3 ${REPO_ROOT}/.local/ref/alectryon/alectryon.py"
 fi
 
 if [ -z "${ALECTRYON_CMD}" ]; then

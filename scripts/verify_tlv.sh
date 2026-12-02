@@ -66,7 +66,7 @@ with open(path, "w") as f:
 echo "==> [3/4] Building Rocq proofs via Dune..."
 "${SCRIPT_DIR}/build_proofs.sh"
 
-echo "==> [4/4] Auditing all formal proof theorems against kernel axioms..."
+echo "==> [4/4] Auditing registered theorems against kernel axioms..."
 python3 "${SCRIPT_DIR}/audit_axioms.py" --manifest "${REPO_ROOT}/proofs/audited_theorems.json"
 
 echo "==> [SUCCESS] All TLV extraction, proofs, and axiom audits passed cleanly."
