@@ -4,8 +4,9 @@
     期待する出力と、行ごとの時刻の状態がモデルと一致することは、
     [timed_handle_table_golden_suite_conformance] で示す。
     基の表への入力と状態の確認は、[HandleTableGolden] の [GoldenStep] をそのまま使う。
-    対応する Rust の実装がまだ無いため、このベクタを読む Rust の処理も無い。
-    定義の名前、構成子、引数の順序を変える場合は、読み取る側も直すこと。 *)
+    Rust の [crates/fidelogic-wasm/src/handle_table/tests/timed_golden.rs] は、
+    本ファイルの [timed_handle_table_golden_suite] を文字列として読み取り、実装の出力と照合する。
+    定義の名前、構成子、引数の順序を変える場合は、Rust の読み取り処理も直すこと。 *)
 
 From Stdlib Require Import Bool.
 From Stdlib Require Import List.

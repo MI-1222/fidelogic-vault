@@ -4,7 +4,8 @@
     表そのものは [HandleTableFsm] の [table_apply] と [table_lock] だけで進み、
     行ごとの時刻の状態 ([RowTiming]) は、表と同じ長さの別の列で持つ。
     時刻の入力が表に与える変化は施錠だけであり、解錠は [HandleTableFsm] の解錠の成功でしか起きない。
-    対応する Rust の実装は、まだ存在しない。
+    対応する Rust の実装は [crates/fidelogic-wasm/src/handle_table.rs] の [HandleTable] で、
+    [TimedHandleTableGolden] のベクタとの照合で、モデルとの一致を確かめる。
 
     モデルの対象外は次のとおりである。
 
