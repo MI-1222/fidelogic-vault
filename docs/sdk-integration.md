@@ -47,6 +47,8 @@ SDK は、次のブラウザの版以降を対象にする。
 
 Node.js は、Node.js 22.0.0 以降を対象にする。保守の期間内にある LTS のうち、最も古い系列 (22) の最初の版である。CI は、検査した `dist/` を Node.js 22.0.0 のコンテナ (linux/amd64) で読み込み、Vault の作成から読み込み直しまでを行う (`packages/vault/scripts/check-node.mjs`)。`dist/` の JS の構文が Node.js 22.0.0 で変換を要しないことも、ブラウザと同じ方法でテストする。ほかのテストは Node.js 24 で実行する。SDK の組み立てとテストには Node.js 24 が要る。
 
+TypeScript で使う場合は、TypeScript 5.7 以降を対象にする。配布する型定義 (`dist/*.d.ts`) は、`Uint8Array<ArrayBuffer>` のように `Uint8Array` を型引数付きで使い、この書き方は 5.7 で導入された。TypeScript 5.9.3 と 6.0.3 では、Release の tarball を導入して SDK を使う `.ts` を `--strict` で検査し、通ることを確かめた。5.6.3 では、型定義の 15 か所で `TS2315: Type 'Uint8Array' is not generic.` になり、検査が止まる。5.7 と 5.8 は、版ごとには確かめていない。5.6.3 でも、`--skipLibCheck` を付けると検査は通る。JS の実行には影響しない。
+
 SDK はセッションごとに Worker を起動するため、Worker を起動できない実行環境 (エッジのランタイムなど) では使えない。Node.js では、利用者の端末で動くアプリ (CLI、デスクトップアプリ) とテストでの利用を想定している。サーバーの上で利用者の Vault を復号する使い方は対象外である。
 
 同じオリジンで攻撃者のスクリプトが動くと、SDK は秘密を守れない。そのスクリプトは入力欄の値や表示した平文を読めるうえ、ページと Worker の間のメッセージを横取りできるからである。SDK の消去と Worker への分離は、ページの完全性が保たれていることを前提にしている。
@@ -139,6 +141,18 @@ SDK に関わる指定は次のとおりである。
 
 `worker.js` の応答にもページと同じ CSP を付ける。Firefox と WebKit は、Worker の CSP に `'wasm-unsafe-eval'` が無いと Wasm のインスタンスを作れず、作成と読み込みが `SessionWorkerError` の `startFailed` で失敗する。Chromium は Worker の CSP でこれを制限しない。
 
+CSP が SDK の動作を拒否したときの失敗は、次のとおりである。どの場合も、エラーのコードと内容からは CSP が原因と分からない。原因は、ブラウザの開発者ツールのコンソールに出る、CSP の違反の報告で確かめる。
+
+| 拒否された指定 | 失敗 | 確認 |
+| :-- | :-- | :-- |
+| ページの `script-src` に `'wasm-unsafe-eval'` が無い | `VaultClient.load` が `VaultLoadError` の `invalidModule` で失敗する。モジュールが不正な場合と同じコードである | 実ブラウザ |
+| `worker.js` の CSP に `'wasm-unsafe-eval'` が無い (Firefox、WebKit) | 作成と読み込みが `SessionWorkerError` の `startFailed` で失敗する | 実ブラウザ |
+| `require-trusted-types-for 'script'` の下で、既定の Worker を生成する | 同上 (「Trusted Types」の節) | 実ブラウザ |
+| `connect-src` が `vault.wasm` の取得を拒否する | `VaultLoadError` の `fetchFailed` で失敗する。通信の失敗とハッシュの不一致も同じコードである | ソースの読解。実ブラウザでは確かめていない |
+| `worker-src` が `worker.js` の起動を拒否する | `SessionWorkerError` の `startFailed` で失敗する | ソースの読解。実ブラウザでは確かめていない |
+
+実ブラウザで確かめたのは、Chromium 159、Firefox 159、WebKit 27.2 である。
+
 ## Trusted Types
 
 CSP に `require-trusted-types-for 'script'` があると、`new Worker` に文字列や `URL` を渡せない。SDK の既定の Worker の生成はこの制限で失敗し、作成と読み込みが `SessionWorkerError` の `startFailed` になる。この場合も、原因が Trusted Types であることはコードから分からない。
@@ -199,6 +213,22 @@ SDK が消去するのは、SDK が受け取る秘密の `Uint8Array` と、コ�
 
 クリップボードへの複写、画面の読み上げ、ブラウザの自動入力などに渡した値も、SDK の消去の対象外である。
 
+## ユーザー名の正準化
+
+`upsertEntry` は、ユーザー名を PRECIS の `UsernameCaseMapped` で、パスワードを `OpaqueString` で、Wasm の中で正準化する。ユーザー名の正準化は RFC 8265 の一部で、次の点が RFC と異なる。保存されるユーザー名は、アプリが渡した文字列と違う場合がある。
+
+| 項目 | この SDK の動作 |
+| :-- | :-- |
+| 幅の写像 | 行わない。全角の `ＡＬＩＣＥ` は、そのまま保存する。RFC 8265 の `UsernameCaseMapped` なら `alice` になる |
+| Case Folding | ASCII、Latin-1、ギリシャ文字、キリル文字の大文字だけを小文字にする。これ以外の文字は、大文字でも変えない |
+| 合成 | 定めた組だけを合成する (完全な NFC ではない)。たとえば、`U+304B` (か) と `U+3099` (濁点) の分解された並びは、合成されず、`U+304C` (が) とは別の値になる |
+| Bidi 規則 | 適用しない |
+| `IdentifierClass` の禁止 | 全角の文字は、禁止の対象にしていない |
+
+- ユーザー名は鍵の導出に使わない。正準化の違いが、Vault の解錠に影響することはない
+- アプリが同じユーザー名とみなしたい値 (全角と半角、合成済みと分解された並び) は、アプリが `upsertEntry` に渡す前にそろえる。SDK の正準化には頼らない
+- パスワードは、完全な NFC (Unicode 18.0.0) を適用する。合成済みの文字で入力した場合と、分解された文字で入力した場合は、同じパスワードになる
+
 ## 自動施錠と再認証
 
 解錠したセッションは、次の場合に SDK が自動で施錠する。期限の判定と施錠は Wasm が行い、SDK は経過時間の通知とページの出来事の購読だけを担う。
@@ -235,6 +265,10 @@ await session.changePassword(newPassword);
 ```
 
 - 期限などで自動で施錠された後、そのセッションの操作は `SessionWorkerError` (`closed`) で失敗する。Vault は、保管先から読み直して `openVault` し直す。`seal` していない変更 (追加、更新、削除、`changePassword`、`addPrfSlot`、`removePrfSlot`) は、施錠で失われる。保存の頻度は、`idleLimitMs` に合わせて決める
+- `onLocked` が呼ばれる時点は、理由によって異なる。
+  - `"expired"` (無操作の期限と、再認証の連続失敗): Worker を停止した直後に、同期で呼ぶ。通知の時点で、DEK は Wasm の線形メモリから消えている
+  - `"hidden"` (`lockOnHidden`) と `"pagehide"`: SDK が `lock()` を呼び、その決着の後で呼ぶ。`lock()` は Worker の応答を `lockTimeoutMs` (既定 10 秒) まで待つため、Worker の応答が遅いと、通知までの間、アプリは施錠を知らず、DOM の平文も残る。成功を確認できなかった場合 (`lockNotConfirmed`) も、決着の後に通知する
+  - 画面から平文を早く取り除きたい場合は、アプリが `visibilitychange` と `pagehide` を自前でも購読し、通知を待たずに DOM を消す。この遅れは、ソースの読解による。実ブラウザで遅延は確かめていない
 - `changePassword` は、マスターパスワードのスロットだけを新しいパスワードで包み直す。DEK は変わらない。結果を保管先へ書くには、これまでどおり `seal` を呼ぶ。保管先の古い Vault は、古いパスワードで開けるままになる。DEK が同じため、変更前の Vault の複製と古いパスワードを持つ者は、その複製から DEK を得て、変更後の Vault の内容も復号できる。古いパスワードの漏洩に備える場合は、パスワードの変更ではなく、DEK を入れ替える手段 (CLI の `rotate-key --full-dek`。既定の `--kek-only` は DEK を変えない。SDK には無い) を使う
 - 再認証の資格情報は、マスターパスワード (`reauthWithPassword`) かリカバリーコード (`reauthWithRecoveryCode`) である。再認証に失敗する原因は区別されない
 - Wasm が経過を知るのは、SDK が通知したときだけである。通知は 1 秒ごとのため、期限を過ぎてから施錠されるまで、最大で約 1 秒かかる。その間に行った操作は、期限の前の操作として扱われる。ブラウザがタイマーを抑制するバックグラウンドのタブでは、施錠はさらに遅れる。タブが表示に戻ったときは、すぐに通知する
