@@ -22,9 +22,9 @@ profile-vault = [
     "dep:hkdf",
     "dep:sha2",
 ]
-# memlock: ネイティブ環境向けにmlockおよびmadviseによるメモリ保護を提供するプロファイル。
+# memlock: ネイティブ環境向けに、mlockによるスワップの抑止と、madviseによるコアダンプからの除外の試みを提供するフィーチャー。
 memlock = ["std", "dep:libc"]
-# parallel: ネイティブ環境向けにマルチコア並列化パラメータ(レーン並列度)を既定値として選択するプロファイル。
+# parallel: ネイティブ環境向けの既定の鍵導出パラメータ(レーン並列度 4)を選択するフィーチャー。計算は単一のスレッドで行う。
 parallel = ["std"]
 # test-hooks: 統合テスト向けに内部暗号化・KDF欠陥注入フックを公開するテスト専用フィーチャー。
 test-hooks = []

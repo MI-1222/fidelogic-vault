@@ -15,7 +15,8 @@ VAULT_WASM="${TARGET_DIR}/fidelogic_vault_prod_opt.wasm"
 
 # 許可リスト。1行に "種類 名前" を書く。インポートの名前は "モジュール.名前" の形式。
 # 項目の追加はホストとの境界を広げる変更にあたる。
-# DEK、KEK、パスワード、秘密鍵、鍵導出と鍵共有の出力をホストと受け渡さないことを確認してから行うこと。
+# DEK、KEK、秘密鍵、鍵導出と鍵共有の出力をホストと受け渡さないことを確認してから行うこと。
+# パスワード、リカバリーコード、秘密のフィールドの値の受け渡しは、許可済みのエクスポートに限る。
 LITE_EXPORTS="
 func fidelogic_wasm_header_parse
 func fidelogic_wasm_status

@@ -25,4 +25,4 @@ fi
 
 python3 "${AUDIT_SCRIPT}" --manifest "${MANIFEST_FILE}"
 
-echo "==> [SUCCESS] All Rocq proofs and axiom audits passed cleanly without Admitted."
+echo "==> [SUCCESS] The Rocq proofs build and the registered theorems pass the axiom audit."

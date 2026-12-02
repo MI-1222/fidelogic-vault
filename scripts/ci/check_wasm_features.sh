@@ -2,6 +2,7 @@
 # 最適化済みWasmバイナリが、許可した命令セットの範囲に収まることを判定するスクリプト。
 # `wasm-tools validate` で、MVPと許可した拡張だけを有効にして検証する。
 # 許可していない拡張 (`v128.*` などのSIMD、参照型、複数値など) の命令があれば失敗する。
+# 対象は検査用ビルド (`*_opt.wasm`) で、配布するビルドは調べない。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

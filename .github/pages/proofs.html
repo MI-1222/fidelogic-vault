@@ -99,7 +99,7 @@
       <p class="lead">
         Alectryon によって対話型 HTML にコンパイルされた Rocq (Coq)
         形式証明ドキュメントです。
-        各行・タクティックにカーソルを合わせるかクリックすることで、証明途中のゴールや仮定の遷移をステップごとに閲覧できます。
+        各行・タクティックにカーソルを合わせるかクリックすることで、証明途中のゴールや仮定の遷移をステップごとに閲覧できます (生成に失敗したページは、ゴールを含まない静的な表示になります)。
       </p>
 
       <ul>
@@ -158,15 +158,15 @@
           <a class="item-link" href="TlvSoundness.html">TlvSoundness.v</a>
           <span class="badge">Parsers / Soundness</span>
           <p class="desc">
-            TLV デコード述語の論理健全性と境界値制約充足の形式検証
+            ヘッダーの解析が、2 バイト未満の入力で `None` を返すことと、境界の検査が真のとき `Some` を返すことの検証
           </p>
         </li>
         <li>
           <a class="item-link" href="PrecisProfile.html">PrecisProfile.v</a>
           <span class="badge">RFC 8265</span>
           <p class="desc">
-            RFC 8265 UsernameCaseMapped プロファイルに基づく Unicode
-            文字列正規化仕様の決定性と不変条件モデル
+            UsernameCaseMapped と OpaqueString の、手書きの限定したモデル
+            (小文字化、有界な正準合成、禁止コードポイント検査) の決定性と冪等性の検証
           </p>
         </li>
         <li>
@@ -174,7 +174,7 @@
           <span class="badge">Aeneas Translated</span>
           <p class="desc">
             Aeneas を介して Rust
-            実装から自動変換された純粋関数型モデルおよびデータ構造定義
+            実装の一部 (`tlv.rs` の 8 関数と関連する型) から自動変換した純粋関数型モデルおよびデータ構造定義 (後方互換用の別名を追記している)
           </p>
         </li>
         <li>

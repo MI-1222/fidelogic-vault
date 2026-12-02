@@ -8,7 +8,8 @@
  *
  * 秘密 (パスワード、リカバリーコード、秘密のフィールドの値) は `Uint8Array` で受け渡す。
  * 受け取った秘密の配列は呼び出しの中でゼロで上書きし、返す秘密はコールバックの終了時にゼロで上書きする。
- * 消去を保証する範囲は `Uint8Array` の上書きまでで、呼び出し元が作った文字列や DOM への反映は含まない。
+ * 消去を扱う範囲は `Uint8Array` の上書きまでで、呼び出し元が作った文字列や DOM への反映は含まない。
+ * 確かめた範囲は、リポジトリの `docs/assurance-scope.md` にある。
  *
  * 失敗は次の型で通知する。
  *
@@ -222,7 +223,7 @@ export class VaultClient {
    * @param vault Vault のバイト列。複製して渡し、配列は変更しない。
    * @throws {TypeError} `vault` が `Uint8Array` でない場合。
    * @throws {VaultError} `executionFailed`: 形式の誤り。他に `invalidParameter` (Wasm の上限を超える鍵導出のパラメータ)、
-   *   `invalidState`、`unsupportedVersion`。
+   *   `invalidState`、`unsupportedVersion`。長さ 0 の入力は、Wasm が拒否し、`internalError` になる。
    * @throws {SessionWorkerError} `startFailed`, `crashed`, `allocationFailed`。
    */
   async openVault(vault: Uint8Array): Promise<VaultSession> {
@@ -313,7 +314,7 @@ export class VaultSession {
    * 全エントリの要約を、Vault の記録順に取得する。秘密のフィールドは有無だけを含む。
    *
    * @throws {VaultError} `invalidState`: 解錠していない。`executionFailed`: エントリを解釈できない。
-   *   `internalError`: 一覧の形が取り決めと合わない。
+   *   `systemError`: 出力の領域を確保できない。`internalError`: 一覧の形が取り決めと合わない。
    * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
    */
   async listEntries(): Promise<EntrySummary[]> {
@@ -344,6 +345,7 @@ export class VaultSession {
    * @throws {TypeError} `entryId` の書式の誤りと、`use` が関数でない場合。要求は送らない。
    * @throws {RangeError} `field` が `password`、`totp`、`notes` のいずれでもない場合。要求は送らない。
    * @throws {VaultError} `invalidParameter`: 存在しないエントリか、値の無いフィールド。`invalidState`: 解錠していない。
+   *   `executionFailed`: エントリを解釈できない。`systemError`: 出力の領域を確保できない。
    * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
    */
   async withSecretField<T>(
@@ -369,7 +371,7 @@ export class VaultSession {
   /**
    * エントリを追加または更新する。
    *
-   * ユーザー名とパスワードは Wasm の中で PRECIS により正準化する。
+   * ユーザー名とパスワードは Wasm の中で PRECIS により正準化する。実装は RFC 8265 の一部である。
    *
    * @param fields 変更するフィールド。渡した値の配列は、結果によらず、呼び出しの中でゼロで上書きする。
    * @returns 対象のエントリの識別子。
@@ -437,9 +439,9 @@ export class VaultSession {
   /**
    * セッションを施錠して破棄し、Worker を停止する。
    *
-   * Worker が秘密の消去を終えた応答を待ってから停止する。重複した呼び出しは、最初の呼び出しと同じ結果になる。
+   * Worker に施錠と破棄を依頼し、成功の応答を上限の時間まで待ってから停止する。重複した呼び出しは、最初の呼び出しと同じ結果になる。
    *
-   * @throws {SessionWorkerError} `lockNotConfirmed`: 消去の完了を確認できない場合。Worker は停止している。
+   * @throws {SessionWorkerError} `lockNotConfirmed`: 施錠と破棄の成功を確認できない場合 (失敗の応答、故障、上限の経過)。Worker は停止している。
    */
   lock(): Promise<void> {
     return this.#worker.lock();

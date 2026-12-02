@@ -108,7 +108,7 @@
         仕様書 (Rustdoc) をまとめています。
       </p>
       <p class="desc">
-        定理は、各モデルについての事実です。Wasm の検査は、最適化後のバイトコードの静的な構造に限ります。
+        定理は、各モデルについての事実です。Wasm の検査は、最適化後のバイトコードの静的な構造と、決めた操作の列の後の線形メモリの走査に限ります。
         JIT コンパイラ、CPU の投機的実行、実行時間は保証の対象外です。詳しくは<a
           class="item-link"
           href="https://github.com/MI-1222/fidelogic-vault/blob/main/docs/assurance-scope.md"
@@ -121,7 +121,7 @@
       <h2 class="section-title">📜 形式検証証明 (Rocq / Alectryon)</h2>
       <p class="desc">
         Alectryon
-        による対話型証明ドキュメント。各タクティックの実行とゴール・仮定の遷移をステップごとに閲覧可能です。
+        による対話型証明ドキュメント。各タクティックの実行とゴール・仮定の遷移をステップごとに閲覧できます (生成に失敗したページは、ゴールを含まない静的な表示になります)。
       </p>
       <ul>
         <li>
@@ -175,8 +175,8 @@
             >🔤 PrecisProfile.v</a
           >
           <p class="desc">
-            RFC 8265 UsernameCaseMapped プロファイルに基づく Unicode
-            文字列正規化仕様の決定性と不変条件モデル
+            UsernameCaseMapped と OpaqueString の、手書きの限定したモデル
+            (小文字化、有界な正準合成、禁止コードポイント検査) の決定性と冪等性の検証
           </p>
         </li>
       </ul>

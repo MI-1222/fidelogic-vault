@@ -4,7 +4,7 @@
 # 対象はLinux (x86_64) のGitHub Actionsランナー。後続のステップ向けに `GITHUB_PATH` へ追記する。
 set -euo pipefail
 
-# 版を上げる場合は、SHA-256も併せて更新し、4つのWasm検査と命令セットの検査の結果を確認すること。
+# 版を上げる場合は、SHA-256も併せて更新し、Wasm の各検査と命令セットの検査の結果を確認すること。
 BINARYEN_VERSION="133"
 BINARYEN_SHA256="2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
 WABT_VERSION="1.0.42"

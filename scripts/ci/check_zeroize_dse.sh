@@ -2,7 +2,7 @@
 # 最適化済みWasmバイナリに対する Zeroize / Dead Store Elimination (DSE) 抑止静的検査スクリプト。
 # `wasm2wat` を用いて逆アセンブルし、
 # `fidelogic_wasm_zeroize_test` 関数のブロック内部およびその呼び出し先において、
-# 揮発性ストア命令およびゼロクリア処理がコンパイラ最適化で
+# ストア命令 (`i32.store8`、`i32.store`、`memory.fill`) およびゼロクリア処理がコンパイラ最適化で
 # 除去されていないかを関数スコープ限定で機械的に検証する。
 # 秘密を扱う本番のエクスポートは、同関数が直接呼ぶ消去の関数を起点に、
 # 消去する長さを指定した呼び出し、または消去の関数への到達も検証する。
@@ -144,7 +144,7 @@ def trace_reachable(root_id):
 call_chain, matched_stores = trace_reachable(func_id)
 
 if not matched_stores:
-    print(f"Error: [{profile}] '{target_sym}' のスコープ内(呼び出しチェーン: {' -> '.join(call_chain)})に揮発性ストア命令(i32.store8 / i32.store / memory.fill)が検出されませんでした！", file=sys.stderr)
+    print(f"Error: [{profile}] '{target_sym}' のスコープ内(呼び出しチェーン: {' -> '.join(call_chain)})にストア命令(i32.store8 / i32.store / memory.fill)が検出されませんでした！", file=sys.stderr)
     print("コンパイラの最適化 (Dead Store Elimination) によりゼロクリア処理が消去された可能性があります。", file=sys.stderr)
     sys.exit(1)
 
@@ -164,8 +164,9 @@ if not (target_callees & zero_loop_funcs):
     print(f"Error: [{profile}] '{target_sym}' の呼び出し先にゼロクリアストア命令を特定できませんでした。", file=sys.stderr)
     sys.exit(1)
 
-# 4. 本番エクスポート関数でのゼロ消去到達検証(DSE/DCE バイパス防止).
-# 中間ラッパーや共通ヘルパーによる偽陽性リスクを排除するため、実際のゼロ消去処理(zero_loop_funcs)に一本化して検証する.
+# 4. 検査用ビルドの暗号・鍵導出のエクスポート関数 (x25519_dh、vault_encrypt、vault_decrypt、kdf_derive_key は検査用ビルドだけにある) からの、
+# ゼロ消去処理への到達の検証(DSE/DCE バイパス防止).
+# 到達先は、実際のゼロ消去処理(zero_loop_funcs)に限る。この判定は消去でない命令列にも一致しうるため、正確な確認は次の節で行う.
 prod_symbols = ["fidelogic_wasm_x25519_dh"]
 if profile == "profile-vault":
     prod_symbols.extend([
@@ -177,14 +178,14 @@ if profile == "profile-vault":
 for prod_sym in prod_symbols:
     prod_fid = resolve_export(prod_sym)
     if not prod_fid:
-        print(f"Error: [{profile}] 本番シンボル '{prod_sym}' が WAT 内に見つかりません。", file=sys.stderr)
+        print(f"Error: [{profile}] 検査用ビルドのシンボル '{prod_sym}' が WAT 内に見つかりません。", file=sys.stderr)
         sys.exit(1)
     prod_chain, _ = trace_reachable(prod_fid)
     reached = sorted(set(prod_chain) & zero_loop_funcs)
     if not reached:
-        print(f"Error: [{profile}] 本番関数 '{prod_sym}' (func {prod_fid}) から zeroize 処理 (zero_loop_funcs) への到達が DSE または DCE により消失しました！", file=sys.stderr)
+        print(f"Error: [{profile}] 検査用ビルドの関数 '{prod_sym}' (func {prod_fid}) から zeroize 処理 (zero_loop_funcs) への到達が DSE または DCE により消失しました！", file=sys.stderr)
         sys.exit(1)
-    print(f"==> [{profile}] [SUCCESS] Verified production '{prod_sym}' preserves zeroize reachability -> funcs {reached}")
+    print(f"==> [{profile}] [SUCCESS] Verified '{prod_sym}' (inspection build) preserves zeroize reachability -> funcs {reached}")
 
 # 5. 本番の対象ごとの消去の呼び出しの検証.
 # 上の到達の判定は、ロックの解放など消去でない命令列にも一致するため、消去の関数を特定して確かめる.
@@ -272,9 +273,9 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| \`profile-vault\` | \`dealloc\`, \`vault_create\`, \`vault_unlock_password\`, \`vault_unlock_recovery_code\`, \`vault_upsert_entry\` | Direct zeroize call with length | **PASS** |"
     echo "| \`profile-vault\` | \`vault_lock\`, \`vault_destroy\`, \`vault_seal\` | Zeroize reachable | **PASS** |"
     echo ""
-    echo "WebAssembly逆アセンブル解析により、検証用スタブおよび本番暗号・鍵導出エクスポート関数からのゼロ消去処理到達(DSE抑止)を確認しました。"
+    echo "WebAssembly逆アセンブル解析により、検証用スタブおよび検査用ビルドの暗号・鍵導出エクスポート関数からのゼロ消去処理への到達(DSE抑止)を確認しました。"
   } >> "${GITHUB_STEP_SUMMARY}"
 fi
 
 echo ""
-echo "==> [SUCCESS] Verified zeroize volatile store instructions are preserved across all target Wasm binaries."
+echo "==> [SUCCESS] Verified zeroize store instructions are preserved across all target Wasm binaries."
