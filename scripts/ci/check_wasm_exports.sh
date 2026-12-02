@@ -39,6 +39,7 @@ func fidelogic_wasm_vault_deserialize
 func fidelogic_wasm_vault_destroy
 func fidelogic_wasm_vault_elapse
 func fidelogic_wasm_vault_get_secret_field
+func fidelogic_wasm_vault_is_unlocked
 func fidelogic_wasm_vault_list_entries
 func fidelogic_wasm_vault_lock
 func fidelogic_wasm_vault_lock_all

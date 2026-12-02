@@ -70,7 +70,7 @@ TLV のモジュール (`TlvSoundness`、`TlvTotality`、`TlvRoundtrip`) は、`
 
 ### 時刻つきのハンドル表
 
-- `TimedHandleTableFsm.v` は、ハンドル表のモデルに、無操作の期限、再認証の有効期間、再認証の連続失敗の上限を加えたモデルである。対応する Rust の実装は `handle_table.rs` の `HandleTable` にある。C ABI には、設定、経過時間の通知、全施錠、再認証のエクスポートがあるが、特権操作を使うエクスポートは、マスターパスワードの変更 (`vault_change_password`) だけである。TypeScript SDK は、これらを呼ばない。ここで示す性質は、モデルについてのものである。再認証の資格情報の照合は、一時の状態機械でスロットを開き直して得た DEK を、セッションの DEK と定数時間で比べる処理で、モデルの対象外である
+- `TimedHandleTableFsm.v` は、ハンドル表のモデルに、無操作の期限、再認証の有効期間、再認証の連続失敗の上限を加えたモデルである。対応する Rust の実装は `handle_table.rs` の `HandleTable` にある。C ABI には、設定、経過時間の通知、全施錠、再認証、解錠状態の照会 (`vault_is_unlocked`。期限と連続失敗での施錠をホストが知る手段で、モデルの状態の射影にあたり、秘密を扱わない) のエクスポートがあるが、特権操作を使うエクスポートは、マスターパスワードの変更 (`vault_change_password`) だけである。TypeScript SDK は、これらを呼ばない。ここで示す性質は、モデルについてのものである。再認証の資格情報の照合は、一時の状態機械でスロットを開き直して得た DEK を、セッションの DEK と定数時間で比べる処理で、モデルの対象外である
 - モデルは `HandleTableFsm.v` を変えずに、その上に、行ごとの時刻の状態を持つ別の列を足す。`timed_apply_simulates_base` は、時刻の入力が基の表に与える変化が、`InLock` の列で模倣できることを示す。`timed_non_base_never_unlocks` は、経過の通知、全施錠、再認証、特権操作がハンドルを解錠状態にしないことを示す。解錠は、基の解錠の成功でしか起きない
 - 期限: `elapse_locks_expired` は、経過の通知で無操作の経過が上限以上になる解錠状態のハンドルが、施錠状態になることを示す。`expired_handle_rejected` は、その後のエントリの参照、特権操作、再認証が、状態の誤り (5) で拒否されることを示す。経過時間は `u64` の飽和加算で、`elapse_max_locks_all` は、最大値の通知がすべての解錠状態のハンドルを施錠することを示す
 - 権限: `privileged_requires_reauth` は、特権操作が許可されるのが、解錠状態で再認証からの経過が窓未満の場合に限ることを示す。`privileged_without_reauth_rejected` は、再認証が無いか窓以上の場合に、状態の誤り (5) で拒否されることを示す。1 回で使い切る設定は `privileged_single_use_consumes` が扱う

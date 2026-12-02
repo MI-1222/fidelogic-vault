@@ -1601,6 +1601,31 @@ pub extern "C" fn fidelogic_wasm_vault_lock_all() -> u32 {
 }
 
 #[cfg(feature = "profile-vault")]
+/// セッションが解錠状態かを返す外部 C ABI エクスポート関数。
+///
+/// 無操作の期限と再認証の連続失敗による施錠は、通知の関数の戻り値には現れない。
+/// ホストは、その後にこの関数で施錠の有無を知る。状態も時刻の状態も変えず、秘密を扱わない。
+/// 状態コードではなく述語で、解錠状態でない理由は区別しない。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+///
+/// # Returns
+///
+/// - `1`: ハンドルが有効で、解錠状態である。
+/// - `0`: それ以外。施錠状態、無効なハンドル (破棄済み、値 0 を含む)、表が使用中の場合である。
+#[unsafe(no_mangle)]
+pub extern "C" fn fidelogic_wasm_vault_is_unlocked(handle: u32) -> u32 {
+    let handle = handle_table::SessionHandle::from_raw(handle);
+    let unlocked = matches!(
+        with_sessions(|sessions| sessions.state(handle)),
+        Ok(fidelogic_core::VaultState::Unlocked)
+    );
+    u32::from(unlocked)
+}
+
+#[cfg(feature = "profile-vault")]
 /// 解錠状態のセッションを、マスターパスワードで再認証する外部 C ABI エクスポート関数。
 ///
 /// 解錠と同じ規則でパスワードを正準化し、Slot 0 を開き直して得た DEK を、セッションの DEK と定数時間で比べる。
@@ -3968,6 +3993,11 @@ mod session_export_tests {
             ]
         };
         assert_eq!(statuses, [busy; 10], "使用中の表に対する拒否に失敗。");
+        assert_eq!(
+            fidelogic_wasm_vault_is_unlocked(1),
+            0,
+            "使用中の表での解錠状態の照会に失敗。"
+        );
         assert!(
             password.iter().chain(code.iter()).all(|&byte| byte == 0),
             "使用中の拒否での入力の消去に失敗。"

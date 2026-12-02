@@ -13,10 +13,11 @@ use fidelogic_core::{
 };
 use fidelogic_wasm::{
     HostBuffer, WasmStatusCode, fidelogic_wasm_dealloc, fidelogic_wasm_vault_change_password,
-    fidelogic_wasm_vault_destroy, fidelogic_wasm_vault_elapse, fidelogic_wasm_vault_list_entries,
-    fidelogic_wasm_vault_lock, fidelogic_wasm_vault_lock_all, fidelogic_wasm_vault_open,
-    fidelogic_wasm_vault_reauth_password, fidelogic_wasm_vault_reauth_recovery_code,
-    fidelogic_wasm_vault_set_timing, fidelogic_wasm_vault_unlock_password,
+    fidelogic_wasm_vault_destroy, fidelogic_wasm_vault_elapse, fidelogic_wasm_vault_is_unlocked,
+    fidelogic_wasm_vault_list_entries, fidelogic_wasm_vault_lock, fidelogic_wasm_vault_lock_all,
+    fidelogic_wasm_vault_open, fidelogic_wasm_vault_reauth_password,
+    fidelogic_wasm_vault_reauth_recovery_code, fidelogic_wasm_vault_set_timing,
+    fidelogic_wasm_vault_unlock_password,
 };
 
 /// テストを直列にするためのロック。
@@ -576,6 +577,142 @@ fn test_change_password_is_gated_by_reauthentication_and_clears_input() {
         fidelogic_wasm_vault_destroy(handle),
         SUCCESS,
         "セッションの破棄に失敗。"
+    );
+    reset_timing();
+}
+
+#[test]
+fn test_is_unlocked_follows_every_way_a_session_leaves_the_unlocked_state() {
+    let _serial = serialize();
+    assert_eq!(set_timing(100, 30, 2, 0), SUCCESS, "設定に失敗。");
+    let bytes = sample_vault();
+
+    // 無効なハンドルは、値 0、解錠状態でないハンドルと同じく 0 である。
+    assert_eq!(
+        fidelogic_wasm_vault_is_unlocked(0),
+        0,
+        "値 0 の判定に失敗。"
+    );
+    assert_eq!(
+        fidelogic_wasm_vault_is_unlocked(u32::MAX),
+        0,
+        "未知のハンドルの判定に失敗。"
+    );
+
+    let handle = open_locked(&bytes);
+    assert_eq!(
+        fidelogic_wasm_vault_is_unlocked(handle),
+        0,
+        "施錠状態のセッションの判定に失敗。"
+    );
+    assert_eq!(unlock_password(handle, PASSWORD).0, SUCCESS, "解錠に失敗。");
+    assert_eq!(
+        fidelogic_wasm_vault_is_unlocked(handle),
+        1,
+        "解錠状態のセッションの判定に失敗。"
+    );
+
+    // 照会は状態を変えず、無操作の経過も戻さない。上限の手前で何度照会しても、上限で施錠する。
+    assert_eq!(fidelogic_wasm_vault_elapse(99), SUCCESS, "通知に失敗。");
+    for _ in 0..3 {
+        assert_eq!(
+            fidelogic_wasm_vault_is_unlocked(handle),
+            1,
+            "上限の手前での判定に失敗。"
+        );
+    }
+    assert_eq!(fidelogic_wasm_vault_elapse(1), SUCCESS, "通知に失敗。");
+    assert_eq!(
+        fidelogic_wasm_vault_is_unlocked(handle),
+        0,
+        "無操作の期限での施錠の判定に失敗。"
+    );
+
+    // 連続失敗の上限での施錠。
+    assert_eq!(
+        unlock_password(handle, PASSWORD).0,
+        SUCCESS,
+        "再解錠に失敗。"
+    );
+    assert_eq!(
+        reauth_password(handle, b"wrong password").0,
+        AUTHENTICATION_FAILED,
+        "1 回目の失敗の確認に失敗。"
+    );
+    assert_eq!(
+        fidelogic_wasm_vault_is_unlocked(handle),
+        1,
+        "上限の手前での判定に失敗。"
+    );
+    assert_eq!(
+        reauth_password(handle, b"wrong password").0,
+        AUTHENTICATION_FAILED,
+        "2 回目の失敗の確認に失敗。"
+    );
+    assert_eq!(
+        fidelogic_wasm_vault_is_unlocked(handle),
+        0,
+        "連続失敗の上限での施錠の判定に失敗。"
+    );
+
+    // 全施錠と、手動の施錠。
+    assert_eq!(
+        unlock_password(handle, PASSWORD).0,
+        SUCCESS,
+        "再解錠に失敗。"
+    );
+    assert_eq!(fidelogic_wasm_vault_lock_all(), SUCCESS, "全施錠に失敗。");
+    assert_eq!(
+        fidelogic_wasm_vault_is_unlocked(handle),
+        0,
+        "全施錠の判定に失敗。"
+    );
+    assert_eq!(
+        unlock_password(handle, PASSWORD).0,
+        SUCCESS,
+        "再解錠に失敗。"
+    );
+    assert_eq!(fidelogic_wasm_vault_lock(handle), SUCCESS, "施錠に失敗。");
+    assert_eq!(
+        fidelogic_wasm_vault_is_unlocked(handle),
+        0,
+        "手動の施錠の判定に失敗。"
+    );
+
+    // 破棄の後は 0 で、同じ行を再利用した別のセッションのハンドルとは区別される。
+    assert_eq!(
+        unlock_password(handle, PASSWORD).0,
+        SUCCESS,
+        "再解錠に失敗。"
+    );
+    assert_eq!(
+        fidelogic_wasm_vault_destroy(handle),
+        SUCCESS,
+        "破棄に失敗。"
+    );
+    assert_eq!(
+        fidelogic_wasm_vault_is_unlocked(handle),
+        0,
+        "破棄の後の判定に失敗。"
+    );
+    let reused = open_unlocked(&bytes);
+    // 下位 8 ビットが表の添字である。同じ行が再利用され、世代だけが進んでいる。
+    assert_eq!(reused & 0xFF, handle & 0xFF, "行の再利用の確認に失敗。");
+    assert_ne!(reused, handle, "再利用された行のハンドルが同じ。");
+    assert_eq!(
+        fidelogic_wasm_vault_is_unlocked(reused),
+        1,
+        "再利用された行のセッションの判定に失敗。"
+    );
+    assert_eq!(
+        fidelogic_wasm_vault_is_unlocked(handle),
+        0,
+        "破棄したハンドルが再利用された行を指していないことの確認に失敗。"
+    );
+    assert_eq!(
+        fidelogic_wasm_vault_destroy(reused),
+        SUCCESS,
+        "破棄に失敗。"
     );
     reset_timing();
 }

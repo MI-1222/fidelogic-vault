@@ -293,8 +293,6 @@ impl<T, const N: usize> HandleTable<T, N> {
     /// # Errors
     ///
     /// `handle` が無効な場合は [`WasmStatusCode::InvalidState`]。
-    // 状態を照会するエクスポートは無く、テストからだけ呼ぶ。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn state(&self, handle: SessionHandle) -> Result<VaultState, WasmStatusCode> {
         self.rows
             .get(handle.index())
