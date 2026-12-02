@@ -74,4 +74,42 @@ describeEachEngine("WebAuthn PRF の API", (open) => {
     assert.deepEqual(await page.call("violations"), []);
     assert.deepEqual(page.pageErrors, []);
   });
+
+  test("Slot 1 の削除から、保存、読み込み直しまでに成功し、削除の後は PRF で解錠できず、パスワードとリカバリーコードで解錠できる", async (context) => {
+    const page = await open(context, "strict");
+
+    const result = await page.call("prfRemoveRoundTrip", page.integrity, MASTER_PASSWORD);
+
+    // 削除の前は、Slot 1 が使える。削除が効いたことを示す対照である。
+    assert.equal(result.saltMatches, true);
+    assert.equal(result.prfBeforeRemoval, null);
+    // 再認証の前の削除は拒否する。再認証の後の削除は、Slot 1 が無い状態の 2 回目も成功する。
+    assert.deepEqual(result.removeBeforeReauth, invalidState);
+    assert.equal(result.remove, null);
+    assert.equal(result.removeAgain, null);
+    // 削除の後は、salt を取り出せず、削除前の出力でも解錠できない。失敗でも渡した配列を消去する。
+    assert.deepEqual(result.saltAfterRemoval, invalidState);
+    assert.deepEqual(result.prfAfterRemoval, authenticationFailed);
+    assert.equal(result.oldWiped, true);
+    // 残るスロットは、どちらも解錠でき、削除の前と同じエントリを読める。
+    assert.equal(result.passwordUnlock, null);
+    assert.equal(result.recoveryUnlock, null);
+    assert.equal(result.entriesBeforeRemoval?.length, 2);
+    assert.deepEqual(
+      result.entriesBeforeRemoval?.map((entry) => entry.title),
+      ["kept entry", "second entry"],
+    );
+    assert.deepEqual(result.entries, result.entriesBeforeRemoval);
+    assert.deepEqual(result.recoveryEntries, result.entriesBeforeRemoval);
+    // 転送を記録するのは、追加と PRF での解錠 (削除の前と後) だけである。削除の要求は記録の対象に含まれない。
+    assert.deepEqual(result.transfers, [
+      { op: "addPrfSlot", sentByteLengths: [32, 32], byteLengths: [0, 0] },
+      { op: "unlockPrf", sentByteLengths: [32], byteLengths: [0] },
+      { op: "unlockPrf", sentByteLengths: [32], byteLengths: [0] },
+    ]);
+    // 作成、Slot 1 の追加、削除、削除の後の 2 通りの解錠で、Worker を 1 つずつ使う。
+    await page.assertWorkersClosed(5);
+    assert.deepEqual(await page.call("violations"), []);
+    assert.deepEqual(page.pageErrors, []);
+  });
 });
