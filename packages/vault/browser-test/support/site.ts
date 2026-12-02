@@ -69,8 +69,11 @@ export type ScenarioName = keyof typeof SCENARIOS;
 
 /** 起動したサーバー。 */
 export interface Site {
-  /** 指定の条件のページの URL。 */
-  pageUrl(scenario: ScenarioName): string;
+  /**
+   * 指定の条件のページの URL。
+   * 既定のホストは `127.0.0.1`。WebAuthn は IP アドレスを RP ID にできないため、その場合は `localhost` を指定する。
+   */
+  pageUrl(scenario: ScenarioName, host?: "127.0.0.1" | "localhost"): string;
   /** 配信する `vault.wasm` の SRI のハッシュ。 */
   readonly integrity: string;
   close(): Promise<void>;
@@ -199,10 +202,10 @@ export async function startSite(): Promise<Site> {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
   });
-  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const { port } = server.address() as AddressInfo;
 
   return {
-    pageUrl: (scenario) => `${origin}/${scenario}/`,
+    pageUrl: (scenario, host = "127.0.0.1") => `http://${host}:${port}/${scenario}/`,
     integrity: sdk.integrity,
     close: () =>
       new Promise((resolve, reject) => {

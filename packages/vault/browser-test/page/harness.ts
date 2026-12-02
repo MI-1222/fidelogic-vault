@@ -14,6 +14,7 @@ import type {
 import type { CspProbe } from "./csp-probe.ts";
 
 type Sdk = typeof import("../../src/index.ts");
+type Webauthn = typeof import("../../src/webauthn.ts");
 
 /** 送出された例外の名前と、SDK の固定のコード。コードの無い例外は `null`。 */
 export interface Failure {
@@ -78,6 +79,11 @@ new BroadcastChannel(LIVENESS_CHANNEL).onmessage = (): void => {
 /** 配信された SDK の入口を読み込む。 */
 function loadSdk(): Promise<Sdk> {
   return import(new URL("./sdk/index.js", import.meta.url).href) as Promise<Sdk>;
+}
+
+/** 配信された WebAuthn の補助を読み込む。 */
+function loadWebauthn(): Promise<Webauthn> {
+  return import(new URL("./sdk/webauthn.js", import.meta.url).href) as Promise<Webauthn>;
 }
 
 /** 既定の URL の `vault.wasm` を読み込み、クライアントを作る。 */
@@ -270,6 +276,120 @@ const isZero = (value: Uint8Array): boolean =>
 
 function fromHex(hex: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(hex.match(/../g) ?? [], (pair) => Number.parseInt(pair, 16));
+}
+
+/** パスキーの登録の結果。 */
+interface Registration {
+  readonly credential: PublicKeyCredential;
+  /** `create()` が出力を返さず、`get()` で評価した場合は `true`。 */
+  readonly evaluatedByGet: boolean;
+  /** PRF の出力。ブラウザが返した領域を指す。 */
+  readonly output: Uint8Array;
+  /** 出力を取り出した結果 (`create()` か `get()`)。消去がブラウザの領域に届いたかを、取り出し直して確かめるために持つ。 */
+  readonly source: PublicKeyCredential;
+}
+
+/** `navigator.credentials` の呼び出しに渡された、WebAuthn の補助が決める指定の記録。 */
+interface CredentialCall {
+  readonly op: "create" | "get";
+  /** `create()` は `authenticatorSelection.userVerification`、`get()` は `userVerification`。 */
+  readonly userVerification: string | undefined;
+  /** `extensions.prf.eval.first` の長さ。 */
+  readonly saltLength: number | undefined;
+}
+
+/** `navigator.credentials.create()` と `get()` を包み、渡された指定を記録する。呼び出しの結果は変えない。 */
+function recordCredentialCalls(): CredentialCall[] {
+  const calls: CredentialCall[] = [];
+  const { credentials } = navigator;
+  for (const op of ["create", "get"] as const) {
+    const original = credentials[op].bind(credentials) as (
+      options?: CredentialCreationOptions & CredentialRequestOptions,
+    ) => Promise<Credential | null>;
+    Object.defineProperty(credentials, op, {
+      configurable: true,
+      value(
+        options?: CredentialCreationOptions & CredentialRequestOptions,
+      ): Promise<Credential | null> {
+        const publicKey = options?.publicKey as
+          | (Partial<PublicKeyCredentialCreationOptions & PublicKeyCredentialRequestOptions> & {
+              extensions?: { prf?: { eval?: { first?: BufferSource } } };
+            })
+          | undefined;
+        calls.push({
+          op,
+          userVerification:
+            op === "create"
+              ? publicKey?.authenticatorSelection?.userVerification
+              : publicKey?.userVerification,
+          saltLength: publicKey?.extensions?.prf?.eval?.first?.byteLength,
+        });
+        return original(options);
+      },
+    });
+  }
+  return calls;
+}
+
+/** 解錠の指定を作って `get()` を呼び、PRF の出力を取り出す。 */
+async function evaluateWithGet(
+  helper: Webauthn,
+  credentialId: BufferSource,
+  salt: Uint8Array,
+): Promise<{ assertion: PublicKeyCredential; output: Uint8Array | undefined }> {
+  // 補助は渡した型を保つ。リテラルの型を保つため、型を付けた変数で渡す。
+  const request: PublicKeyCredentialRequestOptions = {
+    challenge: crypto.getRandomValues(new Uint8Array(32)),
+    rpId: location.hostname,
+    allowCredentials: [{ type: "public-key", id: credentialId }],
+  };
+  const assertion = (await navigator.credentials.get({
+    publicKey: helper.prfGetOptions(request, salt),
+  })) as PublicKeyCredential;
+  return { assertion, output: helper.readPrfOutput(assertion) };
+}
+
+/**
+ * パスキーを登録し、PRF の出力を得る。`create()` が出力を返さない場合は、同じ salt で `get()` を呼ぶ。
+ * 別のパスキーは、`userByte` で区別する。
+ *
+ * @param withoutCreateOutput `true` の場合、`create()` の結果から PRF の出力を取り除く。
+ *   出力を返さない認証器を模し、`get()` で評価する経路を実際の `get()` で確かめるために使う。
+ */
+async function registerPasskey(
+  helper: Webauthn,
+  salt: Uint8Array,
+  userByte: number,
+  withoutCreateOutput: boolean,
+): Promise<Registration> {
+  const registration: PublicKeyCredentialCreationOptions = {
+    challenge: crypto.getRandomValues(new Uint8Array(32)),
+    rp: { name: "browser test", id: location.hostname },
+    user: {
+      id: new Uint8Array(8).fill(userByte),
+      name: `user${userByte}`,
+      displayName: `user${userByte}`,
+    },
+    pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+    authenticatorSelection: { residentKey: "preferred" },
+  };
+  const credential = (await navigator.credentials.create({
+    publicKey: helper.prfCreateOptions(registration, salt),
+  })) as PublicKeyCredential;
+  if (withoutCreateOutput) {
+    Object.defineProperty(credential, "getClientExtensionResults", {
+      value: () => ({ prf: { enabled: true } }),
+    });
+  }
+  const created = helper.readPrfOutput(credential);
+  if (created !== undefined) {
+    return { credential, evaluatedByGet: false, output: created, source: credential };
+  }
+  const { assertion, output } = await evaluateWithGet(helper, credential.rawId, salt);
+  if (output === undefined) {
+    throw new Error("PRF の出力の取得に失敗しました。");
+  }
+  return { credential, evaluatedByGet: true, output, source: assertion };
 }
 
 /** 故障の前後で同じページの状態を使うための、クライアントとセッション。 */
@@ -481,6 +601,116 @@ const operations = {
       entries,
       passwordUnlock,
       transfers,
+    };
+  },
+
+  /**
+   * 実際の `navigator.credentials` (仮想認証器) で、パスキーの登録から、Slot 1 の追加、保存、開き直し、
+   * PRF での解錠までを行う。補助 (`@fidelogic/vault/webauthn`) を通して、指定を作り、出力を取り出す。
+   *
+   * 仮想認証器は、ページを開く前に、テストが CDP で足しておく。
+   */
+  async passkeyRoundTrip(integrity: string, masterPassword: string, withoutCreateOutput: boolean) {
+    const sdk = await loadSdk();
+    const helper = await loadWebauthn();
+    const client = await sdk.VaultClient.load({ integrity });
+    const support = await helper.probePrfSupport();
+    const transfers = recordTransfers();
+    const calls = recordCredentialCalls();
+    const created = await client.createVault(text(masterPassword), () => {});
+    const session = await client.openVault(created.vault);
+    await session.unlockWithPassword(text(masterPassword));
+    await session.upsertEntry(
+      { title: text("kept entry"), password: text("kept secret") },
+      { now: 1n },
+    );
+    await session.reauthWithPassword(text(masterPassword));
+
+    const salt = sdk.generatePrfSalt();
+    const registration = await registerPasskey(helper, salt, 1, withoutCreateOutput);
+    const outputLength = registration.output.length;
+    const registeredCopy = registration.output.slice();
+    await session.addPrfSlot(registration.output, salt);
+    // 登録に使った出力が消えると、ブラウザが返した領域も消える。
+    const registeredRead = helper.readPrfOutput(registration.source);
+    const registeredWiped = registeredRead !== undefined && isZero(registeredRead);
+    const sealed = await session.seal(session.metadata.epoch);
+    await session.lock();
+
+    const reopened = await client.openVault(sealed.vault);
+    const reopenedSalt = await reopened.prfSalt();
+    const saltMatches =
+      reopenedSalt.length === salt.length &&
+      reopenedSalt.every((byte, index) => byte === salt[index]);
+    const evaluated = await evaluateWithGet(helper, registration.credential.rawId, reopenedSalt);
+    const unlockOutput = evaluated.output;
+    const getMatchesRegistration =
+      unlockOutput !== undefined &&
+      unlockOutput.length === registeredCopy.length &&
+      unlockOutput.every((byte, index) => byte === registeredCopy[index]);
+    const unlock =
+      unlockOutput === undefined ? null : await failureOf(reopened.unlockWithPrf(unlockOutput));
+    const entries = unlock === null ? await readEntries(reopened) : null;
+    const unlockWiped = unlockOutput !== undefined && isZero(unlockOutput);
+    // 同じ資格情報から取り出し直すと、消去済みの領域が返る。
+    const secondRead = helper.readPrfOutput(evaluated.assertion);
+    const secondReadWiped = secondRead !== undefined && isZero(secondRead);
+    await reopened.lock();
+
+    // 同じ認証器の別のパスキーは、同じ salt でも別の出力になり、解錠できない。
+    const other = await registerPasskey(helper, salt, 2, withoutCreateOutput);
+    const otherDiffers =
+      other.output.length !== registeredCopy.length ||
+      other.output.some((byte, index) => byte !== registeredCopy[index]);
+    const another = await client.openVault(sealed.vault);
+    const wrong = await failureOf(another.unlockWithPrf(other.output));
+    const otherRead = helper.readPrfOutput(other.source);
+    const otherWiped = otherRead !== undefined && isZero(otherRead);
+    await another.lock();
+
+    return {
+      support,
+      evaluatedByGet: registration.evaluatedByGet,
+      outputLength,
+      registeredWiped,
+      saltMatches,
+      getMatchesRegistration,
+      unlock,
+      entries,
+      unlockWiped,
+      secondReadWiped,
+      otherDiffers,
+      otherEvaluatedByGet: other.evaluatedByGet,
+      wrong,
+      otherWiped,
+      calls,
+      transfers,
+    };
+  },
+
+  /**
+   * PRF に対応しない仮想認証器で、パスキーを登録し、`create()` と `get()` の両方で出力が無いことを確かめる。
+   * 仮想認証器は、ページを開く前に、テストが CDP で足しておく。
+   */
+  async passkeyWithoutPrf() {
+    const helper = await loadWebauthn();
+    const support = await helper.probePrfSupport();
+    const salt = crypto.getRandomValues(new Uint8Array(32));
+    const registration: PublicKeyCredentialCreationOptions = {
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      rp: { name: "browser test", id: location.hostname },
+      user: { id: new Uint8Array(8), name: "user", displayName: "user" },
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+    };
+    const credential = (await navigator.credentials.create({
+      publicKey: helper.prfCreateOptions(registration, salt),
+    })) as PublicKeyCredential;
+    const fromCreate = helper.readPrfOutput(credential);
+    const evaluated = await evaluateWithGet(helper, credential.rawId, salt);
+    return {
+      support,
+      createHasOutput: fromCreate !== undefined,
+      getHasOutput: evaluated.output !== undefined,
     };
   },
 

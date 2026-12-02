@@ -277,7 +277,60 @@ await locked.unlockWithPrf(await evaluatePrf(challengeSalt));
 - Slot 1 があるとき、健全な Slot 0 (マスターパスワード) か Slot 2 (リカバリーコード) の少なくとも一方が必要である。追加の結果がこれを満たさない場合は、`invalidState` で拒否する。パスキーを失っても、他のスロットで解錠できる
 - PRF の出力は、`unlockWithPrf` と `addPrfSlot` の呼び出しの中でゼロで上書きする。Worker へは複製を転送し、Worker は受け取った領域を消去する。認証器、OS、ブラウザの内部にある出力の複製は、この SDK では消せない
 - Slot 0 と Slot 2 が無く、Slot 1 だけがあるファイルでの動作は、実ファイルでは確かめていない。追加を拒否する条件は Wasm 側にあり、この SDK のテストは、Slot 0 を持つ Vault での追加と削除だけを対象にしている
-- WebAuthn の呼び出し方 (`userVerification`、`extensions.prf` の組み立て、能力の判定) の手引きと、仮想認証器を使った確認は、この節の範囲外である
+
+### WebAuthn の呼び出し
+
+アプリは、登録 (`create()`) と解錠 (`get()`) で `navigator.credentials` を呼ぶ。呼び出しで間違えやすい点を引き受ける補助が、サブパス `@fidelogic/vault/webauthn` にある。`@fidelogic/vault` の入口は、この補助を読み込まない。使わずに、アプリが直接呼んでもよい。
+
+| API | 内容 |
+| :-- | :-- |
+| `probePrfSupport()` | `PublicKeyCredential.getClientCapabilities()` の `extension:prf` を、`available`、`unavailable`、`unknown` で返す。助言であり、例外は投げない |
+| `prfCreateOptions(options, salt)` | `create()` の `publicKey` に、`extensions.prf.eval.first` と `authenticatorSelection.userVerification: "required"` を足した複製を返す |
+| `prfGetOptions(options, salt)` | `get()` の `publicKey` に、`extensions.prf.eval.first` と `userVerification: "required"` を足した複製を返す |
+| `readPrfOutput(credential)` | `create()` か `get()` の結果から、PRF の出力を `Uint8Array` で取り出す。無い場合は `undefined` |
+
+```ts
+import { generatePrfSalt } from "@fidelogic/vault";
+import { prfCreateOptions, prfGetOptions, readPrfOutput } from "@fidelogic/vault/webauthn";
+
+// 登録。`create()` の結果に出力があれば、それを使う。無い認証器では、同じ salt で `get()` を呼んで評価する。
+const salt = generatePrfSalt();
+const registration: PublicKeyCredentialCreationOptions = { challenge, rp, user, pubKeyCredParams };
+const created = (await navigator.credentials.create({
+  publicKey: prfCreateOptions(registration, salt),
+})) as PublicKeyCredential;
+const prfOutput = readPrfOutput(created) ?? (await evaluateWithGet(created.rawId, salt));
+await session.reauthWithPassword(password);
+await session.addPrfSlot(prfOutput, salt); // prfOutput は、呼び出しの中でゼロで上書きされる
+
+// 解錠。Slot 1 は資格情報の ID を持たないため、アプリが保管しておき、`allowCredentials` に渡す。
+async function evaluateWithGet(credentialId: BufferSource, challengeSalt: Uint8Array): Promise<Uint8Array> {
+  const request: PublicKeyCredentialRequestOptions = {
+    challenge: freshChallenge(),
+    allowCredentials: [{ type: "public-key", id: credentialId }],
+  };
+  const assertion = (await navigator.credentials.get({
+    publicKey: prfGetOptions(request, challengeSalt),
+  })) as PublicKeyCredential;
+  const output = readPrfOutput(assertion);
+  if (output === undefined) {
+    throw new Error("PRF の出力が得られませんでした。");
+  }
+  return output;
+}
+const locked = await client.openVault(storedBytes);
+await locked.unlockWithPrf(await evaluateWithGet(storedCredentialId, await locked.prfSalt()));
+```
+
+- `userVerification` は、`create()` と `get()` の両方で `required` にそろえる。補助は、渡された指定を `required` に置き換える。食い違うと、認証器が別の内部の秘密を使い、同じ salt でも別の出力になりうる (Chromium の課題 40140659)。この挙動は、仮想認証器が区別しないため、このリポジトリのテストでは確かめていない
+- 能力の判定は助言である。`getClientCapabilities()` は、対応する認証器を `false` と報告する提供元と、対応しないのに `true` と報告する提供元がある。Chromium 159 では、PRF に対応しない仮想認証器でも `true` と報告されることを測った。登録と解錠は、報告によらず試し、`readPrfOutput` が `undefined` を返した場合や、`unlockWithPrf` が失敗した場合の案内を用意する。登録時の `prf.enabled` も、登録後の評価の成功を保証しない
+- 補助は、`salt` が 32 バイトの `Uint8Array` でない場合に、`TypeError` か `RangeError` を投げる。DOM の型には依存せず、渡された指定の型を保つ。型を保つため、`PublicKeyCredentialCreationOptions` のように型を付けた変数で渡す。リテラルを直接渡すと、`"public-key"` が `string` に広がる場合がある
+- `readPrfOutput` は、出力を複製せず、ブラウザが返した領域を指す `Uint8Array` を返す。`addPrfSlot` と `unlockWithPrf` がゼロで上書きすると、ブラウザが返した領域も消える。同じ資格情報から 2 回取り出さない。Chromium では、`getClientExtensionResults()` が毎回同じ領域を返すため、消去の後の 2 回目はゼロだけの出力になる
+- 認証器、OS、ブラウザ、パスキーの提供元の内部にある出力の複製は、この SDK では消せない。補助も、`salt` を複製せず、渡された値のまま保つ
+- WebKit には、PRF に関する不具合の報告がある。外部のセキュリティキーでは、WebKit Bug 311099 により、復号されていない値が `results.first` に入ることがあった (Safari Technology Preview 241 で修正されたと報告されている。安定版への取り込みは確かめていない)。PIN の入力を省くキーで `get()` が `null` を返す WebKit Bug 314934 も報告されている (ソースは確かめていない)。PRF の出力と暗号文は、バイトから区別できないため、SDK は検知できない。解錠に失敗しても Slot 0 か Slot 2 で解錠できるように、パスワードかリカバリーコードを常に残す
+- `prfUsageDetails` は、W3C の Passkey Endpoints (Working Draft) で、RP が `.well-known` に置く、PRF の利用の説明ページの URL である。SDK の API ではなく、アプリが自分のサイトに置く情報である
+- パスキーを削除すると、PRF の内部の秘密も失われ、Slot 1 では解錠できなくなる。WebAuthn の Signal API をアプリが誤って呼ぶと、ブラウザやパスキーの提供元が、有効なパスキーを隠すか削除する場合がある。`signalUnknownCredential` で Slot 1 のパスキーを「不明」と通知しない。`signalAllAcceptedCredentials` に渡す資格情報の ID の一覧に、Slot 1 のパスキーの ID を入れ忘れない (一覧に無いパスキーは、無効と扱われうる)。この SDK は Signal API を呼ばない
+- 複数のパスキーの登録と、資格情報の ID の保管は、この SDK の範囲外である。Slot 1 に入る PRF の出力は 1 つで、`addPrfSlot` は既存の Slot 1 を置き換える
 
 ## Spectre 系への備え (COOP / COEP)
 
@@ -342,9 +395,10 @@ SDK とサンプルの挙動は `packages/vault/browser-test/` の実ブラウ�
 - `sample.test.ts`: 上の CSP、Trusted Types の強制、COOP / COEP の下でのサンプルの操作、`crossOriginIsolated`、タブ間の排他、`rollbackDetected`、書き込みの失敗からの保存し直し、無操作の期限での自動施錠 (施錠の画面、平文と入力の消去、ロックの解放、開き直し。時計は Playwright の `clock` で進める)
 - `sample-store.test.ts`: 保管先の世代の照合、OPFS の途中で切れたファイルの読み飛ばし、ロックの取得と解放、保存の手順
 - `prf.test.ts`: 実ブラウザで、`v1-prf.fvl` の PRF での解錠と、新しい Vault への Slot 1 の追加から保存、開き直し、PRF での解錠までに、渡した配列の消去と転送した領域の長さを確かめる。WebAuthn は使わない
+- `webauthn.test.ts`: Chromium の仮想認証器 (PRF 対応) で、補助を通した `navigator.credentials` の登録、Slot 1 の追加、保存、開き直し、`get()` の出力での解錠までに加え、別のパスキーでの解錠の拒否、`create()` が出力を返さない場合の `get()` での評価 (結果から出力を取り除いて模す)、補助が作った `userVerification: "required"` と salt が実際の呼び出しに渡ること、PRF に対応しない認証器での `undefined` を確かめる。CDP の仮想認証器を使うため、Chromium だけで実行する。本物のパスキーと外部のセキュリティキー、`userVerification` の食い違いで出力が変わる挙動は確かめていない (仮想認証器は区別しない)
 - `timing.test.ts`: 無操作の期限での施錠と Worker の停止、壁時計だけが進む場合 (スリープを模す) の施錠、再認証の前と有効期間の後のパスワードの変更の拒否、再認証の後の変更から保存、開き直し、新しいパスワードでの解錠、連続失敗での施錠、`lockOnHidden` と `pagehide`。時計は Playwright の `clock` で進める。ページの出来事は、`visibilityState` の差し替えと、`visibilitychange`、`pagehide` の発火で起こす (タブの切り替えそのものではない)
 
-モバイルのブラウザ、CDN からの配信、別のオリジンのリソースを使うページでは確かめていない。
+モバイルのブラウザ、CDN からの配信、別のオリジンのリソースを使うページ、本物のパスキーと外部のセキュリティキー、Firefox と WebKit の実際の WebAuthn では確かめていない。
 
 Node.js での挙動は、`packages/vault/test/` のテスト (Node.js 24) と、CI の Node.js 22.0.0 での確認で確かめている。
 

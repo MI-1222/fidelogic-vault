@@ -17,6 +17,7 @@ import { promisify } from "node:util";
 import {
   type Browser,
   type BrowserType,
+  type CDPSession,
   type Clock,
   chromium,
   firefox,
@@ -104,6 +105,8 @@ export function expectedEntry(entry: Record<string, unknown>): ObservedEntry {
 export interface TestPage {
   /** 配信する `vault.wasm` の SRI のハッシュ。 */
   readonly integrity: string;
+  /** ページの CDP のセッションを開く。Chromium だけで使える。 */
+  newCdpSession(): Promise<CDPSession>;
   /** ページの操作を呼び出す。 */
   call<K extends keyof Harness>(
     name: K,
@@ -120,6 +123,12 @@ export interface TestPage {
    * 時計は `install` の後も実時間で進む。進みを止めると、ページの操作の開始 (`setTimeout`) が止まる。
    */
   readonly clock: Clock;
+}
+
+/** ページを開く条件。 */
+export interface OpenOptions {
+  /** ページのホスト。WebAuthn を使うテストは、IP アドレスを RP ID にできないため `localhost` を指定する。 */
+  readonly host?: "127.0.0.1" | "localhost";
 }
 
 /** Worker の終了の通知を待つ上限 (ミリ秒)。 */
@@ -166,7 +175,11 @@ export async function removeHome(home: string): Promise<void> {
 export function describeEachEngine(
   title: string,
   body: (
-    open: (context: TestContext, scenario: ScenarioName) => Promise<TestPage>,
+    open: (
+      context: TestContext,
+      scenario: ScenarioName,
+      options?: OpenOptions,
+    ) => Promise<TestPage>,
     engine: EngineName,
   ) => void,
 ): void {
@@ -193,7 +206,7 @@ export function describeEachEngine(
         }
       });
 
-      body(async (context, scenario) => {
+      body(async (context, scenario, options) => {
         assert.ok(site && browser, "ブラウザの準備に失敗。");
         const browserContext = await browser.newContext();
         context.after(() => browserContext.close());
@@ -208,9 +221,10 @@ export function describeEachEngine(
           });
         });
         page.on("pageerror", (error) => pageErrors.push(error.message));
-        await page.goto(site.pageUrl(scenario));
+        await page.goto(site.pageUrl(scenario, options?.host));
         return {
           integrity: site.integrity,
+          newCdpSession: () => browserContext.newCDPSession(page),
           call: (name, ...args) =>
             page.evaluate(
               ([operation, values]) => {
