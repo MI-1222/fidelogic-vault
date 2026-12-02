@@ -47,11 +47,14 @@ fn arb_entries() -> impl Strategy<Value = Vec<Vec<u8>>> {
 
 /// 中身が任意の KEK スロットの材料 (`slot_id`, `kdf_kind`, ラップ済み DEK) の一覧を生成するストラテジ。
 ///
+/// 中身が任意の Slot 1 は、バックアップ不変条件を満たさず保存を拒否されるため、`slot_id` に 1 を使わない。
+/// 保存の拒否は、`slot_layout.rs` で別に確かめる。
+///
 /// コアの型は `Debug` を実装しないため、材料を生成してテストの中で変換する。
 fn arb_slot_parts() -> impl Strategy<Value = Vec<(u8, u8, Vec<u8>)>> {
     prop::collection::vec(
         (
-            any::<u8>(),
+            any::<u8>().prop_filter("Slot 1 を除く。", |slot_id| *slot_id != 1),
             any::<u8>(),
             prop::collection::vec(any::<u8>(), 0..=120),
         ),

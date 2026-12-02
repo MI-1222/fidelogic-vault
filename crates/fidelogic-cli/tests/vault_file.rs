@@ -106,10 +106,12 @@ fn cipher() -> VaultCipher {
 }
 
 /// テストで使う KEK スロット。中身は解錠に使わないため、固定のバイト列とする。
+///
+/// 中身が任意の Slot 1 は、バックアップ不変条件を満たさず保存を拒否されるため、2 つ目は未知の `slot_id` にする。
 fn slots() -> Result<Vec<KekSlotEntry>, Box<dyn Error>> {
     Ok(vec![
         KekSlotEntry::new(0, 1, vec![0xA0; 100])?,
-        KekSlotEntry::new(1, 2, vec![0xB1; 104])?,
+        KekSlotEntry::new(7, 2, vec![0xB1; 104])?,
     ])
 }
 

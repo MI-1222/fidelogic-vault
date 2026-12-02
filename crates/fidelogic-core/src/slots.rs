@@ -1393,6 +1393,17 @@ pub fn inspect_kek_slots(entries: &[KekSlotEntry]) -> KekSlots {
     slots
 }
 
+/// TLV の [`KekSlotEntry`] スライスの構成が、バックアップ不変条件を満たすかを判定する。
+///
+/// [`inspect_kek_slots`] の結果に [`KekSlots::satisfies_backup_invariant`] を適用する。
+/// Slot 1 (WebAuthn PRF) のエントリがある (破損や重複を含む) 構成では、
+/// 形式の検査に通る Slot 0 または Slot 2 が必要である。Slot 1 が無い構成は、常に満たす。
+/// Vault の保存の前に使う。読み込みと解錠では使わない。
+#[must_use]
+pub fn entries_satisfy_backup_invariant(entries: &[KekSlotEntry]) -> bool {
+    inspect_kek_slots(entries).satisfies_backup_invariant()
+}
+
 /// Vault 解錠試行時に呼び出し元が提示する各 KEK スロット向けの認証資格情報。
 ///
 /// 3種のスロット (Argon2id, WebAuthn PRF, リカバリーコード) のうちいずれかを指定して解錠を試みる。
