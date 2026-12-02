@@ -70,7 +70,7 @@ TLV のモジュール (`TlvSoundness`、`TlvTotality`、`TlvRoundtrip`) は、`
 
 ### 時刻つきのハンドル表
 
-- `TimedHandleTableFsm.v` は、ハンドル表のモデルに、無操作の期限、再認証の有効期間、再認証の連続失敗の上限を加えたモデルである。対応する Rust の実装は無く、C ABI にも、経過時間の通知や再認証のエクスポートは無い。ここで示す性質は、モデルについてのものである
+- `TimedHandleTableFsm.v` は、ハンドル表のモデルに、無操作の期限、再認証の有効期間、再認証の連続失敗の上限を加えたモデルである。対応する Rust の実装は `handle_table.rs` の `HandleTable` にあるが、C ABI には、経過時間の通知や再認証のエクスポートが無く、実際の Vault の操作はこの実装を通らない。ここで示す性質は、モデルについてのものである
 - モデルは `HandleTableFsm.v` を変えずに、その上に、行ごとの時刻の状態を持つ別の列を足す。`timed_apply_simulates_base` は、時刻の入力が基の表に与える変化が、`InLock` の列で模倣できることを示す。`timed_non_base_never_unlocks` は、経過の通知、全施錠、再認証、特権操作がハンドルを解錠状態にしないことを示す。解錠は、基の解錠の成功でしか起きない
 - 期限: `elapse_locks_expired` は、経過の通知で無操作の経過が上限以上になる解錠状態のハンドルが、施錠状態になることを示す。`expired_handle_rejected` は、その後のエントリの参照、特権操作、再認証が、状態の誤り (5) で拒否されることを示す。経過時間は `u64` の飽和加算で、`elapse_max_locks_all` は、最大値の通知がすべての解錠状態のハンドルを施錠することを示す
 - 権限: `privileged_requires_reauth` は、特権操作が許可されるのが、解錠状態で再認証からの経過が窓未満の場合に限ることを示す。`privileged_without_reauth_rejected` は、再認証が無いか窓以上の場合に、状態の誤り (5) で拒否されることを示す。1 回で使い切る設定は `privileged_single_use_consumes` が扱う
@@ -79,7 +79,7 @@ TLV のモジュール (`TlvSoundness`、`TlvTotality`、`TlvRoundtrip`) は、`
   - 時計の正しさ。経過時間は呼び出し側が渡す差分で、実際の時間との一致は扱わない
   - 経過時間の通知が来ない場合の期限切れ。通知が無ければ、モデルは施錠しない
   - 資格情報の照合の中身、特権操作そのものの処理、Worker の停止
-- ベクタは `TimedHandleTableGolden.v` にあり、`timed_handle_table_golden_suite_conformance` が、期待する出力と時刻の状態がモデルと一致することを示す。このベクタを読む Rust のテストは、まだ無い
+- ベクタは `TimedHandleTableGolden.v` にあり、`timed_handle_table_golden_suite_conformance` が、期待する出力と時刻の状態がモデルと一致することを示す。Rust のテストが、このベクタを読み込んで、表の出力と行ごとの時刻の状態を照合する。ベクタに無い操作の列は、プロパティテストで確かめる。プロパティテストの比較の相手はテスト内の取り決めの検査で、Rocq のモデルではない
 
 ### エラーの一様性
 
