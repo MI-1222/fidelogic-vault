@@ -21,8 +21,8 @@
 //! `SIGKILL` などでプロセスが終了した場合は、HTML が残ることがある。
 //! 残った HTML のコードに対応するスロットは、保存されていない可能性がある。
 //!
-//! ロックは、利用者の入力と確認の間も保持する。ロックに従わない処理がその間に Vault を書き換えた場合は、
-//! 保存の直前の検証 ([`crate::vault_file`]) で中止する。
+//! ロックは、利用者の入力と確認の間も保持する。ロックに従わない処理がその間に Vault のヘッダーを書き換えた場合は、
+//! 保存の直前の検証 ([`crate::vault_file`]) で中止する。ヘッダーを変えない書き換えは検知しない。
 
 use std::io::Write;
 use std::path::Path;
@@ -143,7 +143,7 @@ fn decrypt_entries(
 /// 鍵の更新の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UpdateKind<'a> {
-    /// DEK を変えずに、スロットを包み直す。
+    /// DEK を変えずに、パスワードのスロット (指定時はリカバリーコードのスロットも) を作り直す。
     Rewrap(RecoveryCodePlan<&'a Path>),
     /// DEK を作り直す。リカバリーコードは常に再発行する。
     ReplaceDek {
@@ -174,7 +174,7 @@ impl<'a> UpdateKind<'a> {
 ///
 /// - コードの再入力の前に端末の入力が終わった場合は [`CliError::RecoveryKitNotConfirmed`]。
 /// - 中断のシグナルを受けた場合は、[`CliError::Interrupted`] または中断を示す入力のエラー。
-/// - 読み込み後に Vault が書き換えられた場合は [`CliError::VaultFile`] または [`CliError::RollbackDetected`]。
+/// - 読み込み後に Vault のヘッダーが書き換えられた場合は [`CliError::VaultFile`] または [`CliError::RollbackDetected`]。
 /// - 乱数、暗号処理、ファイル操作の失敗は、対応する [`CliError`]。
 ///
 /// いずれの失敗でも、Vault は変更しない。控えを確認した後に失敗した場合は、

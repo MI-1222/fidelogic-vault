@@ -1,6 +1,6 @@
 //! # クリップボードへのコピーと自動消去 (`sys::clipboard`)
 //!
-//! 秘密をクリップボードへコピーし、[`CLEAR_DELAY`] (30 秒) の後に、内容が変わっていなければ消去する。
+//! 秘密をクリップボードへコピーし、[`CLEAR_DELAY`] (30 秒) の後に、内容が変わっていなければ消去を試みる。
 //! クリップボードの操作は `arboard` が行う。
 //!
 //! ## 構成
@@ -9,14 +9,16 @@
 //! 呼び出し側 (サブコマンド) は [`copy_with_auto_clear`] を呼ぶ。この関数はコピーの成否を受け取った時点で戻り、
 //! 30 秒の待機と消去はワーカーが引き受ける。
 //!
-//! 1. 呼び出し側は、鍵 (DEK) を消去してから [`copy_with_auto_clear`] を呼ぶ。
+//! 1. `get` サブコマンドは、鍵 (DEK) を消去してから [`copy_with_auto_clear`] を呼ぶ。
+//!    対話モードは DEK を保持したまま呼ぶ。ワーカーへ渡すのはコピーする内容だけである。
 //! 2. [`copy_with_auto_clear`] は、実行ファイル自身 (`current_exe()`) を隠しサブコマンド [`WORKER_SUBCOMMAND`] で起動する。
-//!    `fork` は使わない。親のメモリ (鍵を保持していたページを含む) を子に複製しないためである。
+//!    `fork` を直接呼ばず、標準ライブラリの `Command` で起動する。親のメモリ (鍵を保持していたページを含む) を子に複製しないためである。
+//!    起動の方式は、標準ライブラリと libc に依存する。
 //! 3. 親は秘密を子の標準入力へ書いて閉じ、子が標準出力に返す 1 バイトの応答 (コピーの成否) を読んで戻る。
 //! 4. 子 ([`run_worker`]) は、起動時にプロセス硬化を受けた後 (`crate::run` の先頭で行う)、
 //!    秘密を `mlock` したバッファへ読み込み、クリップボードへコピーして応答を返す。
 //! 5. 子は 30 秒待つ。待機中に中断のシグナル (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`) を受けた場合は、待機を切り上げる。
-//! 6. 子は、クリップボードの内容がコピーした秘密と一致する場合 (定数時間で比較する) だけ消去し、終了する。
+//! 6. 子は、クリップボードの内容がコピーした秘密と一致する場合 (内容で分岐しない書き方の比較関数を使う。実行時間は保証しない) だけ消去し、終了する。
 //!    待機中に利用者が別の内容をコピーしていた場合は、その内容を消さない。
 //!
 //! 子は新しいプロセスグループで起動する。端末を閉じたときの `SIGHUP` や、端末からの `Ctrl+C` が子に届かず、
@@ -42,6 +44,8 @@
 //!   子のプロセスは硬化 (コアダンプの抑止、ダンプとアタッチの拒否) を受けているが、30 秒の間はメモリ上に残る。
 //! - 子が `SIGKILL` などで消去の前に終了した場合、macOS では内容がペーストボードに残る。Linux では子の終了とともに失われる。
 //! - 待機中に、利用者が同じ内容を別の場所から再びコピーした場合も、一致するため消去する。
+//! - 実際のクリップボードに書き込むテストは `#[ignore]` で、CI は実行しない。CI が確かめるのは、擬似のクリップボードでの手順である。
+//!   履歴からの除外の指定を、実環境で確かめるテストは無い。
 
 use std::fmt;
 use std::fs::File;
@@ -75,8 +79,9 @@ pub const EXCLUDE_FROM_HISTORY_FLAG: &str = "exclude-from-history";
 
 /// クリップボードの履歴による漏洩についての警告。コピーを行うサブコマンドのヘルプに表示する。
 pub const HISTORY_WARNING: &str = concat!(
-    "コピーした内容は 30 秒後に消去します。",
-    "ただし、履歴からの除外の指定を無視して内容を記録するクリップボードマネージャーは、",
+    "コピーした内容は、30 秒後に、内容が変わっていなければ消去を試みます。",
+    "ワーカーが先に終了した場合や消去に失敗した場合は、内容が残ることがあります。",
+    "また、履歴からの除外の指定を無視して内容を記録するクリップボードマネージャーは、",
     "消去の前に内容を保存します。",
 );
 
@@ -89,7 +94,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// クリップボードの履歴からの除外の扱い。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryPolicy {
-    /// 履歴からの除外を指定する。パスワード、TOTP、リカバリーコードなど、秘密のフィールドに使う。
+    /// 履歴からの除外を指定する。パスワード、TOTP、メモなど、秘密のフィールドに使う。
     Exclude,
     /// 除外を指定しない。ユーザー名や URL に使う。
     ///
@@ -247,11 +252,13 @@ impl WorkerStatus {
 ///
 /// # Notes
 ///
-/// - 呼び出す前に、鍵 (DEK) と、コピーする内容以外の秘密を消去しておくこと。
+/// - 呼び出し側は、コピーする内容以外の秘密を、可能な範囲で消去しておくこと。
+///   `get` サブコマンドは DEK も消去してから呼ぶが、対話モードは DEK を保持したまま呼ぶ。
 ///   ワーカーの起動と応答を待つ間に、親のメモリに不要な秘密を残さないためである。
 /// - 戻った後もワーカーは動き続ける。この関数はワーカーを回収しないため、
 ///   長く動く親 (対話モード) は、[`reap_finished_workers`] を呼んで終了したワーカーを回収する。
-/// - 実行ファイルが起動後に置き換えられていた場合は、置き換え後のファイルを起動する。
+/// - 実行ファイルが起動後に置き換えられた場合の挙動は、OS と置き換え方に依存する。
+///   `current_exe()` が置き換え前のパスを指さない場合は、起動に失敗することがある。
 pub fn copy_with_auto_clear(text: &str, policy: HistoryPolicy) -> Result<(), ClipboardError> {
     let program = std::env::current_exe()
         .map_err(|error| os_error(ClipboardStep::LocateExecutable, &error))?;
@@ -384,7 +391,9 @@ fn receive_status(child: &mut Child) -> Result<(), ClipboardError> {
 ///
 /// # Errors
 ///
-/// - 標準入力が端末の場合と、内容が空・上限超過・UTF-8 でない場合は [`ClipboardError::InvalidInput`] など。
+/// - 標準入力が端末の場合と、内容が UTF-8 でない場合は [`ClipboardError::InvalidInput`]。
+///   内容が空の場合は [`ClipboardError::Empty`]、上限を超える場合は [`ClipboardError::TooLong`]。
+/// - 中断のシグナルの捕捉に失敗した場合は [`ClipboardError::WorkerFailed`]、標準入力の読み込みに失敗した場合は [`ClipboardError::Os`]。
 /// - バッファの `mlock` に失敗した場合は [`ClipboardError::MemoryLockFailed`]。
 /// - クリップボードに接続できない場合は [`ClipboardError::Unavailable`]、
 ///   書き込みに失敗した場合は [`ClipboardError::CopyFailed`]、消去に失敗した場合は [`ClipboardError::ClearFailed`]。
@@ -435,7 +444,7 @@ trait ClipboardBackend {
     /// `text` をクリップボードへ書き込む。
     fn set_text(&mut self, text: &str, policy: HistoryPolicy) -> Result<(), ClipboardError>;
 
-    /// クリップボードの現在の内容が `expected` と一致するかを、定数時間で比較する。
+    /// クリップボードの現在の内容が `expected` と一致するかを、内容で分岐しない書き方で比較する (実行時間は保証しない)。
     ///
     /// 内容を読めない場合 (空、テキスト以外) は一致しないとみなす。
     fn content_matches(&mut self, expected: &[u8]) -> bool;
@@ -482,7 +491,7 @@ impl ClipboardBackend for SystemClipboard {
     }
 }
 
-/// クリップボードから読み取った `current` が `expected` と一致するかを定数時間で比較し、`current` を消去する。
+/// クリップボードから読み取った `current` が `expected` と一致するかを、内容で分岐しない書き方で比較し、`current` を消去する。
 ///
 /// `current` はコピーした秘密か利用者の内容のため、解放の前に消去する。
 fn compare_and_erase(current: String, expected: &[u8]) -> bool {

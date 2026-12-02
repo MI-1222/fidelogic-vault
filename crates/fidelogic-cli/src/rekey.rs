@@ -34,7 +34,7 @@ use crate::recovery_code::RecoveryCode;
 /// 鍵の更新の種類。
 #[derive(Debug, Clone, Copy)]
 pub enum KeyChange<'a> {
-    /// DEK を変えずに、スロットを包み直す。
+    /// DEK を変えずに、パスワードのスロット (指定時はリカバリーコードのスロットも) を作り直す。
     Rewrap {
         /// 新しいリカバリーコード。`None` の場合は Slot 2 を変えない。
         recovery_code: Option<&'a RecoveryCode>,

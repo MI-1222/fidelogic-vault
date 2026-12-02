@@ -2,7 +2,7 @@
 //!
 //! サブコマンド体系と各サブコマンドの引数を、`bpaf` の combinatoric API (proc-macro を使わない) で定義する。
 //! 解析は [`parse`] が行い、結果を [`CommandLine`] で返す。解析は引数の列だけに依存する純粋な処理で、
-//! 環境変数、端末、ファイルを読まない。
+//! 環境変数、端末、ファイルを読まない (失敗点を有効にした `test-hooks` のデバッグビルドを除く)。
 //!
 //! ## サブコマンド
 //!
@@ -24,8 +24,8 @@
 //!
 //! すべてのサブコマンドが `--vault <PATH>` と、パスワードの入力元の指定を受け付ける。
 //! 指定はサブコマンド名の後に置く。
-//! (`fidelogic-cli get --vault ./my.vault github`)。省略したときの既定のパスは、Vault を読み書きする処理で決める。
-//! 実行できるすべてのサブコマンドが、省略を認めない。
+//! (`fidelogic-cli get --vault ./my.vault github`)。
+//! `--vault` を省略したときの既定のパスは無く、実行できるすべてのサブコマンドが、省略を認めない。
 //!
 //! `--kit-html` は、リカバリーコードを発行する場合 (`init`、`--keep-recovery-code` の無い `recover`、
 //! `--new-recovery-code` または `--full-dek` の `rotate-key`) だけ受け付ける。
@@ -172,7 +172,7 @@ impl Subcommand {
 /// `rotate-key` の更新の方式。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RotateMode {
-    /// `--kek-only` (既定): DEK を変えずに、スロットの KEK だけを更新する。
+    /// `--kek-only` (既定): DEK を変えずに、パスワードのスロット (指定時はリカバリーコードのスロットも) を作り直す。全エントリは暗号化し直す。
     KekOnly {
         /// リカバリーコードの扱い。`--new-recovery-code` を指定した場合は再発行する。
         recovery_code: RecoveryCodePlan,
@@ -299,7 +299,7 @@ fn parser() -> OptionParser<CommandLine> {
     );
     let set = subcommand(
         "set",
-        "エントリを追加・更新する。値は端末で入力する (--vault の指定が必須)",
+        "エントリを追加・更新する。値は端末で入力する。メモはファイルか標準入力からも読める (--vault の指定が必須)",
         set_arguments(),
     );
     let delete = subcommand(
@@ -495,7 +495,7 @@ fn password_source_options() -> impl Parser<PasswordSource> {
         .help("マスターパスワードを標準入力から読み込む")
         .req_flag(PasswordSource::StandardInput);
     let file = long("password-file")
-        .help("マスターパスワードをファイル (権限 0600) から読み込む")
+        .help("マスターパスワードをファイル (グループと他者に権限が無いもの) から読み込む")
         .argument::<PathBuf>("PATH")
         .map(PasswordSource::File);
     let descriptor = long("password-fd")
@@ -671,7 +671,7 @@ impl RotateFlags {
 /// `--new-recovery-code` は `--kek-only` (省略を含む) でだけ受け付ける。`--full-dek` は常に再発行する。
 fn rotate_flags() -> impl Parser<RotateFlags> {
     let kek_only_flag = long("kek-only")
-        .help("DEK を変えずに、スロットの KEK だけを更新する (既定)")
+        .help("DEK を変えずに、パスワードのスロット (指定時はリカバリーコードのスロットも) を作り直す。全エントリは暗号化し直す (既定)")
         .req_flag(())
         .optional();
     let new_recovery_code = long("new-recovery-code")

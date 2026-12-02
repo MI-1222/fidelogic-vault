@@ -13,7 +13,7 @@
 //! `--field` の値を端末に書くと、値に含まれる制御文字はそのまま端末に解釈される。
 //!
 //! `--clip` は、鍵と他の項目を消去してからコピーし、
-//! 30 秒後に消去するワーカーを起動する ([`crate::sys::clipboard`])。パスワード、TOTP、メモは、クリップボードの履歴からの除外を指定する。
+//! 30 秒後に、内容が変わっていなければ消去を試みるワーカーを起動する ([`crate::sys::clipboard`])。パスワード、TOTP、メモは、クリップボードの履歴からの除外を指定する。
 //! コピーできる値は [`crate::sys::clipboard::MAX_TEXT_LEN`] バイトまでである。
 
 use std::io::Write;
@@ -150,7 +150,7 @@ pub(crate) fn present(
             write_output(stdout, is_interrupted, |out| {
                 writeln!(
                     out,
-                    "{} をクリップボードにコピーしました。30 秒後に消去します。",
+                    "{} をクリップボードにコピーしました。30 秒後に消去を試みます。",
                     field.label()
                 )
             })

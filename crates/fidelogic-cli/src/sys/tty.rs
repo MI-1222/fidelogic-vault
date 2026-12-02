@@ -519,7 +519,7 @@ impl Terminal {
     /// - 端末属性の取得や変更に失敗した場合は [`TtyError::Os`]。
     /// - 変更後もエコーまたは行入力モードが有効な場合は [`TtyError::EchoNotDisabled`]。
     ///
-    /// いずれの場合も、端末属性は呼び出し前の状態に戻す。
+    /// いずれの場合も、端末属性を呼び出し前の状態に戻すことを試みる。
     pub fn hide_input(&self) -> Result<HiddenInput<'_>, TtyError> {
         let descriptor = self.device.as_raw_fd();
         let original = read_attributes(descriptor)?;

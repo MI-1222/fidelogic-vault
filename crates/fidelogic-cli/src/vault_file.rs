@@ -28,8 +28,9 @@
 //! | 世代が読み込み時より古い (古いスナップショットでの上書き) | [`VaultError::RollbackDetected`] |
 //! | 世代が進んでいる、世代以外のヘッダーが異なる、ヘッダーが壊れている、ファイルが無い | [`VaultFileError::ModifiedExternally`] |
 //!
-//! ロックに従う処理どうしは、ロックによって直列化されるため、この検証に掛からない。
-//! 検証が防ぐのは、ロックを取得しない外部のツールによる更新との競合である。
+//! 読み込みから保存までロックを保持する処理どうしは、ロックによって直列化されるため、この検証に掛からない。
+//! 読み込みと保存の間でロックを手放す場合は、他の処理の更新がこの検証に掛かる。
+//! 検証が見つけるのは、ロックを取得しない外部のツールによる、ヘッダーの変更を伴う更新との競合である。
 //!
 //! ## 限界
 //!
@@ -215,7 +216,7 @@ pub struct SavedVault {
 ///
 /// - `lock` の対象が `base` のパスと異なる場合は [`VaultFileError::PathMismatch`]。
 /// - ディスク上の Vault の世代が読み込み時より古い場合は [`VaultFileError::Vault`] (`VaultError::RollbackDetected`)。
-/// - ディスク上の Vault が読み込み時から変更されている、または存在しない場合は [`VaultFileError::ModifiedExternally`]。
+/// - ディスク上の Vault のヘッダー (世代以外) が読み込み時から変更されている、または存在しない場合は [`VaultFileError::ModifiedExternally`]。
 /// - 世代が `u64::MAX` に達している場合は [`VaultFileError::EpochExhausted`]。
 /// - 再暗号化に失敗した場合 (暗号スイートの不一致、`entry_id` の重複、乱数源の失敗など) と、
 ///   直列化に失敗した場合 (レコード数の超過など) は [`VaultFileError::Vault`]。
@@ -264,7 +265,7 @@ fn parse_vault(contents: &[u8]) -> Result<Vault, VaultError> {
     Ok(load_vault(contents)?)
 }
 
-/// ディスク上の Vault が読み込み時から変わっていないことを確かめ、次の世代のヘッダーを返す。
+/// ディスク上の Vault のヘッダーが読み込み時から変わっていないことを確かめ、次の世代のヘッダーを返す。
 ///
 /// # Args
 ///
