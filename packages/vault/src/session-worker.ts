@@ -26,7 +26,7 @@
  * ```
  */
 import { assertObject } from "./arguments.ts";
-import type { SessionRequest, SessionResponse, WorkerPort } from "./protocol.ts";
+import type { SessionRequest, SessionResponse, TimingConfig, WorkerPort } from "./protocol.ts";
 
 /**
  * {@link SessionWorker} の失敗の種類。
@@ -79,6 +79,12 @@ export interface SessionWorkerOptions {
    * 超えた場合は Worker を停止し、`startFailed` で失敗する。
    */
   readonly startTimeoutMs?: number;
+  /**
+   * 解錠したセッションが、無操作の期限か再認証の連続失敗で施錠されたときに、1 回だけ呼ぶ。
+   *
+   * 呼ぶ前に Worker を停止している。以後の操作は `closed` で失敗し、{@link SessionWorker.lock} は成功する。
+   */
+  readonly onExpired?: () => void;
 }
 
 /** 秘密のフィールドの取得の結果。 */
@@ -285,15 +291,19 @@ function terminateQuietly(port: WorkerPort | undefined): void {
 export class SessionWorker {
   readonly #port: WorkerPort;
   readonly #lockTimeoutMs: number;
+  readonly #onExpired: (() => void) | undefined;
   readonly #pending = new Map<number, Pending>();
   #phase: Phase = "running";
+  /** 解錠に成功し、期限の施錠をまだ知らされていない。 */
+  #unlocked = false;
   #nextId = 1;
   #lockResult: Promise<void> | undefined;
   #lockTimer: ReturnType<typeof setTimeout> | undefined;
 
-  private constructor(port: WorkerPort, lockTimeoutMs: number) {
+  private constructor(port: WorkerPort, lockTimeoutMs: number, onExpired?: () => void) {
     this.#port = port;
     this.#lockTimeoutMs = lockTimeoutMs;
+    this.#onExpired = onExpired;
     port.listen({
       message: (data) => this.#receive(data),
       failure: () => this.#crash(),
@@ -317,7 +327,11 @@ export class SessionWorker {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       port = (options.createWorker ?? createModuleWorker)();
-      const starting = new SessionWorker(port, options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS);
+      const starting = new SessionWorker(
+        port,
+        options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS,
+        options.onExpired,
+      );
       session = starting;
       timer = setTimeout(
         () => starting.#dispose("crashed", "crashed"),
@@ -389,13 +403,22 @@ export class SessionWorker {
    * Vault のバイト列を読み込み、施錠状態のセッションを開く。1 つの Worker で開けるのは 1 件である。
    *
    * @param vault Vault のバイト列。複製して渡し、配列は変更しない。
-   * @returns Wasm の状態コード。すでに開いている場合は 5。
+   * @param timing 時間に関する設定。開く前に Wasm へ渡す。省略した場合は、Wasm の既定 (自動施錠なし) のままである。
+   * @returns Wasm の状態コード。すでに開いている場合は 5。設定が範囲外の場合は 2。
+   * @throws {RangeError} `timing` の `idleLimit` か `reauthWindow` が `u64` の範囲外の場合。要求は送らない。
    * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
    */
-  async open(vault: Uint8Array): Promise<number> {
+  async open(vault: Uint8Array, timing?: TimingConfig): Promise<number> {
     this.#assertRunning();
+    if (timing !== undefined) {
+      assertU64(timing.idleLimit);
+      assertU64(timing.reauthWindow);
+    }
     const buffer = new Uint8Array(vault).buffer;
-    const reply = await this.#send({ op: "open", vault: buffer }, [buffer]);
+    const reply = await this.#send(
+      { op: "open", vault: buffer, ...(timing === undefined ? {} : { timing }) },
+      [buffer],
+    );
     return reply.status;
   }
 
@@ -407,7 +430,7 @@ export class SessionWorker {
    * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
    */
   unlockPassword(password: Uint8Array): Promise<number> {
-    return this.#unlock("unlockPassword", password);
+    return this.#credential("unlockPassword", password);
   }
 
   /**
@@ -418,7 +441,61 @@ export class SessionWorker {
    * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
    */
   unlockRecoveryCode(code: Uint8Array): Promise<number> {
-    return this.#unlock("unlockRecoveryCode", code);
+    return this.#credential("unlockRecoveryCode", code);
+  }
+
+  /**
+   * 解錠したセッションを、マスターパスワードで再認証する。
+   *
+   * @param password 正準化前のパスワード (UTF-8)。結果によらず、呼び出しの中でゼロで上書きする。
+   * @returns Wasm の状態コード。認証の失敗は 4、解錠していない場合は 5。
+   *   連続失敗が上限に達すると、4 を返したうえで施錠する (`onExpired` が呼ばれる)。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  reauthPassword(password: Uint8Array): Promise<number> {
+    return this.#credential("reauthPassword", password);
+  }
+
+  /**
+   * 解錠したセッションを、リカバリーコードで再認証する。
+   *
+   * @param code 利用者が入力したコード (UTF-8)。結果によらず、呼び出しの中でゼロで上書きする。
+   * @returns {@link SessionWorker.reauthPassword} と同じ。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  reauthRecoveryCode(code: Uint8Array): Promise<number> {
+    return this.#credential("reauthRecoveryCode", code);
+  }
+
+  /**
+   * マスターパスワードを変える。直前の再認証からの経過が窓の中にある場合だけ実行する。
+   *
+   * 変更はセッションの中の Vault にだけ反映する。保存するバイト列は {@link SessionWorker.seal} で取り出す。
+   *
+   * @param password 新しいパスワード (UTF-8)。結果によらず、呼び出しの中でゼロで上書きする。
+   * @returns Wasm の状態コード。再認証が無いか窓の外の場合、解錠していない場合は 5、
+   *   パスワードが正準化で拒否された場合は 2。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  changePassword(password: Uint8Array): Promise<number> {
+    return this.#credential("changePassword", password);
+  }
+
+  /**
+   * 経過時間を Wasm に通知する。無操作の経過が上限以上になったセッションは、Wasm が施錠する。
+   *
+   * 施錠した場合は、この呼び出しの応答を渡した直後に、同期で `onExpired` が呼ばれる (この呼び出しの `await` が再開するより前になる)。
+   *
+   * @param delta 前回の通知からの経過 (ミリ秒)。
+   * @returns Wasm の状態コード。
+   * @throws {RangeError} `delta` が `u64` の範囲外の場合。要求は送らない。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async elapse(delta: bigint): Promise<number> {
+    this.#assertRunning();
+    assertU64(delta);
+    const reply = await this.#send({ op: "elapse", delta }, []);
+    return reply.status;
   }
 
   /**
@@ -553,11 +630,36 @@ export class SessionWorker {
     }
   }
 
-  async #unlock(op: "unlockPassword" | "unlockRecoveryCode", input: Uint8Array): Promise<number> {
+  async #credential(
+    op:
+      | "unlockPassword"
+      | "unlockRecoveryCode"
+      | "reauthPassword"
+      | "reauthRecoveryCode"
+      | "changePassword",
+    input: Uint8Array,
+  ): Promise<number> {
     // 受け付けない状態では、秘密を複製しない。
     const [secret] = takeSecret(input, () => this.#assertRunning());
     const reply = await this.#send({ op, secret }, [secret]);
+    if (reply.status === SUCCESS && op.startsWith("unlock")) {
+      this.#unlocked = true;
+    }
     return reply.status;
+  }
+
+  /** 期限か連続失敗による施錠を受けて、Worker を停止する。施錠は確認済みとして扱う。 */
+  #expire(): void {
+    if (this.#phase !== "running") {
+      return;
+    }
+    this.#lockResult ??= Promise.resolve();
+    this.#dispose("closed", "closed");
+    try {
+      this.#onExpired?.();
+    } catch {
+      // 通知先の例外で、施錠の処理を妨げない。
+    }
   }
 
   /** 利用者の操作の要求を受け付けない状態の場合は、`closed` か `crashed` を送出する。 */
@@ -602,6 +704,9 @@ export class SessionWorker {
       if (pending !== undefined && "status" in response && typeof response.status === "number") {
         this.#pending.delete(response.id);
         pending.resolve(response);
+        if (response.locked === true && this.#unlocked) {
+          this.#expire();
+        }
         return;
       }
     }

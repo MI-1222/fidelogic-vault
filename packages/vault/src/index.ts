@@ -6,6 +6,8 @@
  */
 export {
   type CreatedVault,
+  type LockReason,
+  type OpenVaultOptions,
   type SealedVault,
   type UpsertEntryOptions,
   VaultClient,

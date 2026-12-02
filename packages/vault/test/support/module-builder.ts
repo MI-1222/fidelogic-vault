@@ -37,6 +37,12 @@ export const SESSION_EXPORTS: ReadonlyArray<{ readonly name: string; readonly ki
     { name: "fidelogic_wasm_vault_seal", kind: "function" },
     { name: "fidelogic_wasm_vault_lock", kind: "function" },
     { name: "fidelogic_wasm_vault_destroy", kind: "function" },
+    { name: "fidelogic_wasm_vault_set_timing", kind: "function" },
+    { name: "fidelogic_wasm_vault_elapse", kind: "function" },
+    { name: "fidelogic_wasm_vault_reauth_password", kind: "function" },
+    { name: "fidelogic_wasm_vault_reauth_recovery_code", kind: "function" },
+    { name: "fidelogic_wasm_vault_change_password", kind: "function" },
+    { name: "fidelogic_wasm_vault_is_unlocked", kind: "function" },
   ];
 
 /** `profile-vault` のインポート。 */

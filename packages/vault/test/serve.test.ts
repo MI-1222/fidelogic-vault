@@ -50,7 +50,12 @@ function request(op: OpName, id: number): SessionRequest {
       return { id, op, vault: bytes(70, 86) };
     case "unlockPassword":
     case "unlockRecoveryCode":
+    case "reauthPassword":
+    case "reauthRecoveryCode":
+    case "changePassword":
       return { id, op, secret: bytes(11, 22, 33) };
+    case "elapse":
+      return { id, op, delta: 1_000n };
     case "getSecretField":
       return { id, op, entryId: bytes(9, 8), field: 3 };
     case "createVault":
@@ -131,6 +136,10 @@ const ALL_OPS = [
   "open",
   "unlockPassword",
   "unlockRecoveryCode",
+  "reauthPassword",
+  "reauthRecoveryCode",
+  "changePassword",
+  "elapse",
   "getSecretField",
   "createVault",
   "listEntries",
@@ -152,6 +161,10 @@ const CELLS: Cell[] = [
   // 開く前の操作は、無効なハンドル 0 でモジュールに判定させる。
   cell("ready", "unlockPassword", [reply(5, 0)], [["unlockPassword", 0]]),
   cell("ready", "unlockRecoveryCode", [reply(5, 0)], [["unlockRecoveryCode", 0]]),
+  cell("ready", "reauthPassword", [reply(5, 0)], [["reauthPassword", 0]]),
+  cell("ready", "reauthRecoveryCode", [reply(5, 0)], [["reauthRecoveryCode", 0]]),
+  cell("ready", "changePassword", [reply(5, 0)], [["changePassword", 0]]),
+  cell("ready", "elapse", [reply(5, 0)], [["elapse"]]),
   cell(
     "ready",
     "getSecretField",
@@ -171,6 +184,10 @@ const CELLS: Cell[] = [
   cell("opened", "open", [reply(5, 5)]),
   cell("opened", "unlockPassword", [reply(5, 0)], [["unlockPassword", FAKE_HANDLE]]),
   cell("opened", "unlockRecoveryCode", [reply(5, 0)], [["unlockRecoveryCode", FAKE_HANDLE]]),
+  cell("opened", "reauthPassword", [reply(5, 0)], [["reauthPassword", FAKE_HANDLE]]),
+  cell("opened", "reauthRecoveryCode", [reply(5, 0)], [["reauthRecoveryCode", FAKE_HANDLE]]),
+  cell("opened", "changePassword", [reply(5, 0)], [["changePassword", FAKE_HANDLE]]),
+  cell("opened", "elapse", [reply(5, 0)], [["elapse"]]),
   cell(
     "opened",
     "getSecretField",

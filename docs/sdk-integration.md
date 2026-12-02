@@ -11,7 +11,7 @@ SDK が消去を扱うのは、Wasm の線形メモリと、SDK が受け渡す 
 | :-- | :-- | :-- |
 | Wasm の取得 | `integrity` (SRI のハッシュ) を必須とし、`fetch` で検証する | 配布物のハッシュを指定する |
 | 秘密の受け渡し | 受け取った秘密の `Uint8Array` を、呼び出しの中でゼロで上書きする。返す秘密は、コールバックの終了時にゼロで上書きする | 入力欄の文字列、表示した平文、複製した値を扱う |
-| セッション | セッションごとに Worker を 1 つ起動し、施錠と破棄の応答を上限の時間まで待って Worker を停止する。成功を確認できなければ `lockNotConfirmed` で失敗する | 使い終えたセッションと、ページを離れるときのセッションを施錠する |
+| セッション | セッションごとに Worker を 1 つ起動し、施錠と破棄の応答を上限の時間まで待って Worker を停止する。成功を確認できなければ `lockNotConfirmed` で失敗する。無操作の期限、タブが隠れたとき、ページを離れるときにも施錠する (「自動施錠と再認証」の節) | 使い終えたセッションを施錠する。自動で施錠されたセッションの後始末 (`onLocked` の通知を受けた画面の切り替え) と、開き直し |
 | 保存 | `seal` に渡された世代がセッションの世代と違えば、`rollbackDetected` で拒否する | Vault を保管し、タブ間で排他し、保管先を読み直した世代を渡す |
 | ページ | なし | XSS への備え (CSP、Trusted Types、SRI、依存の監査) と、COOP / COEP の設定 |
 
@@ -198,6 +198,50 @@ SDK が消去するのは、SDK が受け取る秘密の `Uint8Array` と、コ�
 
 クリップボードへの複写、画面の読み上げ、ブラウザの自動入力などに渡した値も、SDK の消去の対象外である。
 
+## 自動施錠と再認証
+
+解錠したセッションは、次の場合に SDK が自動で施錠する。期限の判定と施錠は Wasm が行い、SDK は経過時間の通知とページの出来事の購読だけを担う。
+
+| 場合 | 動作 |
+| :-- | :-- |
+| 無操作の経過が `idleLimitMs` に達した | Wasm が施錠し、Worker を停止する。DEK と付随データは Wasm の線形メモリから消える |
+| 再認証が `maxReauthFailures` 回続けて失敗した | 同上 |
+| ページを離れる (`pagehide`) | 常に施錠する |
+| タブが隠れた (`visibilitychange`) | `lockOnHidden: true` のときだけ施錠する。既定は施錠しない |
+
+`openVault` の第 2 引数で設定する。省略した項目は既定値になる。設定は、セッションを開く前に検査する。範囲外の値は `RangeError`、型の誤りは `TypeError` になり、Worker は起動しない。
+
+| 項目 | 既定値 | 内容 |
+| :-- | :-- | :-- |
+| `idleLimitMs` | 300000 (5 分) | 無操作の上限 (ミリ秒)。エントリの操作を行うたびに、経過は 0 に戻る |
+| `reauthWindowMs` | 60000 (1 分) | 再認証の有効期間 (ミリ秒)。特権操作 (`changePassword`) は、再認証からこの間だけ行える |
+| `maxReauthFailures` | 5 | 再認証の連続失敗の上限。上限に達すると施錠する |
+| `singleUseReauth` | `false` | `true` なら、1 回の再認証で特権操作を 1 回だけ許す |
+| `lockOnHidden` | `false` | タブが隠れたときに施錠するか |
+| `onLocked` | なし | SDK が自動で施錠したときに、理由 (`"expired"`、`"hidden"`、`"pagehide"`) を受け取る関数。関数が例外を投げても、SDK は無視する |
+
+```ts
+const session = await client.openVault(vaultBytes, {
+  idleLimitMs: 120_000,
+  lockOnHidden: true,
+  onLocked: (reason) => showLockedScreen(reason),
+});
+await session.unlockWithPassword(password);
+
+// 特権操作の前に再認証する。再認証の資格情報が違えば、認証の失敗で拒否する。
+await session.reauthWithPassword(currentPassword);
+await session.changePassword(newPassword);
+```
+
+- 期限などで自動で施錠された後、そのセッションの操作は `SessionWorkerError` (`closed`) で失敗する。Vault は、保管先から読み直して `openVault` し直す。`seal` していない変更 (追加、更新、削除、`changePassword`) は、施錠で失われる。保存の頻度は、`idleLimitMs` に合わせて決める
+- `changePassword` は、マスターパスワードのスロットだけを新しいパスワードで包み直す。DEK は変わらない。結果を保管先へ書くには、これまでどおり `seal` を呼ぶ。保管先の古い Vault は、古いパスワードで開けるままになる
+- 再認証の資格情報は、マスターパスワード (`reauthWithPassword`) かリカバリーコード (`reauthWithRecoveryCode`) である。再認証に失敗する原因は区別されない
+- Wasm が経過を知るのは、SDK が通知したときだけである。通知は 1 秒ごとのため、期限を過ぎてから施錠されるまで、最大で約 1 秒かかる。その間に行った操作は、期限の前の操作として扱われる。ブラウザがタイマーを抑制するバックグラウンドのタブでは、施錠はさらに遅れる。タブが表示に戻ったときは、すぐに通知する
+- 経過時間は、単調時計 (`performance.now()`) と壁時計 (`Date.now()`) の進みのうち、大きいほうを採る。スリープで単調時計が止まる環境でも、壁時計が進めばその分を数える。利用者が時刻を戻しても、単調時計が進めばその分を数える。この SDK は、時計を差し替える手段を提供しない
+- 通知が止まると、期限では施錠されない。ページのスクリプトが止まる場合 (タブの凍結など) は、再開した最初の通知で、溜まった経過をまとめて渡す。凍結中の秘密の保護は、ブラウザに依存する
+- この見張りの処理 (タイマーとページの出来事の購読) は、Rocq の証明と Wasm の逆アセンブル検査の対象外である。期限の判定そのもの (Wasm の側) は、証明のモデルに対応する。範囲は [保証の範囲](assurance-scope.md) にある
+- サンプルは、`pagehide` での施錠を自前でも行う。SDK の自動施錠と重複しても、施錠は 1 回だけ行われる
+
 ## Spectre 系への備え (COOP / COEP)
 
 SDK は `SharedArrayBuffer` を使わないため、オリジンの隔離 (`crossOriginIsolated`) を必要としない。ただし、Spectre 系への備えとして、COOP と COEP の設定を推奨する。
@@ -266,5 +310,7 @@ SDK とサンプルの挙動は `packages/vault/browser-test/` の実ブラウ�
 Node.js での挙動は、`packages/vault/test/` のテスト (Node.js 24) と、CI の Node.js 22.0.0 での確認で確かめている。
 
 - `session-integration.test.ts`、`client-integration.test.ts`: 配布する `worker_threads` の入口と送受信口で、本番ビルドの Wasm を使った一連の操作、故障 (トラップ、応答しない Worker、非同期の例外、処理されない拒否) の扱い
+- `client-integration.test.ts` (無操作の期限の節): 本番ビルドの Wasm で、期限の施錠、無操作の経過のリセット、再認証の窓の境界、連続失敗での施錠、パスワードの変更から保存と開き直しまで、1 回で使い切る再認証
+- `timing.test.ts`: 設定の検査、経過時間の通知 (2 つの時計、失敗した通知の取り戻し、重複の抑止)、ページの出来事 (表示、隠れる、`pagehide`)、Wasm の施錠の通知を受けた Worker の停止。時計とページの出来事は、テストで差し替えた偽の実装で確かめた。実ブラウザでのタイマーの抑制は確かめていない
 - `node.test.ts`: 送受信口が、例外と Worker のスレッドの終了を内容を渡さない故障にすること
 - `package.test.ts`: 組み立てた配布物をパッケージ名で読み込み、`scripts/check-node.mjs` で一連の操作を行う

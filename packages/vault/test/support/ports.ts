@@ -123,8 +123,14 @@ export interface FakeSessionModule extends FakeModule, SessionExports {
   readonly inputs: number[][];
   /** エクスポートが返す状態コード。未指定は 0。 */
   readonly statuses: Map<string, number>;
-  /** 64 ビットの引数 (現在時刻と世代) の記録。 */
+  /** 64 ビットの引数 (現在時刻、世代、経過時間) の記録。 */
   readonly wide: bigint[];
+  /** `set_timing` に渡された設定。順に、無操作の上限、窓、失敗の上限、1 回で使い切るか。 */
+  readonly timings: Array<[bigint, bigint, number, number]>;
+  /** `is_unlocked` に渡されたハンドル。 */
+  readonly lockChecks: number[];
+  /** `is_unlocked` が返す値。未指定は解錠状態。 */
+  unlocked: boolean;
   /** `fidelogic_wasm_abi_version` が返す版。未指定は SDK が想定する版。 */
   abiVersion: number;
 }
@@ -139,6 +145,8 @@ export function createFakeSessionModule(): FakeSessionModule {
   };
   const status = (name: string) => statuses.get(name) ?? 0;
   const wide: bigint[] = [];
+  const timings: Array<[bigint, bigint, number, number]> = [];
+  const lockChecks: number[] = [];
   /** 成功する場合に限り、出力を確保して出力引数へ書く。 */
   const emit = (name: string, out: number, value: Uint8Array) => {
     if (status(name) !== 0) {
@@ -149,12 +157,16 @@ export function createFakeSessionModule(): FakeSessionModule {
     writeHostBuffer(base.memory, out, ptr, value.length);
   };
 
-  return {
+  // `memory.call` は関数を取り出して呼ぶため、`this` に頼らず、このオブジェクトを参照する。
+  const module: FakeSessionModule = {
     ...base,
     calls,
     inputs,
     statuses,
     wide,
+    timings,
+    lockChecks,
+    unlocked: true,
     abiVersion: EXPECTED_ABI_VERSION,
     fidelogic_wasm_abi_version() {
       return this.abiVersion;
@@ -224,5 +236,35 @@ export function createFakeSessionModule(): FakeSessionModule {
       calls.push(["destroy", handle]);
       return status("destroy");
     },
+    fidelogic_wasm_vault_set_timing(idleLimit, reauthWindow, failureLimit, singleUse) {
+      calls.push(["setTiming"]);
+      timings.push([idleLimit, reauthWindow, failureLimit, singleUse]);
+      return status("setTiming");
+    },
+    fidelogic_wasm_vault_elapse(delta) {
+      calls.push(["elapse"]);
+      wide.push(delta);
+      return status("elapse");
+    },
+    fidelogic_wasm_vault_reauth_password(handle, ptr, len) {
+      calls.push(["reauthPassword", handle]);
+      read(ptr, len);
+      return status("reauthPassword");
+    },
+    fidelogic_wasm_vault_reauth_recovery_code(handle, ptr, len) {
+      calls.push(["reauthRecoveryCode", handle]);
+      read(ptr, len);
+      return status("reauthRecoveryCode");
+    },
+    fidelogic_wasm_vault_change_password(handle, ptr, len) {
+      calls.push(["changePassword", handle]);
+      read(ptr, len);
+      return status("changePassword");
+    },
+    fidelogic_wasm_vault_is_unlocked(handle) {
+      lockChecks.push(handle);
+      return module.unlocked ? 1 : 0;
+    },
   };
+  return module;
 }

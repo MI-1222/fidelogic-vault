@@ -9,12 +9,30 @@
  */
 
 /**
+ * 時間に関する設定。時間の単位はミリ秒で、意味は `fidelogic_wasm_vault_set_timing` と同じである。
+ *
+ * - `idleLimit`: 無操作の経過がこの値以上になると施錠する。
+ * - `reauthWindow`: 再認証からの経過がこの値未満の間だけ、特権操作を許可する。
+ * - `failureLimit`: 再認証の連続失敗がこの値に達すると施錠する。
+ * - `singleUse`: 特権操作を許可するたびに、再認証を使い切る。
+ */
+export interface TimingConfig {
+  readonly idleLimit: bigint;
+  readonly reauthWindow: bigint;
+  readonly failureLimit: number;
+  readonly singleUse: boolean;
+}
+
+/**
  * メインスレッドから Worker への要求。`id` は応答との対応に使う。
  *
  * - `init`: モジュールをインスタンス化する。最初に 1 回だけ送る。
  * - `createVault`: マスターパスワードから新しい Vault を作る。セッションを開いた後は受け付けない。
- * - `open`: Vault のバイト列を読み込み、施錠状態のセッションを開く。
+ * - `open`: Vault のバイト列を読み込み、施錠状態のセッションを開く。`timing` がある場合は、開く前に設定する。
  * - `unlockPassword`, `unlockRecoveryCode`: 開いたセッションを解錠する。
+ * - `reauthPassword`, `reauthRecoveryCode`: 解錠したセッションを再認証する。
+ * - `changePassword`: 再認証の後に、マスターパスワードを変える。`secret` は新しいパスワードである。
+ * - `elapse`: 経過時間 (ミリ秒) を通知する。
  * - `listEntries`: 全エントリの要約を取得する。
  * - `getSecretField`: 1 件のエントリの秘密のフィールド 1 つを取得する。
  * - `upsertEntry`: エントリを追加または更新する。`secret` は変更するフィールドの列である。
@@ -22,14 +40,23 @@
  * - `seal`: 世代を 1 つ進めた Vault のバイト列を取得する。
  * - `shutdown`: セッションを施錠して破棄する。
  *
- * `now` と `expectedEpoch` は、符号なし 64 ビット整数の範囲で渡す。
+ * `now`、`expectedEpoch`、`delta` は、符号なし 64 ビット整数の範囲で渡す。
  */
 export type SessionRequest =
   | { readonly id: number; readonly op: "init"; readonly module: WebAssembly.Module }
   | { readonly id: number; readonly op: "createVault"; readonly secret: ArrayBuffer }
-  | { readonly id: number; readonly op: "open"; readonly vault: ArrayBuffer }
+  | {
+      readonly id: number;
+      readonly op: "open";
+      readonly vault: ArrayBuffer;
+      readonly timing?: TimingConfig;
+    }
   | { readonly id: number; readonly op: "unlockPassword"; readonly secret: ArrayBuffer }
   | { readonly id: number; readonly op: "unlockRecoveryCode"; readonly secret: ArrayBuffer }
+  | { readonly id: number; readonly op: "reauthPassword"; readonly secret: ArrayBuffer }
+  | { readonly id: number; readonly op: "reauthRecoveryCode"; readonly secret: ArrayBuffer }
+  | { readonly id: number; readonly op: "changePassword"; readonly secret: ArrayBuffer }
+  | { readonly id: number; readonly op: "elapse"; readonly delta: bigint }
   | { readonly id: number; readonly op: "listEntries" }
   | {
       readonly id: number;
@@ -54,6 +81,8 @@ export type SessionRequest =
  * - `reply`: 要求の結果。`status` は Wasm の状態コードである。`output` は成功した要求の値で、
  *   作成と保存の Vault、一覧、秘密のフィールドの値、追加と更新の対象の識別子のいずれかである。
  *   `recoveryCode` は、作成に成功した場合のリカバリーコードである。
+ *   `locked` は、セッションの操作の後に、セッションが解錠状態でなくなっていた場合に付く。
+ *   無操作の期限と再認証の連続失敗による施錠は、経過の通知と失敗の状態コードには現れないため、この印で知らせる。
  * - `allocationFailed`: Wasm の領域を確保できず、要求を実行しなかった。セッションは使い続けられる。
  * - `fatal`: Worker が使えなくなった。受け取った側は Worker を破棄する。
  */
@@ -64,6 +93,7 @@ export type SessionResponse =
       readonly status: number;
       readonly output?: ArrayBuffer;
       readonly recoveryCode?: ArrayBuffer;
+      readonly locked?: true;
     }
   | { readonly type: "allocationFailed"; readonly id: number }
   | { readonly type: "fatal" };
