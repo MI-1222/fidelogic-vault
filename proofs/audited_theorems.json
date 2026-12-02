@@ -1990,5 +1990,11 @@
     "theorem": "reauth_consecutive_failures_lock",
     "allow_aeneas_axioms": false,
     "description": "再認証の失敗を連続失敗の上限までの回数だけ続けると、ハンドルは施錠状態になる"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableGolden",
+    "theorem": "timed_handle_table_golden_suite_conformance",
+    "allow_aeneas_axioms": false,
+    "description": "時刻つきのハンドル表のベクタの期待する出力と時刻の状態は、モデルと一致する"
   }
 ]
