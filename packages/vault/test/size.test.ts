@@ -14,7 +14,9 @@ import { promisify } from "node:util";
 import { brotliCompressSync, constants } from "node:zlib";
 import { build } from "esbuild";
 import {
+  ADDON_ENTRY_POINTS,
   ENTRY_POINTS,
+  MAX_ADDON_WIRE_BYTES,
   MAX_WIRE_BYTES,
   measureSize,
   NODE_ENTRY_POINTS,
@@ -30,6 +32,7 @@ const BASE_FILES: Readonly<Record<string, string>> = {
   "package.json": JSON.stringify({ name: "fixture", type: "module" }),
   "dist/index.js": "export const main = 1;\n",
   "dist/worker.js": 'self.postMessage("ready");\n',
+  "dist/webauthn.js": "export const addon = 1;\n",
   "dist/node.js":
     'import { Worker } from "node:worker_threads";\nexport const start = () => new Worker(new URL("./node-worker.js", import.meta.url));\n',
   "dist/node-worker.js":
@@ -78,6 +81,8 @@ describe("サイズの計測", () => {
   test("上限は 10 KiB で、入口はメインスレッドと Worker の 2 つである", () => {
     assert.equal(MAX_WIRE_BYTES, 10_240);
     assert.deepEqual(ENTRY_POINTS, ["dist/index.js", "dist/worker.js"]);
+    assert.deepEqual(ADDON_ENTRY_POINTS, ["dist/webauthn.js"]);
+    assert.equal(MAX_ADDON_WIRE_BYTES, 1_024);
     assert.deepEqual(NODE_ENTRY_POINTS, ["dist/node.js", "dist/node-worker.js"]);
   });
 
@@ -256,6 +261,7 @@ describe("サイズの計測", () => {
     const directory = await fixture(context, {
       "dist/index.js": undefined,
       "dist/worker.js": undefined,
+      "dist/webauthn.js": undefined,
       "dist/node.js": undefined,
       "dist/node-worker.js": undefined,
       "src/index.ts": "export const main: number = 1;\n",
@@ -270,6 +276,109 @@ describe("サイズの計測", () => {
     });
 
     await assert.rejects(measureSize(directory), /missing-package/);
+  });
+});
+
+describe("補助の入口", () => {
+  test("補助は入口ごとに測り、コアのサイズの和に含めない", async (context) => {
+    const base = await measureSize(await fixture(context));
+    const directory = await fixture(context, {
+      "dist/webauthn.js": `// ${"c".repeat(500)}\nexport function addon(argumentName) {\n  return argumentName + 1;\n}\n`,
+    });
+
+    const report = await measureSize(directory);
+
+    assert.deepEqual(report.violations, []);
+    assert.equal(report.maxAddonWireBytes, MAX_ADDON_WIRE_BYTES);
+    assert.deepEqual(
+      report.addons.map((addon) => addon.entryPoint),
+      ["dist/webauthn.js"],
+    );
+    assert.equal(report.totalWireBytes, base.totalWireBytes);
+    const built = await build({
+      absWorkingDir: directory,
+      entryPoints: ["dist/webauthn.js"],
+      bundle: true,
+      minify: true,
+      format: "esm",
+      target: "es2022",
+      charset: "utf8",
+      legalComments: "none",
+      write: false,
+    });
+    const code = built.outputFiles[0]?.contents ?? new Uint8Array();
+    assert.equal(report.addons[0]?.minifiedBytes, code.length);
+    assert.equal(
+      report.addons[0]?.wireBytes,
+      brotliCompressSync(code, { params: { [constants.BROTLI_PARAM_QUALITY]: 11 } }).length,
+    );
+  });
+
+  test("補助が上限と等しければ通り、1 バイト超えると失敗する", async (context) => {
+    const directory = await fixture(context);
+    const { addons } = await measureSize(directory);
+    const wireBytes = addons[0]?.wireBytes ?? 0;
+
+    const equal = await measureSize(directory, { maxAddonWireBytes: wireBytes });
+    const over = await measureSize(directory, { maxAddonWireBytes: wireBytes - 1 });
+
+    assert.deepEqual(equal.violations, []);
+    assert.equal(over.maxAddonWireBytes, wireBytes - 1);
+    assert.deepEqual(
+      over.violations.map((violation) => violation.kind),
+      ["sizeExceeded"],
+    );
+    assert.match(over.violations[0]?.message ?? "", /dist\/webauthn\.js/);
+  });
+
+  test("補助が上限を超えても、コアの和の判定には影響しない", async (context) => {
+    const directory = await fixture(context, { "dist/webauthn.js": noise(4_000) });
+
+    const report = await measureSize(directory);
+
+    assert.ok(report.addons.every((addon) => addon.wireBytes > MAX_ADDON_WIRE_BYTES));
+    assert.ok(report.totalWireBytes < MAX_WIRE_BYTES);
+    assert.deepEqual(
+      report.violations.map((violation) => violation.kind),
+      ["sizeExceeded"],
+    );
+  });
+
+  for (const core of ENTRY_POINTS) {
+    test(`コアの入口 ${core} が補助を束ねると失敗する`, async (context) => {
+      const directory = await fixture(context, {
+        [core]: 'export { addon } from "./webauthn.js";\n',
+      });
+
+      const kinds = await violationKinds(directory);
+
+      assert.ok(kinds.includes("addonInCore"), `違反の種類: ${kinds.join(", ")}`);
+    });
+  }
+
+  test("コアと補助が共通のモジュールを読むことは許す", async (context) => {
+    const directory = await fixture(context, {
+      "dist/index.js": 'export { shared } from "./shared.js";\n',
+      "dist/webauthn.js": 'import { shared } from "./shared.js";\nexport const addon = shared;\n',
+      "dist/shared.js": "export const shared = 1;\n",
+    });
+
+    assert.deepEqual((await measureSize(directory)).violations, []);
+  });
+
+  test("補助の入口が無い場合は失敗する", async (context) => {
+    const directory = await fixture(context, { "dist/webauthn.js": undefined });
+
+    await assert.rejects(measureSize(directory), /dist\/webauthn\.js/);
+  });
+
+  test("補助が dist の外のファイルを束ねると失敗する", async (context) => {
+    const directory = await fixture(context, {
+      "dist/webauthn.js": 'export { outside } from "../outside.js";\n',
+      "outside.js": "export const outside = 1;\n",
+    });
+
+    assert.ok((await violationKinds(directory)).includes("externalInput"));
   });
 });
 
@@ -523,6 +632,12 @@ describe("サイズゲートの実行", () => {
       assert.match(result.stdout, new RegExp(`${bundle.entryPoint}.*${bundle.wireBytes} B`));
     }
     assert.match(result.stdout, new RegExp(`合計.*${report.totalWireBytes} B.*10240 B`));
+    for (const addon of report.addons) {
+      assert.match(
+        result.stdout,
+        new RegExp(`補助 ${addon.entryPoint}.*${addon.wireBytes} B.*1024 B`),
+      );
+    }
     assert.match(result.stdout, /成功/);
   });
 
@@ -573,5 +688,23 @@ describe("サイズゲートの実行", () => {
     assert.ok(written.startsWith("前の内容\n"));
     assert.match(written, new RegExp(`dist/worker\\.js.*${report.bundles[1]?.wireBytes} bytes`));
     assert.match(written, new RegExp(`合計.*${report.totalWireBytes} bytes.*PASS`));
+    assert.match(
+      written,
+      new RegExp(`dist/webauthn\\.js.*${report.addons[0]?.wireBytes} bytes.*1024 bytes.*PASS`),
+    );
+  });
+
+  test("補助が上限を超えると終了コード 1 で、結果の表の補助の行は FAIL になる", async (context) => {
+    const directory = await fixture(context, {
+      "dist/webauthn.js": noise(4_000),
+      "summary.md": "",
+    });
+    const summary = join(directory, "summary.md");
+
+    const result = await runCli(directory, summary);
+
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /dist\/webauthn\.js.*超過/);
+    assert.match(await readFile(summary, "utf8"), /dist\/webauthn\.js.*1024 bytes.*FAIL/);
   });
 });

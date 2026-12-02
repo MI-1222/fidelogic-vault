@@ -67,11 +67,12 @@ npm install https://github.com/<owner>/<repo>/releases/download/v<版>/fidelogic
 | :-- | :-- |
 | `index.js` と、ここに挙げていない JS | ページが読み込む SDK のモジュール。型定義 (`.d.ts`) が付く |
 | `worker.js` | セッションの Worker の入口。同じディレクトリのモジュールを読み込むため、単独では動かない |
+| `webauthn.js` | WebAuthn PRF の補助。`index.js` は読み込まない。使う場合だけ `@fidelogic/vault/webauthn` を読み込む。使わずに、アプリが `navigator.credentials` を直接呼んでもよい |
 | `node.js`、`node-port.js`、`node-worker.js` | Node.js 向けの入口と、`worker_threads` の Worker の入口。ブラウザ向けの入口からは読み込まない |
 | `vault.wasm` | `profile-vault` の本番ビルド |
 | `integrity.json` | `vault.wasm` の SHA-256 (16 進) と、SRI の書式の SHA-384 |
 
-パッケージ名では、入口の `@fidelogic/vault` のほかに、`@fidelogic/vault/node`、`@fidelogic/vault/worker.js`、`@fidelogic/vault/vault.wasm`、`@fidelogic/vault/integrity.json` を参照できる。
+パッケージ名では、入口の `@fidelogic/vault` のほかに、`@fidelogic/vault/node`、`@fidelogic/vault/webauthn`、`@fidelogic/vault/worker.js`、`@fidelogic/vault/vault.wasm`、`@fidelogic/vault/integrity.json` を参照できる。
 
 `vault.wasm` は、C ABI の版を `fidelogic_wasm_abi_version` で返す。セッションの Worker は、インスタンス化の直後に SDK が想定する版と照らし、一致しなければ起動の失敗 (`SessionWorkerError` の `startFailed`) にする。このため、`worker.js` と `vault.wasm` は同じ版のパッケージのものを組み合わせる。起動の失敗の原因が版の不一致であることは、コードから分からない。
 

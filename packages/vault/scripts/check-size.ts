@@ -11,12 +11,18 @@ import { fileURLToPath } from "node:url";
 import { measureSize } from "./size.ts";
 
 const packageDir = process.argv[2] ?? fileURLToPath(new URL("..", import.meta.url));
-const { bundles, totalWireBytes, maxWireBytes, violations } = await measureSize(packageDir);
+const { bundles, totalWireBytes, maxWireBytes, addons, maxAddonWireBytes, violations } =
+  await measureSize(packageDir);
 
 for (const { entryPoint, minifiedBytes, wireBytes } of bundles) {
   console.log(`${entryPoint}: minify ${minifiedBytes} B, Brotli ${wireBytes} B`);
 }
 console.log(`合計 (Brotli): ${totalWireBytes} B (上限 ${maxWireBytes} B)`);
+for (const { entryPoint, minifiedBytes, wireBytes } of addons) {
+  console.log(
+    `補助 ${entryPoint}: minify ${minifiedBytes} B, Brotli ${wireBytes} B (上限 ${maxAddonWireBytes} B)`,
+  );
+}
 
 const summary = process.env["GITHUB_STEP_SUMMARY"];
 if (summary) {
@@ -30,6 +36,10 @@ if (summary) {
         `| ${bundle.entryPoint} | ${bundle.minifiedBytes} bytes | ${bundle.wireBytes} bytes | - | - |`,
     ),
     `| **合計** | - | ${totalWireBytes} bytes | <= ${maxWireBytes} bytes | ${violations.length === 0 ? "PASS" : "FAIL"} |`,
+    ...addons.map(
+      (addon) =>
+        `| ${addon.entryPoint} (補助。合計に含めない) | ${addon.minifiedBytes} bytes | ${addon.wireBytes} bytes | <= ${maxAddonWireBytes} bytes | ${addon.wireBytes <= maxAddonWireBytes ? "PASS" : "FAIL"} |`,
+    ),
     "",
     "",
   ];
