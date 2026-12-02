@@ -1834,5 +1834,161 @@
     "theorem": "handle_table_golden_suite_conformance",
     "allow_aeneas_axioms": false,
     "description": "Rust と共有するベクタの期待する出力は、モデルの出力と一致する"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "sat_add_range",
+    "allow_aeneas_axioms": false,
+    "description": "範囲内の経過時間に飽和加算しても、値は減らず、u64 の上限を超えない"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "timed_apply_preserves_inv",
+    "allow_aeneas_axioms": false,
+    "description": "時刻つきの入力の適用は、時刻の不変条件を保存する"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "timed_run_preserves_inv",
+    "allow_aeneas_axioms": false,
+    "description": "不変条件を満たす表から始めれば、任意の入力列の後も時刻の不変条件を満たす"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "timed_new_inv",
+    "allow_aeneas_axioms": false,
+    "description": "新しい時刻つきの表は、時刻の不変条件を満たす"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "timed_apply_simulates_base",
+    "allow_aeneas_axioms": false,
+    "description": "時刻つきの 1 入力が基の表に与える変化は、既存モデルの入力列の適用で模倣できる"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "timed_apply_preserves_table_wf",
+    "allow_aeneas_axioms": false,
+    "description": "時刻つきの入力は、基の表の不変条件を保存する"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "timed_base_rejection_keeps_timings",
+    "allow_aeneas_axioms": false,
+    "description": "拒否された基の入力は、時刻の状態を変えず、解錠の失敗は連続失敗数に数えない"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "timed_non_base_never_unlocks",
+    "allow_aeneas_axioms": false,
+    "description": "経過の通知、全施錠、再認証、特権操作は、ハンドルを解錠状態にしない"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "not_unlocked_rejected",
+    "allow_aeneas_axioms": false,
+    "description": "解錠状態でないハンドルへの参照、特権操作、再認証は、状態の誤りで拒否され、表を変えない"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "elapse_locks_expired",
+    "allow_aeneas_axioms": false,
+    "description": "経過の通知で無操作の経過が上限以上になる解錠状態のハンドルは、施錠状態になる"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "elapse_below_limit_stays_unlocked",
+    "allow_aeneas_axioms": false,
+    "description": "経過の通知で無操作の経過が上限に達しない解錠状態のハンドルは、解錠状態のままである"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "elapse_max_locks_all",
+    "allow_aeneas_axioms": false,
+    "description": "経過時間の最大値の通知は、解錠状態のハンドルをすべて施錠状態にする"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "expired_handle_rejected",
+    "allow_aeneas_axioms": false,
+    "description": "期限に達したハンドルは施錠状態になり、その後の参照、特権操作、再認証は状態の誤りで拒否される"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "lock_all_rejects",
+    "allow_aeneas_axioms": false,
+    "description": "全施錠の後は、どのハンドルも解錠状態でなく、参照、特権操作、再認証は状態の誤りで拒否される"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "privileged_requires_reauth",
+    "allow_aeneas_axioms": false,
+    "description": "特権操作が許可されるのは、解錠状態で再認証からの経過が窓未満の場合に限る"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "privileged_without_reauth_rejected",
+    "allow_aeneas_axioms": false,
+    "description": "再認証が無いか窓以上の特権操作は、状態の誤りで拒否され、表も時刻の状態も変わらない"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "privileged_single_use_consumes",
+    "allow_aeneas_axioms": false,
+    "description": "1 回で使い切る設定では、特権操作の許可の後に再認証が失効し、続く特権操作は拒否される"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "privileged_window_keeps_reauth",
+    "allow_aeneas_axioms": false,
+    "description": "窓で有効期間を決める設定では、特権操作の許可の後も再認証からの経過は変わらない"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "reauth_enables_privileged",
+    "allow_aeneas_axioms": false,
+    "description": "解錠状態のハンドルの再認証が成功すると、続く特権操作は許可される"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "reauth_failure_single_status",
+    "allow_aeneas_axioms": false,
+    "description": "再認証の失敗は、原因によらず状態コード 4 の認証の失敗を返す"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "reauth_failure_indistinguishable",
+    "allow_aeneas_axioms": false,
+    "description": "再認証の失敗は、原因が異なっても、出力と次の表が一致する"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "reauth_success_resets",
+    "allow_aeneas_axioms": false,
+    "description": "再認証の成功は、基の表を変えず、時刻の状態を再認証からの経過 0、無操作の経過 0、連続失敗数 0 にする"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "reauth_failure_below_limit",
+    "allow_aeneas_axioms": false,
+    "description": "連続失敗数が上限に達しない再認証の失敗は、解錠状態を保ち、連続失敗数を 1 増やす"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "reauth_failure_at_limit_locks",
+    "allow_aeneas_axioms": false,
+    "description": "連続失敗数が上限に達する再認証の失敗は、ハンドルを施錠状態にする"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "elapse_expires_reauth",
+    "allow_aeneas_axioms": false,
+    "description": "再認証の後に経過の通知で窓を過ぎると、特権操作は状態の誤りで拒否される"
+  },
+  {
+    "module": "Fidelogic.Theories.TimedHandleTableFsm",
+    "theorem": "reauth_consecutive_failures_lock",
+    "allow_aeneas_axioms": false,
+    "description": "再認証の失敗を連続失敗の上限までの回数だけ続けると、ハンドルは施錠状態になる"
   }
 ]
