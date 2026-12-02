@@ -123,7 +123,7 @@ CI は、固定した版のツール (`rust-toolchain.toml`、`scripts/ci/instal
 
 `profile-lite` の検査用ビルドでは、上の 2 つを調べる。
 
-本番ビルドでは、`vault_unlock_password` と `vault_unlock_recovery_code` の照合の処理を同じ形で調べる。加えて、AEAD の復号 (Poly1305 の定数を持つ関数を直接呼ぶ関数) が、バリアを通すスライスの比較を直接呼ぶことを確かめる。`vault_decrypt` が本番に無いため、タグの照合の位置は、この呼び出しの関係で特定する。浮動小数点の確認は、本番の全エクスポートに掛ける。`profile-lite` の本番は、`status` と `header_parse` だけを調べる。インポート `env.fidelogic_host_random` は本体が無いが、`check_wasm_exports.sh` の許可リストにあるため、呼び出し先として許す。
+本番ビルドでは、`vault_unlock_password` と `vault_unlock_recovery_code` の照合の処理を同じ形で調べる。加えて、AEAD の復号 (Poly1305 の定数を持つ関数を直接呼ぶ関数) が、バリアを通すスライスの比較を直接呼ぶことを確かめる。`vault_decrypt` が本番に無いため、タグの照合の位置は、この呼び出しの関係で特定する。浮動小数点の確認は、本番の全エクスポートに掛ける。`profile-lite` の本番は、`status`、`header_parse`、`abi_version` の全エクスポートを調べる。インポート `env.fidelogic_host_random` は本体が無いが、`check_wasm_exports.sh` の許可リストにあるため、呼び出し先として許す。
 
 照合の処理は、分岐の命令の数と形で判定する。
 

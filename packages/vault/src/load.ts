@@ -81,6 +81,7 @@ function assertIntegrity(integrity: unknown): asserts integrity is string {
  */
 const REQUIRED_EXPORTS: Record<keyof SessionExports, WebAssembly.ImportExportKind> = {
   memory: "memory",
+  fidelogic_wasm_abi_version: "function",
   fidelogic_wasm_alloc: "function",
   fidelogic_wasm_dealloc: "function",
   fidelogic_wasm_vault_create: "function",

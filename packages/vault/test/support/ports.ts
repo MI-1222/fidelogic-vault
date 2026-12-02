@@ -1,5 +1,5 @@
 import type { EndpointListener, MessageEndpoint, WorkerPort } from "../../src/protocol.ts";
-import type { SessionExports } from "../../src/serve.ts";
+import { EXPECTED_ABI_VERSION, type SessionExports } from "../../src/serve.ts";
 import { createFakeModule, type FakeModule, writeHostBuffer } from "./fake.ts";
 
 /** 送信した要求。受信側に届く複製である。 */
@@ -125,6 +125,8 @@ export interface FakeSessionModule extends FakeModule, SessionExports {
   readonly statuses: Map<string, number>;
   /** 64 ビットの引数 (現在時刻と世代) の記録。 */
   readonly wide: bigint[];
+  /** `fidelogic_wasm_abi_version` が返す版。未指定は SDK が想定する版。 */
+  abiVersion: number;
 }
 
 export function createFakeSessionModule(): FakeSessionModule {
@@ -153,6 +155,10 @@ export function createFakeSessionModule(): FakeSessionModule {
     inputs,
     statuses,
     wide,
+    abiVersion: EXPECTED_ABI_VERSION,
+    fidelogic_wasm_abi_version() {
+      return this.abiVersion;
+    },
     fidelogic_wasm_vault_create(ptr, len, vaultOut, codeOut) {
       calls.push(["create"]);
       read(ptr, len);

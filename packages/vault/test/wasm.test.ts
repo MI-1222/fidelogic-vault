@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { LinearMemory, LinearMemoryError, type Region, viewOf } from "../src/memory.ts";
 import { createHostRandom, type RandomSource } from "../src/random.ts";
+import { EXPECTED_ABI_VERSION } from "../src/serve.ts";
 import { instantiateVault, type VaultExports } from "./support/wasm.ts";
 
 const SUCCESS = 0;
@@ -67,6 +68,12 @@ function openAndUnlock(memory: LinearMemory<VaultExports>, bytes: Uint8Array): n
 }
 
 describe("本番ビルドの Wasm との受け渡し", () => {
+  test("C ABI の版が SDK の想定と一致", async () => {
+    const { exports } = await load();
+
+    assert.equal(exports.fidelogic_wasm_abi_version(), EXPECTED_ABI_VERSION);
+  });
+
   test("線形メモリの拡張をまたぐ読み書きに成功", async () => {
     const { exports, memory } = await load();
     const canary = crypto.getRandomValues(new Uint8Array(32));

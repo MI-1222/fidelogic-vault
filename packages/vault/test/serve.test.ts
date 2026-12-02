@@ -264,6 +264,39 @@ describe("serveSession の受け渡し", () => {
     });
   }
 
+  for (const [label, version] of [
+    ["古い版", 0],
+    ["新しい版", 2],
+    ["数値でない版", Number.NaN],
+  ] as const) {
+    test(`C ABI の${label}のモジュールは、内容を含まない fatal になり、以後の要求を実行しない`, async () => {
+      const module = createFakeSessionModule();
+      module.abiVersion = version;
+      const fixture = serve(module);
+      fixture.endpoint.deliver(request("init", 1));
+      fixture.complete();
+      await settle();
+
+      fixture.endpoint.deliver(request("open", 2));
+
+      assert.deepEqual(fixture.endpoint.posted, [FATAL]);
+      assert.deepEqual(module.calls, []);
+    });
+  }
+
+  test("C ABI の版の照会が例外を投げた場合は、fatal になる", async () => {
+    const module = createFakeSessionModule();
+    module.fidelogic_wasm_abi_version = () => {
+      throw new Error("canary-abi");
+    };
+    const fixture = serve(module);
+    fixture.endpoint.deliver(request("init", 1));
+    fixture.complete();
+    await settle();
+
+    assert.deepEqual(fixture.endpoint.posted, [FATAL]);
+  });
+
   test("初期化中に故障した場合は、完了の後も応答しない", async () => {
     const fixture = await enter("initializing");
     fixture.endpoint.fail();

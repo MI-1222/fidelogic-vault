@@ -413,6 +413,29 @@ pub extern "C" fn fidelogic_wasm_status() -> u32 {
     }
 }
 
+/// C ABI の版。
+///
+/// 版は、ホストが依存する境界 (エクスポートの名前、引数と戻り値の並びと意味、状態コード) の互換性を表す。
+/// `profile-lite` は `profile-vault` のエクスポートの部分集合で、両プロファイルが同じ版を返す。
+/// 互換を保つ関数の追加では、版を変えない。
+/// 既存のエクスポートの引数や戻り値の意味を変えるなど、互換を壊す変更をするときだけ、1 ずつ増やす。
+/// ホスト側は、想定する版との完全一致だけを受け入れる。
+const ABI_VERSION: u32 = 1;
+
+/// C ABI の版を取得する。
+///
+/// ホスト環境がモジュールをインスタンス化した直後に、想定する版と照合するために用いる。
+/// 版は単調に増える整数で、SemVer のクレートの版やファイル形式の版とは独立している。
+/// 秘密を扱わず、状態も持たない。
+///
+/// # Returns
+///
+/// C ABI の版。
+#[unsafe(no_mangle)]
+pub extern "C" fn fidelogic_wasm_abi_version() -> u32 {
+    ABI_VERSION
+}
+
 #[cfg(any(test, feature = "ci-inspection"))]
 /// Dead Store Elimination (DSE) 抑止検証用の外部 C ABI エクスポート関数。
 ///
@@ -2055,6 +2078,11 @@ mod tests {
         assert_eq!(fidelogic_wasm_status(), 1);
         #[cfg(all(not(feature = "profile-lite"), not(feature = "profile-vault")))]
         assert_eq!(fidelogic_wasm_status(), 0);
+    }
+
+    #[test]
+    fn test_wasm_abi_version() {
+        assert_eq!(fidelogic_wasm_abi_version(), 1, "C ABI の版の取得に成功。");
     }
 
     #[test]

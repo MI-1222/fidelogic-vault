@@ -20,6 +20,7 @@ import { createHostRandom } from "./random.ts";
 
 /** セッションの処理で呼び出す、`profile-vault` のエクスポート。 */
 export interface SessionExports extends AllocatorExports {
+  fidelogic_wasm_abi_version(): number;
   fidelogic_wasm_vault_create(
     passwordPtr: number,
     passwordLen: number,
@@ -58,6 +59,8 @@ export type Instantiate = (
   imports: WebAssembly.Imports,
 ) => Promise<{ readonly exports: object }>;
 
+/** この SDK が想定する、C ABI の版。`fidelogic_wasm_abi_version` の戻り値と一致しなければ使わない。 */
+export const EXPECTED_ABI_VERSION = 1;
 const SUCCESS = 0;
 const INVALID_STATE = 5;
 /** どのセッションも指さないハンドル。モジュールは `InvalidState` で拒否する。 */
@@ -171,7 +174,10 @@ class Session {
         return;
       }
       const exports = instance.exports as SessionExports;
-      if (!(exports.memory instanceof WebAssembly.Memory)) {
+      if (
+        !(exports.memory instanceof WebAssembly.Memory) ||
+        exports.fidelogic_wasm_abi_version() !== EXPECTED_ABI_VERSION
+      ) {
         this.fail();
         return;
       }
