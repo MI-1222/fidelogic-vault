@@ -192,7 +192,7 @@ SDK が消去するのは、SDK が受け取る秘密の `Uint8Array` と、コ�
 - 入力欄の値は SDK を呼ぶ直前に `TextEncoder` で `Uint8Array` にし、入力欄を空にする。SDK に渡す前に失敗した場合も、配列をゼロで上書きする
 - 秘密のフィールドは `withSecretField` で取り出し、コールバックの外へ配列を持ち出さない。持ち出す場合は、複製した値をアプリが管理する
 - 表示は `textContent` で行い、HTML として解釈させない
-- 施錠するときに、表示した平文と、送信していない入力を DOM から取り除く
+- 施錠するときに、表示した平文と、送信していない入力を DOM から取り除く。SDK が自動で施錠した場合 (`onLocked` の通知) も同じである。SDK は DOM を扱わないため、通知を受けたアプリが取り除く
 - ページを離れるとき (`pagehide`) もセッションを施錠する
 - 作成で示されたリカバリーコードは、利用者が控えたことを確かめるまで Vault を保管せず、確かめた後に DOM から取り除く。`createVault` は、コールバックの決着を待ってから Vault を返す
 
@@ -242,6 +242,7 @@ await session.changePassword(newPassword);
 - 実ブラウザでの確認は、Playwright の `clock` で時計を進めて行った。バックグラウンドのタブでブラウザがタイマーを抑制する挙動と、実際のスリープは再現していない。どちらも、タブが表示に戻ったときの通知か、壁時計の進みで取り戻す設計で、その挙動は Node.js のテスト (偽の時計) で確かめた。実ブラウザでは確かめていない
 - この見張りの処理 (タイマーとページの出来事の購読) は、Rocq の証明と Wasm の逆アセンブル検査の対象外である。期限の判定そのもの (Wasm の側) は、証明のモデルに対応する。範囲は [保証の範囲](assurance-scope.md) にある
 - サンプルは、`pagehide` での施錠を自前でも行う。SDK の自動施錠と重複しても、施錠は 1 回だけ行われる
+- サンプルは `onLocked` を購読し、自動で施錠された場合に、ユーザーの施錠と同じ後始末 (施錠の画面、DOM の消去、ロックの解放) を行う。状態の表示には、理由と、保存していない変更が失われたことを出す。期限などの設定の画面は持たず、既定 (無操作 5 分) のままである
 
 ## Spectre 系への備え (COOP / COEP)
 
@@ -273,7 +274,7 @@ SDK は Vault を保管しない。保管先、タブ間の排他、世代の照
 2. ロックを保持したまま、保管先から Vault を読み込み、`openVault` でセッションを開く。ロックは施錠するまで保持する
 3. 保存では保管先を読み直し、`readVaultMetadata` で求めた世代を `seal` に渡す
 4. `seal` が返した Vault で、保管先を置き換える。置き換えでは、保管先の世代が手順 3 で読んだ世代のままであることを確かめる
-5. 施錠するときは実行中の保存の決着を待ってから `lock` を呼び、その後にロックを解放する
+5. 施錠するときは実行中の保存の決着を待ってから `lock` を呼び、その後にロックを解放する。SDK が自動で施錠した場合 (期限、連続失敗、`pagehide`、`lockOnHidden`) も、`onLocked` の通知を受けて同じ手順を行う。SDK は Worker を止めるだけで、ロックを解放しない。解放しないと、画面が解錠状態のまま残り、別のタブも同じ Vault を開けない。止まったセッションの `lock` は、SDK が行った施錠と同じ結果になる。期限と連続失敗では確認済みとして成功し、タブが隠れた場合と `pagehide` では、成功を確認できなければ `lockNotConfirmed` で失敗する
 
 - 開いた時点の世代を `seal` に渡すと、セッションの世代と常に一致するため、保管先の変化を検知できない
 - 同じセッションの保存は 1 つずつ行う。続けて呼ぶと、2 回目の読み直しが 1 回目の書き込みの前になり、`rollbackDetected` で失敗する
@@ -294,7 +295,7 @@ SDK は Vault を保管しない。保管先、タブ間の排他、世代の照
 | `sample/serve.ts` | 組み立てと配信。CSP、COOP / COEP のヘッダー、`vault.wasm` の SRI のハッシュの埋め込み |
 | `sample/app/worker-policy.ts` | Trusted Types のポリシーを通した Worker の生成 |
 | `sample/app/vault-lock.ts` | Web Locks API のロック |
-| `sample/app/vault-service.ts` | 作成、開く、保存、施錠の手順 |
+| `sample/app/vault-service.ts` | 作成、開く、保存、施錠の手順。自動施錠の通知を受ける関数の受け渡し |
 | `sample/app/indexeddb-store.ts`、`sample/app/opfs-store.ts` | 保管先 |
 | `sample/app/main.ts` | 画面と、平文の扱い |
 
@@ -303,7 +304,7 @@ SDK は Vault を保管しない。保管先、タブ間の排他、世代の照
 SDK とサンプルの挙動は `packages/vault/browser-test/` の実ブラウザのテスト (Chromium 159、Firefox 159、WebKit 27.2) で確かめている。COOP、COEP、CORP の各ヘッダーの働きの説明は各仕様によるもので、テストで確かめたのは、サンプルで `crossOriginIsolated` が `true` になることである。サンプルのテストは `src/` を束ねて配信し、ほかのテストは配布物と同じ工程で組み立てた `dist/` を配信する。
 
 - `policy.test.ts`: CSP に `'wasm-unsafe-eval'` が無い場合の失敗、Worker の CSP の違い、Trusted Types の強制で既定の Worker の生成が失敗すること
-- `sample.test.ts`: 上の CSP、Trusted Types の強制、COOP / COEP の下でのサンプルの操作、`crossOriginIsolated`、タブ間の排他、`rollbackDetected`、書き込みの失敗からの保存し直し
+- `sample.test.ts`: 上の CSP、Trusted Types の強制、COOP / COEP の下でのサンプルの操作、`crossOriginIsolated`、タブ間の排他、`rollbackDetected`、書き込みの失敗からの保存し直し、無操作の期限での自動施錠 (施錠の画面、平文と入力の消去、ロックの解放、開き直し。時計は Playwright の `clock` で進める)
 - `sample-store.test.ts`: 保管先の世代の照合、OPFS の途中で切れたファイルの読み飛ばし、ロックの取得と解放、保存の手順
 - `timing.test.ts`: 無操作の期限での施錠と Worker の停止、壁時計だけが進む場合 (スリープを模す) の施錠、再認証の前と有効期間の後のパスワードの変更の拒否、再認証の後の変更から保存、開き直し、新しいパスワードでの解錠、連続失敗での施錠、`lockOnHidden` と `pagehide`。時計は Playwright の `clock` で進める。ページの出来事は、`visibilityState` の差し替えと、`visibilitychange`、`pagehide` の発火で起こす (タブの切り替えそのものではない)
 

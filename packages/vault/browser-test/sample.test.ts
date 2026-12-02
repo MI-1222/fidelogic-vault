@@ -244,6 +244,77 @@ describeSampleEachEngine("サンプル SPA", (environment, engine) => {
     assert.deepEqual(await second.problems(), []);
   });
 
+  test("無操作の期限で自動施錠すると、施錠の画面に戻り、平文と入力を取り除き、ロックを解放して、開き直しに成功", async (context) => {
+    const browserContext = await environment.persistentContext(context);
+    const first = await openSample(browserContext, environment.origin);
+    assert.equal((await first.create(PASSWORD)).status.code, OK);
+    // SDK が時計を読むのは解錠の時である。解錠より前に、時計を差し替える。
+    await first.page.clock.install();
+    assert.equal((await first.unlock(PASSWORD)).code, OK);
+    assert.equal((await first.addEntry({ title: "Saved" })).code, OK);
+    assert.equal((await first.save()).code, OK);
+    assert.equal(
+      (await first.addEntry({ title: "Unsaved", password: "revealed-secret" })).code,
+      OK,
+    );
+    const revealed = await first.step(() =>
+      first.page.click("#entries li button:has-text('パスワードを表示')"),
+    );
+    assert.equal(revealed.code, OK);
+    assert.equal(await first.page.textContent("#entries .password"), "revealed-secret");
+    // 送信していない入力。
+    await first.page.fill("#entry-title", "unsent-title");
+    await first.page.fill("#entry-password", "unsent-secret");
+
+    // 期限の前は、別のタブが開けない (ロックを保持している)。
+    const second = await openSample(browserContext, environment.origin);
+    assert.equal((await second.unlock(PASSWORD)).code, "busy");
+
+    // 期限の手前までの経過では、施錠しない。
+    await first.page.clock.fastForward(200_000);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(await first.page.isVisible("#unlocked-view"), true);
+    assert.equal(await first.page.getAttribute("#status", "data-code"), "");
+
+    // 既定の期限 (5 分) を越える。
+    await first.page.clock.fastForward(360_000);
+
+    await first.page.waitForSelector("#locked-view", { state: "visible" });
+    await first.page.waitForFunction(
+      () => document.getElementById("status")?.dataset["code"] === "autoLocked:expired",
+    );
+    const message = (await first.page.textContent("#status")) ?? "";
+    assert.match(message, /自動で施錠/u);
+    assert.match(message, /保存していない変更は失われました/u);
+    assert.equal(await first.page.isVisible("#unlocked-view"), false);
+    assert.deepEqual(await first.titles(), []);
+    const remaining = await first.page.evaluate(() => ({
+      text: document.body.textContent ?? "",
+      values: [...document.querySelectorAll("input")].map((input) => input.value),
+    }));
+    assert.equal(remaining.text.includes("revealed-secret"), false);
+    assert.equal(remaining.text.includes("Unsaved"), false);
+    assert.deepEqual(
+      remaining.values.filter((value) => value !== ""),
+      [],
+    );
+    await waitUntil(() => first.page.workers().length === 0, "Worker の停止の確認に失敗。");
+
+    // 状態の表示は、ロックの解放を終えてから出る。繰り返さずに、1 回で解錠できる。
+    const unlocked = await second.unlock(PASSWORD);
+    assert.equal(unlocked.code, OK, unlocked.message);
+    // 保存した内容は残り、保存していない追加は失われる。
+    assert.deepEqual(await second.titles(), ["Saved"]);
+    assert.equal((await second.lock()).code, OK);
+
+    // 自動施錠したページも、同じページで開き直せる。
+    const reopened = await first.unlock(PASSWORD);
+    assert.equal(reopened.code, OK, reopened.message);
+    assert.deepEqual(await first.titles(), ["Saved"]);
+    assert.deepEqual(await first.problems(), []);
+    assert.deepEqual(await second.problems(), []);
+  });
+
   test("Wasm の取得に失敗すると、SDK のメッセージを表示し、以後の操作も同じ失敗で失敗", async (context) => {
     const browserContext = await environment.ephemeralContext(context);
     await browserContext.route("**/vault.wasm", (route) => route.abort());

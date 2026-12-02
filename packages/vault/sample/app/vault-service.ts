@@ -25,6 +25,7 @@
  * - 照合するのは世代だけである。同じ世代の別の内容 (別の Vault、分岐したバックアップ) は区別できず、上書きする。
  */
 import {
+  type LockReason,
   readVaultMetadata,
   type VaultClient,
   type VaultMetadata,
@@ -116,16 +117,37 @@ export class OpenedVault {
    *
    * 失敗した場合は、ロックを解放してから失敗する。
    *
+   * SDK が自動で施錠した場合 (無操作の期限、連続失敗、タブが隠れた、ページの離脱) は、`onLocked` を呼ぶ。
+   * SDK は Worker を止めるだけで、ロックは解放しない。`onLocked` で {@link OpenedVault.close} を呼び、
+   * ロックを解放する。`close` の `lock` は、SDK が行った施錠と同じ結果になる。
+   * 期限と連続失敗では確認済みとして成功し、タブが隠れた場合とページの離脱では、成功を確認できなければ失敗する。
+   *
+   * @param onLocked 自動で施錠されたときに、理由とこの `OpenedVault` を渡して呼ぶ関数。
+   *   `OpenedVault.close` を呼んだ後は、呼ばれない場合がある。例外は SDK が無視する。
    * @throws {SampleError} `busy`、`notFound`、`corrupted`、`unavailable`。SDK の失敗はそのまま伝える。
    */
-  static async open(client: VaultClient, target: VaultTarget): Promise<OpenedVault> {
+  static async open(
+    client: VaultClient,
+    target: VaultTarget,
+    onLocked: (reason: LockReason, vault: OpenedVault) => void,
+  ): Promise<OpenedVault> {
     const lock = await acquire(target.lockName);
     try {
       const stored = await target.store.read();
       if (stored === undefined) {
         throw new SampleError("notFound");
       }
-      return new OpenedVault(await client.openVault(stored), target.store, lock);
+      // 通知は解錠の後にしか起きないため、`opened` は必ず代入済みである。
+      let opened: OpenedVault | undefined;
+      const session = await client.openVault(stored, {
+        onLocked: (reason) => {
+          if (opened !== undefined) {
+            onLocked(reason, opened);
+          }
+        },
+      });
+      opened = new OpenedVault(session, target.store, lock);
+      return opened;
     } catch (error) {
       await lock.release();
       throw error;
