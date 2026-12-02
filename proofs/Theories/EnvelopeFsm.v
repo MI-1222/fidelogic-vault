@@ -487,7 +487,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    DEKライフサイクルにおける合法的かつ安全な状態遷移を規定する帰納的関係述語。
+    DEKライフサイクルにおける合法的な状態遷移を規定する帰納的関係述語。
     スロット構成 (KekSlots) を環境パラメータとし、
     始点状態、入力イベント、終点状態の組が正当な遷移である条件を定義する。 *)
 Inductive step (slots : KekSlots) : VaultState -> VaultEvent -> VaultState -> Prop :=
@@ -790,7 +790,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    メモリ内平文DEKバッファが None であるならば、いかなる状態であっても常に SafeState を満たすことを示す補題。 *)
+    モデルの DEK の欄 (vms_dek) が None であるならば、いかなる状態であっても常に SafeState を満たすことを示す補題。 *)
 Lemma safe_state_intro_none : forall (m : VaultMachineState),
   m.(vms_dek) = None ->
   SafeState m.
@@ -1012,7 +1012,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    スロット多重化健全性定理 (Slot Multiplexing Completeness Theorem)。
+    スロット多重化健全性定理 (Slot Multiplexing Soundness Theorem)。主張は、Unlocked への到達可能性である。
     3つのKEKスロット (Argon2id, WebAuthn PRF, リカバリーコード) のうちいずれか1つが健全 (slot_valid) であれば、
     モデルの制御状態は、遷移列 (steps) により Locked 状態から Unlocked 状態へ到達できる。
     実行時マシン (machine_steps) と DEK は扱わない。 *)
@@ -1300,7 +1300,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    任意の安全な施錠状態から出発する一般化DEK平文非露出定理。 *)
+    任意の安全な施錠状態から出発し、有効な認証イベントを含まないトレースについて成り立つ、一般化DEK平文非露出定理。 *)
 Theorem locked_no_auth_dek_confidentiality_gen : forall (slots : KekSlots) (trace : list VaultEvent) (m_init m : VaultMachineState),
   SafeState m_init ->
   m_init.(vms_state) = Locked ->
@@ -1455,7 +1455,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    任意の安全なゼロ消去状態から出発する一般化DEK平文非露出定理。 *)
+    任意の安全なゼロ消去状態から出発し、有効な認証イベントを含まないトレースについて成り立つ、一般化DEK平文非露出定理。 *)
 Theorem zeroized_no_auth_dek_confidentiality_gen : forall (slots : KekSlots) (trace : list VaultEvent) (m_init m : VaultMachineState),
   SafeState m_init ->
   m_init.(vms_state) = Zeroized ->

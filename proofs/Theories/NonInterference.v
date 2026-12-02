@@ -480,7 +480,7 @@ Qed.
 (** [MODEL]
     公開Vaultヘッダーの純粋メタデータ構造体 (LowHeader)。
     マジックバイト、バージョン番号、暗号スイート識別子を整数型 Z で表現し、
-    外部公理への依存を排除して完全な純粋直観主義モデルを担保する。 *)
+    外部公理に依存しないモデルにする。 *)
 Record LowHeader : Type := mkLowHeader {
   hdr_magic : Z;
   hdr_version : Z;
@@ -1087,7 +1087,8 @@ Definition eval_auth (inp : VaultSecurityInput) : LowObservation :=
       モデルの既定バケットサイズ (default_bucket_size) にパディングした長さを出力する (エラーなし: None)。
     - 施錠・認証中状態 (Locked / Unlocking): 平文の長さを使わず、施錠時拒絶エラー (Some Tlv_VaultError_InvalidFormat)、
       およびダミー長 (dummy_len) を出力する。
-    - 廃棄状態 (Zeroized): ゼロ消去・無効マジックエラー (Some Tlv_VaultError_InvalidMagic) およびダミー長 (dummy_len) を出力する。 *)
+    - 廃棄状態 (Zeroized): ゼロ消去・無効マジックエラー (Some Tlv_VaultError_InvalidMagic) およびダミー長 (dummy_len) を出力する。
+    この 2 つのエラーは、モデルの中で状態ごとの拒否を区別するためのラベルである。Rust のエラー型 (VaultError::InvalidState など) とは対応しない。 *)
 Definition eval_entry_lookup (inp : VaultSecurityInput) (dummy_len : nat) : LowObservation :=
   match input_fsm inp with
   | Unlocked =>
@@ -1131,7 +1132,8 @@ Definition eval_vault_query (inp : VaultSecurityInput) : LowObservation :=
 (** [MODEL]
     統合セキュリティ状態遷移関数 (vault_security_step)。
     状態 s と公開入力 req を受け取り、FSM実行時状態 (state_fsm) のコントロール状態
-    (vms_state) を入力セキュリティモデルに反映させて防護的評価を経て次状態を生成する。 *)
+    (vms_state) を入力セキュリティモデルに反映させて防護的評価を行い、低位観測値だけを再計算した状態を返す。
+    FSM の状態と高位の秘密は変えない (FSM の遷移はこのモデルに無い)。 *)
 Definition vault_security_step (s : VaultSecurityState) (req : LowPublic) : VaultSecurityState :=
   mkVaultSecurityState
     (state_fsm s)
@@ -1309,7 +1311,9 @@ Qed.
 (** [SPEC]
     1ステップ状態遷移非干渉性主定理 (vault_step_non_interference):
     低位等価かつFSMコントロール状態が一致し、パディング後の長さが一致する任意の2つの状態 s1, s2 に対し、
-    同一の公開リクエスト req を与えて遷移させた後の状態も低位等価 (s1' ≈_L s2') を維持する。 *)
+    同一の公開リクエスト req で評価した後の状態も低位等価 (s1' ≈_L s2') である。
+    vault_security_step は FSM の状態と高位の秘密を変えず、観測値だけを再計算するモデルである。
+    仮定の low_equiv は、結論の証明に使わない。 *)
 Theorem vault_step_non_interference : forall (s1 s2 : VaultSecurityState) (req : LowPublic),
   low_equiv s1 s2 ->
   vms_state (state_fsm s1) = vms_state (state_fsm s2) ->
@@ -1337,7 +1341,8 @@ Qed.
 (** [SPEC]
     ユーザー存在の観測値の不変系 (no_user_enumeration_oracle):
     低位公開入力およびFSM状態が等しく、パディング後の長さが一致する場合、
-    観測されるエラー型とレスポンス長はユーザー存在フラグやマスター鍵の真偽に依存しない。前提を満たさない場合は、長さで区別できる。 *)
+    観測されるエラー型とレスポンス長はユーザー存在フラグやマスター鍵の真偽に依存しない。
+    前提を満たさない場合について、この定理は何も示さない (長さで区別できるとも示していない)。 *)
 Corollary no_user_enumeration_oracle : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   pad_to_bucket default_bucket_size
@@ -1359,7 +1364,7 @@ Qed.
 (** [SPEC]
     エントリ有無の観測値の不変系 (no_entry_existence_oracle):
     低位公開入力およびFSM状態が等しく、パディング後の長さが一致する場合、観測されるエラー型とレスポンス長はエントリ存在フラグの真偽に依存しない。
-    前提を満たさない場合は、長さで区別できる。 *)
+    前提を満たさない場合について、この定理は何も示さない (長さで区別できるとも示していない)。 *)
 Corollary no_entry_existence_oracle : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   pad_to_bucket default_bucket_size
@@ -1458,7 +1463,8 @@ Qed.
     FSMのコントロール状態が Locked である場合、高位平文の内容や長さ、
     エントリ存在フラグが任意に異なっていても (パディング長一致条件すら不要)、
     低位公開入力が一致する限り、評価後の低位観測値は完全に同値となる。
-    これは、モデルの評価関数がこの状態では秘密を読まないことの確認である。 *)
+    これは、モデルの eval_query がこの状態では秘密を読まないことの確認である。
+    認証側の eval_auth は Locked でも秘密 (ユーザー存在フラグとマスター鍵の長さ) を読むため、この定理の対象ではない。 *)
 Theorem locked_query_non_interference : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   input_fsm inp1 = Locked ->
@@ -1479,7 +1485,7 @@ Qed.
     FSMのコントロール状態が Zeroized である場合、高位平文の内容や長さ、
     エントリ存在フラグが任意に異なっていても、低位公開入力が一致する限り、
     評価後の低位観測値は完全に同値となる。
-    これは、モデルの評価関数がこの状態では秘密を読まないことの確認である。 *)
+    これは、モデルの eval_query がこの状態では秘密を読まないことの確認である。 *)
 Theorem zeroized_query_non_interference : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   input_fsm inp1 = Zeroized ->

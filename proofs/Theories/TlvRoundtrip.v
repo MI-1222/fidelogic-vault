@@ -82,7 +82,7 @@ Axiom core_ops_range_RangeFromUsize_Insts_CoreSliceIndexSliceIndexSliceSlice_get
 
 (** [SPEC]
     配列をスライス化したバイト列において、配列長と一致する末尾レンジ (n..) の参照は空スライスを返す。
-    配列長の一致補題 (array_to_slice_len) と、上の公理 (RangeFrom::get の仕様) から導出する補題である。 *)
+    公理 array_to_slice_len (Primitives.v。本プロジェクトが加えた) と、上の公理 (RangeFrom::get の仕様) から導出する補題である。 *)
 Lemma array_to_slice_range_from_end :
   forall {T : Type} {n : usize} (a : array T n) (r : core_ops_range_RangeFrom_t usize),
     core_ops_range_RangeFrom_start r = n ->
@@ -394,7 +394,7 @@ Qed.
 
 (** [SPEC]
     補題 2: 既知タグエントリに対する最小ラウンドトリップ補題。
-    既知エントリペイロード ep をシリアライズしたバイト列 bytes に対し、
+    既知エントリペイロード ep のシリアライズ関係を満たすバイト列 bytes に対し、
     tlv_deserialize_record を実行すると、元のエントリレコードと空の残余スライスが
     完全に復元される。 *)
 Lemma tlv_record_roundtrip_entry_minimal :
@@ -425,7 +425,7 @@ Qed.
 
 (** [SPEC]
     補題 4: 未知タグレコードに対する最小ラウンドトリップ補題。
-    未知タグレコード (tag, raw_bytes) をシリアライズしたバイト列 bytes に対し、
+    未知タグレコード (tag, raw_bytes) のシリアライズ関係を満たすバイト列 bytes に対し、
     tlv_deserialize_record を実行すると、
     元の未知タグレコードと空の残余スライスが完全に復元される。 *)
 Lemma tlv_record_roundtrip_unknown_minimal :
@@ -555,7 +555,7 @@ Definition tlv_is_serialized_header
 
 (** [SPEC]
     補題 6: VaultHeader に対する最小ラウンドトリップ補題。
-    有効なマジックバイトを持つ VaultHeader h をシリアライズしたバイト列 bytes に対し、
+    有効なマジックバイトを持つ VaultHeader h のシリアライズ関係を満たすバイト列 bytes に対し、
     tlv_deserialize_header を実行すると、
     元のヘッダー h と空の残余スライスが完全に復元される。 *)
 Lemma tlv_header_roundtrip :
@@ -1244,9 +1244,10 @@ Qed.
 
 (** [SPEC]
     補題 12: 単一未知タグレコードに対する構造保存 (raw_bytes の不変性) 補題。
-    旧バージョンクライアントが未知タグバイト列をパースして得た Unknown レコードは、
-    元のバイナリから tag および raw_bytes が一切の変質・欠損なく復元され、
-    かつ再シリアライズに必要な健全性条件 (最大長 255 バイト以下、tag <> TAG_ENTRY) を保持する。 *)
+    未知タグのシリアライズ関係を満たすバイト列をパースして得た Unknown レコードは、
+    元のバイナリから tag および raw_bytes が変質・欠損なく復元される。
+    結論のうち、最大長 255 バイト以下と tag <> TAG_ENTRY は、前提の関係に含まれる条件を取り出したものである。
+    再シリアライズが成功することは扱わない。 *)
 Lemma tlv_unknown_tag_structure_preservation :
   forall (tag : u8) (raw_bytes : alloc_vec_Vec u8) (bytes rest : slice u8)
          (Hser : tlv_is_serialized_unknown_chain tag raw_bytes bytes rest),
@@ -1291,7 +1292,7 @@ Fixpoint extract_unknown_records (records : list tlv_TlvRecord_t) : list (u8 * a
 
 (** [SPEC]
     補題 14: 混在レコード列に対する未知フィールド保存 (脱落・破損防止) 定理。
-    新旧混在フォーマットのシリアライズバイト列を旧バージョンクライアントがパースした際、
+    未知レコードを含むシリアライズ関係を満たすバイト列をパースした結果では、
     レコード列中に含まれるすべての未知フィールド (tag および raw_bytes) は、
     1 つも脱落せず、順序や内容が破損することなく保存される。
     これは解析結果についての性質で、再直列化は扱わない。 *)
@@ -1349,7 +1350,8 @@ Definition u8_of_Z (x : Z) : u8 :=
 (** [MODEL]
     スロット単体の純粋関数型直列化バイト列生成仕様。
     Rust 実装 serialize_slot_entry_into に対応する手書きの純粋関数モデル。
-    長さは剰余で切り詰める (Rust は超過をエラーにする)。Rust の実装との一致は証明していない。 *)
+    スロットの長さのフィールドは、tlv_KekSlotEntry_wrapped_dek_len (u16_of_Z) が 65535 に飽和させた値を、上位と下位の 1 バイトに分ける。
+    分けるときの u8_of_Z は剰余である。Rust は超過をエラーにする。Rust の実装との一致は証明していない。 *)
 Definition tlv_serialize_slot_bytes (slot : tlv_KekSlotEntry_t) : list u8 :=
   let b2 := u8_of_Z (Z.shiftr (to_Z (tlv_KekSlotEntry_wrapped_dek_len slot)) 8) in
   let b3 := u8_of_Z (to_Z (tlv_KekSlotEntry_wrapped_dek_len slot)) in
@@ -1389,7 +1391,8 @@ Definition tlv_serialize_record_bytes (r : tlv_TlvRecord_t) : list u8 :=
 
 (** [MODEL]
     VaultHeader の純粋関数型直列化バイト列生成仕様。
-    マジックが VAULT_MAGIC の場合の tlv_serialize_header の出力 (tlv_serialize_header_eval の右辺) と同じ式である。
+    マジックが VAULT_MAGIC の場合の tlv_serialize_header の出力 (tlv_serialize_header_eval の右辺) と文面は同じだが、
+    この節の u8_of_Z (剰余) を使うため、Primitives の u8_of_Z (飽和) を使う右辺とは別の式である。値の一致は、このファイルでは示さない。
     マジックは定数で、h の値を使わない。 *)
 Definition tlv_serialize_header_bytes (h : tlv_VaultHeader_t) : list u8 :=
   let z := to_Z h.(tlv_VaultHeader_epoch_id) in

@@ -1,4 +1,4 @@
-(** * TLVパーサーモデルの健全性検証モジュール。 *)
+(** * TLVヘッダーの解析の境界についての補題を置くモジュール。 *)
 
 From Stdlib Require Import List.
 From Stdlib Require Import ZArith.ZArith.

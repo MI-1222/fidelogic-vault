@@ -238,7 +238,7 @@ Definition handle_table_golden_suite : list GoldenScenario :=
       GState 256 None;
       GOpen Locked SlotValid SlotValid SlotValid 4 (GOpened 256)
     ];
-    (* 無効なハンドルはすべての入力で拒否し、生きたセッションは変化しない。 *)
+    (* 無効なハンドルの入力を拒否し、生きたセッションは変化しない。 *)
     mkGoldenScenario [1; 1; 1] [
       GOpen Locked SlotValid SlotValid SlotValid 17 (GOpened 256);
       GUnlock 256 [OpStartUnlock SlotArgon2id; OpCompleteUnlock SlotArgon2id [117]] None GDone;

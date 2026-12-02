@@ -1,4 +1,4 @@
-(** * 今後の形式モデリング用プレースホルダーモジュール。 *)
+(** * 疎通確認用の補題だけを置くモジュール。 *)
 
 From Stdlib Require Import Arith.PeanoNat.
 

@@ -3,7 +3,7 @@
     本モジュールは、固定長の表と世代付きハンドルの形式モデルである。
     対応する Rust の実装は [crates/fidelogic-wasm/src/handle_table.rs] の [HandleTable] である。
     表の各行は [EnvelopeFsm] の実行時状態 ([VaultMachineState]) を持ち、
-    表の操作が [EnvelopeFsm] の遷移列で模倣できることを示す。
+    入力の前後で残るセッションについて、表の操作が [EnvelopeFsm] の遷移列で模倣できることを示す (破棄で消えるセッションは対象外)。
     Rust との一致は定理では示さず、ゴールデンベクタ ([HandleTableGolden.v]) とテストで確かめる。
 
     モデルの対象外は次のとおりである。
@@ -896,7 +896,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    任意の入力列の後も、表の不変条件を満たす。 *)
+    不変条件を満たす表から始めれば、任意の入力列の後も、表の不変条件を満たす。 *)
 Theorem table_run_preserves_wf : forall (inputs : list (TableInput P)) (t : Table P),
   table_wf t ->
   table_wf (table_run t inputs).
@@ -911,7 +911,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    表の操作の前後で観測できる状態は、施錠状態と解錠状態だけである。 *)
+    不変条件を満たす表で、ハンドルが指す状態は、施錠状態か解錠状態のどちらかである。 *)
 Theorem table_observable_states : forall (t : Table P) (h : Handle) (state : VaultState),
   table_wf t ->
   lookup_state t h = Some state ->
@@ -1324,7 +1324,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    任意の入力列の後も、失効したハンドルは失効したままである。 *)
+    不変条件を満たす表で失効したハンドルは、任意の入力列の後も失効したままである。 *)
 Lemma table_run_preserves_expired : forall (inputs : list (TableInput P)) (t : Table P) (h : Handle),
   table_wf t ->
   handle_expired t h ->
