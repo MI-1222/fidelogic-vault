@@ -163,6 +163,14 @@ export interface UpsertEntryReply {
   readonly entryId?: Uint8Array<ArrayBuffer>;
 }
 
+/** Slot 1 の salt の取得の結果。 */
+export interface PrfSaltReply {
+  /** Wasm の状態コード。成功は 0。 */
+  readonly status: number;
+  /** 成功した場合の salt (32 バイト)。秘密ではない。 */
+  readonly salt?: Uint8Array<ArrayBuffer>;
+}
+
 /** 保存の結果。 */
 export interface SealReply {
   /** Wasm の状態コード。成功は 0。 */
@@ -445,6 +453,17 @@ export class SessionWorker {
   }
 
   /**
+   * WebAuthn PRF の出力で解錠する。
+   *
+   * @param prfOutput PRF の出力 (32 バイト以上)。結果によらず、呼び出しの中でゼロで上書きする。
+   * @returns Wasm の状態コード。長さの不正と、Slot 1 の不在や破損を含め、認証の失敗は 4。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  unlockPrf(prfOutput: Uint8Array): Promise<number> {
+    return this.#credential("unlockPrf", prfOutput);
+  }
+
+  /**
    * 解錠したセッションを、マスターパスワードで再認証する。
    *
    * @param password 正準化前のパスワード (UTF-8)。結果によらず、呼び出しの中でゼロで上書きする。
@@ -479,6 +498,58 @@ export class SessionWorker {
    */
   changePassword(password: Uint8Array): Promise<number> {
     return this.#credential("changePassword", password);
+  }
+
+  /**
+   * 施錠中のセッションの、Slot 1 の salt を取得する。PRF の評価の入力 (`eval.first`) に使う。
+   *
+   * @returns Wasm の状態コードと、成功した場合の salt。施錠状態でない場合と、Slot 1 が無いか使えない場合の状態コードは 5。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async prfSalt(): Promise<PrfSaltReply> {
+    this.#assertRunning();
+    const reply = await this.#send({ op: "prfSalt" }, []);
+    return reply.output === undefined
+      ? { status: reply.status }
+      : { status: reply.status, salt: new Uint8Array(reply.output) };
+  }
+
+  /**
+   * Slot 1 を追加する。既にある場合は置き換える。直前の再認証からの経過が窓の中にある場合だけ実行する。
+   *
+   * 変更はセッションの中の Vault にだけ反映する。保存するバイト列は {@link SessionWorker.seal} で取り出す。
+   *
+   * @param prfOutput PRF の出力 (32 バイト以上)。結果によらず、呼び出しの中でゼロで上書きする。
+   * @param salt PRF の評価に使った salt (32 バイト)。複製して渡し、配列は変更しない。
+   * @returns Wasm の状態コード。再認証が無いか窓の外の場合、解錠していない場合は 5、
+   *   出力か salt の長さの不正は 2。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async addPrfSlot(prfOutput: Uint8Array, salt: Uint8Array): Promise<number> {
+    const [secret, saltBuffer] = takeSecret(prfOutput, () => {
+      this.#assertRunning();
+      return new Uint8Array(salt).buffer;
+    });
+    const reply = await this.#send({ op: "addPrfSlot", secret, salt: saltBuffer }, [
+      secret,
+      saltBuffer,
+    ]);
+    return reply.status;
+  }
+
+  /**
+   * Slot 1 を取り除く。直前の再認証からの経過が窓の中にある場合だけ実行する。
+   *
+   * 変更はセッションの中の Vault にだけ反映する。保存するバイト列は {@link SessionWorker.seal} で取り出す。
+   *
+   * @returns Wasm の状態コード。再認証が無いか窓の外の場合、解錠していない場合、
+   *   取り除くと健全なスロットが残らない場合は 5。Slot 1 が無い場合は、Vault を変えずに成功する。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async removePrfSlot(): Promise<number> {
+    this.#assertRunning();
+    const reply = await this.#send({ op: "removePrfSlot" }, []);
+    return reply.status;
   }
 
   /**
@@ -634,6 +705,7 @@ export class SessionWorker {
     op:
       | "unlockPassword"
       | "unlockRecoveryCode"
+      | "unlockPrf"
       | "reauthPassword"
       | "reauthRecoveryCode"
       | "changePassword",

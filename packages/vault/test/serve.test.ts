@@ -14,6 +14,7 @@ import {
   FAKE_ENTRY_ID,
   FAKE_HANDLE,
   FAKE_LIST,
+  FAKE_PRF_SALT,
   FAKE_RECOVERY_CODE,
   FAKE_SEALED,
   FAKE_SECRET,
@@ -50,10 +51,16 @@ function request(op: OpName, id: number): SessionRequest {
       return { id, op, vault: bytes(70, 86) };
     case "unlockPassword":
     case "unlockRecoveryCode":
+    case "unlockPrf":
     case "reauthPassword":
     case "reauthRecoveryCode":
     case "changePassword":
       return { id, op, secret: bytes(11, 22, 33) };
+    case "addPrfSlot":
+      return { id, op, secret: bytes(11, 22, 33), salt: bytes(44, 55) };
+    case "prfSalt":
+    case "removePrfSlot":
+      return { id, op };
     case "elapse":
       return { id, op, delta: 1_000n };
     case "getSecretField":
@@ -136,9 +143,13 @@ const ALL_OPS = [
   "open",
   "unlockPassword",
   "unlockRecoveryCode",
+  "unlockPrf",
   "reauthPassword",
   "reauthRecoveryCode",
   "changePassword",
+  "prfSalt",
+  "addPrfSlot",
+  "removePrfSlot",
   "elapse",
   "getSecretField",
   "createVault",
@@ -161,9 +172,13 @@ const CELLS: Cell[] = [
   // 開く前の操作は、無効なハンドル 0 でモジュールに判定させる。
   cell("ready", "unlockPassword", [reply(5, 0)], [["unlockPassword", 0]]),
   cell("ready", "unlockRecoveryCode", [reply(5, 0)], [["unlockRecoveryCode", 0]]),
+  cell("ready", "unlockPrf", [reply(5, 0)], [["unlockPrf", 0]]),
   cell("ready", "reauthPassword", [reply(5, 0)], [["reauthPassword", 0]]),
   cell("ready", "reauthRecoveryCode", [reply(5, 0)], [["reauthRecoveryCode", 0]]),
   cell("ready", "changePassword", [reply(5, 0)], [["changePassword", 0]]),
+  cell("ready", "prfSalt", [outputReply(5, FAKE_PRF_SALT)], [["prfSalt", 0]]),
+  cell("ready", "addPrfSlot", [reply(5, 0)], [["addPrfSlot", 0]]),
+  cell("ready", "removePrfSlot", [reply(5, 0)], [["removePrfSlot", 0]]),
   cell("ready", "elapse", [reply(5, 0)], [["elapse"]]),
   cell(
     "ready",
@@ -184,9 +199,13 @@ const CELLS: Cell[] = [
   cell("opened", "open", [reply(5, 5)]),
   cell("opened", "unlockPassword", [reply(5, 0)], [["unlockPassword", FAKE_HANDLE]]),
   cell("opened", "unlockRecoveryCode", [reply(5, 0)], [["unlockRecoveryCode", FAKE_HANDLE]]),
+  cell("opened", "unlockPrf", [reply(5, 0)], [["unlockPrf", FAKE_HANDLE]]),
   cell("opened", "reauthPassword", [reply(5, 0)], [["reauthPassword", FAKE_HANDLE]]),
   cell("opened", "reauthRecoveryCode", [reply(5, 0)], [["reauthRecoveryCode", FAKE_HANDLE]]),
   cell("opened", "changePassword", [reply(5, 0)], [["changePassword", FAKE_HANDLE]]),
+  cell("opened", "prfSalt", [outputReply(5, FAKE_PRF_SALT)], [["prfSalt", FAKE_HANDLE]]),
+  cell("opened", "addPrfSlot", [reply(5, 0)], [["addPrfSlot", FAKE_HANDLE]]),
+  cell("opened", "removePrfSlot", [reply(5, 0)], [["removePrfSlot", FAKE_HANDLE]]),
   cell("opened", "elapse", [reply(5, 0)], [["elapse"]]),
   cell(
     "opened",
@@ -338,6 +357,70 @@ describe("serveSession の受け渡し", () => {
       [11, 22, 33],
       [9, 8],
     ]);
+    assert.equal(module.live.size, 0);
+  });
+
+  test("Slot 1 の追加は、PRF の出力と salt をこの順で渡し、salt の領域は消去しない", async () => {
+    const { endpoint, module } = await enter("opened");
+    const message = request("addPrfSlot", 5);
+
+    endpoint.deliver(message);
+
+    assert.deepEqual(module.inputs, [
+      [11, 22, 33],
+      [44, 55],
+    ]);
+    assert.equal(module.live.size, 0);
+    assert.deepEqual([...new Uint8Array((message as { secret: ArrayBuffer }).secret)], [0, 0, 0]);
+    assert.deepEqual([...new Uint8Array((message as { salt: ArrayBuffer }).salt)], [44, 55]);
+  });
+
+  test("Slot 1 の削除の失敗は、値を付けずに状態コードを返し、トラップは fatal になる", async () => {
+    const failing = await enter("opened");
+    failing.module.statuses.set("removePrfSlot", 5);
+
+    failing.endpoint.deliver(request("removePrfSlot", 5));
+
+    assert.deepEqual(failing.endpoint.posted, [reply(5, 5)]);
+    assert.equal(failing.endpoint.transferred.length, 0);
+
+    const trapping = await enter("opened");
+    trapping.module.fidelogic_wasm_vault_remove_prf_slot = () => {
+      throw new WebAssembly.RuntimeError("canary-trap");
+    };
+
+    trapping.endpoint.deliver(request("removePrfSlot", 5));
+    trapping.endpoint.deliver(request("removePrfSlot", 6));
+
+    assert.deepEqual(trapping.endpoint.posted, [FATAL]);
+  });
+
+  test("Slot 1 の追加で、2 つ目の領域の確保に失敗した場合は、1 つ目の領域を解放し、入力を消去する", async () => {
+    const { endpoint, module } = await enter("opened");
+    const alloc = module.fidelogic_wasm_alloc;
+    let calls = 0;
+    module.fidelogic_wasm_alloc = (len) => {
+      calls += 1;
+      return calls === 2 ? 0 : alloc(len);
+    };
+    const message = request("addPrfSlot", 5);
+
+    endpoint.deliver(message);
+
+    assert.deepEqual(endpoint.posted, [{ type: "allocationFailed", id: 5 }]);
+    assert.deepEqual(module.calls, []);
+    assert.equal(module.live.size, 0);
+    assert.deepEqual([...new Uint8Array((message as { secret: ArrayBuffer }).secret)], [0, 0, 0]);
+  });
+
+  test("salt の取得に失敗した場合は、値を付けずに状態コードを返す", async () => {
+    const { endpoint, module } = await enter("opened");
+    module.statuses.set("prfSalt", 5);
+
+    endpoint.deliver(request("prfSalt", 5));
+
+    assert.deepEqual(endpoint.posted, [reply(5, 5)]);
+    assert.equal(endpoint.transferred.length, 0);
     assert.equal(module.live.size, 0);
   });
 
@@ -548,6 +631,8 @@ const OPERATIONS = [
   { op: "upsertEntry", state: "opened", exportName: "upsert", outputs: 1 },
   { op: "deleteEntry", state: "opened", exportName: "delete", outputs: 0 },
   { op: "seal", state: "opened", exportName: "seal", outputs: 1 },
+  { op: "prfSalt", state: "opened", exportName: "prfSalt", outputs: 1 },
+  { op: "addPrfSlot", state: "opened", exportName: "addPrfSlot", outputs: 0 },
 ] as const;
 
 const EXPORTS = {
@@ -556,6 +641,8 @@ const EXPORTS = {
   upsertEntry: "fidelogic_wasm_vault_upsert_entry",
   deleteEntry: "fidelogic_wasm_vault_delete_entry",
   seal: "fidelogic_wasm_vault_seal",
+  prfSalt: "fidelogic_wasm_vault_prf_salt",
+  addPrfSlot: "fidelogic_wasm_vault_add_prf_slot",
 } as const;
 
 /** 要求の秘密がゼロで上書きされていることを確かめる。 */

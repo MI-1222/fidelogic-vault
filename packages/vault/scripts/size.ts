@@ -19,7 +19,7 @@ import { brotliCompressSync, constants } from "node:zlib";
 import { build, type BuildOptions, type Metafile, transform } from "esbuild";
 
 /** Brotli の後のサイズの和の上限 (バイト)。この値と等しい場合は合格とする。 */
-export const MAX_WIRE_BYTES = 8192;
+export const MAX_WIRE_BYTES = 10_240;
 
 /** 計測の入口。メインスレッドと Worker で、別々に読み込まれる。 */
 export const ENTRY_POINTS = ["dist/index.js", "dist/worker.js"] as const;

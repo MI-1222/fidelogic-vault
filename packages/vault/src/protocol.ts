@@ -29,9 +29,12 @@ export interface TimingConfig {
  * - `init`: モジュールをインスタンス化する。最初に 1 回だけ送る。
  * - `createVault`: マスターパスワードから新しい Vault を作る。セッションを開いた後は受け付けない。
  * - `open`: Vault のバイト列を読み込み、施錠状態のセッションを開く。`timing` がある場合は、開く前に設定する。
- * - `unlockPassword`, `unlockRecoveryCode`: 開いたセッションを解錠する。
+ * - `unlockPassword`, `unlockRecoveryCode`, `unlockPrf`: 開いたセッションを解錠する。`unlockPrf` の `secret` は PRF の出力である。
  * - `reauthPassword`, `reauthRecoveryCode`: 解錠したセッションを再認証する。
  * - `changePassword`: 再認証の後に、マスターパスワードを変える。`secret` は新しいパスワードである。
+ * - `prfSalt`: 施錠中のセッションの Slot 1 の salt を取得する。
+ * - `addPrfSlot`: 再認証の後に、Slot 1 を追加する。`secret` は PRF の出力、`salt` は PRF の評価に使った salt である。
+ * - `removePrfSlot`: 再認証の後に、Slot 1 を取り除く。
  * - `elapse`: 経過時間 (ミリ秒) を通知する。
  * - `listEntries`: 全エントリの要約を取得する。
  * - `getSecretField`: 1 件のエントリの秘密のフィールド 1 つを取得する。
@@ -53,9 +56,18 @@ export type SessionRequest =
     }
   | { readonly id: number; readonly op: "unlockPassword"; readonly secret: ArrayBuffer }
   | { readonly id: number; readonly op: "unlockRecoveryCode"; readonly secret: ArrayBuffer }
+  | { readonly id: number; readonly op: "unlockPrf"; readonly secret: ArrayBuffer }
   | { readonly id: number; readonly op: "reauthPassword"; readonly secret: ArrayBuffer }
   | { readonly id: number; readonly op: "reauthRecoveryCode"; readonly secret: ArrayBuffer }
   | { readonly id: number; readonly op: "changePassword"; readonly secret: ArrayBuffer }
+  | { readonly id: number; readonly op: "prfSalt" }
+  | {
+      readonly id: number;
+      readonly op: "addPrfSlot";
+      readonly secret: ArrayBuffer;
+      readonly salt: ArrayBuffer;
+    }
+  | { readonly id: number; readonly op: "removePrfSlot" }
   | { readonly id: number; readonly op: "elapse"; readonly delta: bigint }
   | { readonly id: number; readonly op: "listEntries" }
   | {
@@ -79,7 +91,7 @@ export type SessionRequest =
  * Worker からメインスレッドへの通知。
  *
  * - `reply`: 要求の結果。`status` は Wasm の状態コードである。`output` は成功した要求の値で、
- *   作成と保存の Vault、一覧、秘密のフィールドの値、追加と更新の対象の識別子のいずれかである。
+ *   作成と保存の Vault、一覧、秘密のフィールドの値、追加と更新の対象の識別子、Slot 1 の salt のいずれかである。
  *   `recoveryCode` は、作成に成功した場合のリカバリーコードである。
  *   `locked` は、セッションの操作の後に、セッションが解錠状態でなくなっていた場合に付く。
  *   無操作の期限と再認証の連続失敗による施錠は、経過の通知と失敗の状態コードには現れないため、この印で知らせる。

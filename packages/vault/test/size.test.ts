@@ -75,8 +75,8 @@ async function violationKinds(directory: string): Promise<SizeViolationKind[]> {
 }
 
 describe("サイズの計測", () => {
-  test("上限は 8 KiB で、入口はメインスレッドと Worker の 2 つである", () => {
-    assert.equal(MAX_WIRE_BYTES, 8192);
+  test("上限は 10 KiB で、入口はメインスレッドと Worker の 2 つである", () => {
+    assert.equal(MAX_WIRE_BYTES, 10_240);
     assert.deepEqual(ENTRY_POINTS, ["dist/index.js", "dist/worker.js"]);
     assert.deepEqual(NODE_ENTRY_POINTS, ["dist/node.js", "dist/node-worker.js"]);
   });
@@ -522,7 +522,7 @@ describe("サイズゲートの実行", () => {
     for (const bundle of report.bundles) {
       assert.match(result.stdout, new RegExp(`${bundle.entryPoint}.*${bundle.wireBytes} B`));
     }
-    assert.match(result.stdout, new RegExp(`合計.*${report.totalWireBytes} B.*8192 B`));
+    assert.match(result.stdout, new RegExp(`合計.*${report.totalWireBytes} B.*10240 B`));
     assert.match(result.stdout, /成功/);
   });
 

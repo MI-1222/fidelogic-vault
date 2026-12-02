@@ -62,6 +62,16 @@ export interface SessionExports extends AllocatorExports {
   fidelogic_wasm_vault_reauth_recovery_code(handle: number, ptr: number, len: number): number;
   fidelogic_wasm_vault_change_password(handle: number, ptr: number, len: number): number;
   fidelogic_wasm_vault_is_unlocked(handle: number): number;
+  fidelogic_wasm_vault_unlock_prf(handle: number, ptr: number, len: number): number;
+  fidelogic_wasm_vault_prf_salt(handle: number, saltOut: number): number;
+  fidelogic_wasm_vault_add_prf_slot(
+    handle: number,
+    prfPtr: number,
+    prfLen: number,
+    saltPtr: number,
+    saltLen: number,
+  ): number;
+  fidelogic_wasm_vault_remove_prf_slot(handle: number): number;
 }
 
 /** モジュールのインスタンス化。 */
@@ -78,11 +88,14 @@ const INVALID_STATE = 5;
 const NO_HANDLE = 0;
 /** エントリの識別子の長さ。 */
 const ENTRY_ID_LEN = 16;
+/** Slot 1 の salt の長さ。 */
+const PRF_SALT_LEN = 32;
 
 /** 資格情報を受け取る要求と、呼び出すエクスポート。 */
 const CREDENTIAL_EXPORTS = {
   unlockPassword: "fidelogic_wasm_vault_unlock_password",
   unlockRecoveryCode: "fidelogic_wasm_vault_unlock_recovery_code",
+  unlockPrf: "fidelogic_wasm_vault_unlock_prf",
   reauthPassword: "fidelogic_wasm_vault_reauth_password",
   reauthRecoveryCode: "fidelogic_wasm_vault_reauth_recovery_code",
   changePassword: "fidelogic_wasm_vault_change_password",
@@ -98,6 +111,8 @@ const LOCK_CHECKED_OPS: ReadonlySet<SessionRequest["op"]> = new Set<SessionReque
   "reauthPassword",
   "reauthRecoveryCode",
   "changePassword",
+  "addPrfSlot",
+  "removePrfSlot",
   "listEntries",
   "getSecretField",
   "upsertEntry",
@@ -304,6 +319,7 @@ class Session {
         return { status: this.#open(memory, new Uint8Array(request.vault), request.timing) };
       case "unlockPassword":
       case "unlockRecoveryCode":
+      case "unlockPrf":
       case "reauthPassword":
       case "reauthRecoveryCode":
       case "changePassword": {
@@ -319,6 +335,23 @@ class Session {
         });
         return { status };
       }
+      case "prfSalt":
+        return this.#prfSalt(memory);
+      case "addPrfSlot":
+        return {
+          status: this.#addPrfSlot(
+            memory,
+            new Uint8Array(request.secret),
+            new Uint8Array(request.salt),
+          ),
+        };
+      case "removePrfSlot":
+        return {
+          status: memory.call(
+            (e) => e.fidelogic_wasm_vault_remove_prf_slot,
+            this.#handle ?? NO_HANDLE,
+          ),
+        };
       case "elapse":
         return { status: memory.call((e) => e.fidelogic_wasm_vault_elapse, request.delta) };
       case "listEntries":
@@ -400,6 +433,39 @@ class Session {
         this.#handle = scope.readU32(out);
       }
       return status;
+    });
+  }
+
+  /** 施錠中のセッションの Slot 1 の salt を取り出す。 */
+  #prfSalt(memory: LinearMemory<SessionExports>): Result {
+    return readOutputs(memory, (scope, keep) => {
+      const out = scope.alloc(PRF_SALT_LEN);
+      const status = memory.call(
+        (e) => e.fidelogic_wasm_vault_prf_salt,
+        this.#handle ?? NO_HANDLE,
+        out.ptr,
+      );
+      return status === SUCCESS ? { status, output: keep(scope.copy(out)) } : { status };
+    });
+  }
+
+  /** Slot 1 を追加する。`prfOutput` は Wasm が消去し、`salt` は変えない。 */
+  #addPrfSlot(
+    memory: LinearMemory<SessionExports>,
+    prfOutput: Uint8Array,
+    salt: Uint8Array,
+  ): number {
+    return memory.scope((scope) => {
+      const prf = scope.input(prfOutput);
+      const saltInput = scope.input(salt);
+      return memory.call(
+        (e) => e.fidelogic_wasm_vault_add_prf_slot,
+        this.#handle ?? NO_HANDLE,
+        prf.ptr,
+        prf.len,
+        saltInput.ptr,
+        saltInput.len,
+      );
     });
   }
 

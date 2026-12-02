@@ -112,6 +112,8 @@ export const FAKE_RECOVERY_CODE = Uint8Array.of(0x41, 0x42, 0x43, 0x44, 0x45);
 export const FAKE_LIST = Uint8Array.of(0, 0, 0, 1, 0x6c);
 /** 模擬モジュールの追加と更新が返す識別子。 */
 export const FAKE_ENTRY_ID = Uint8Array.from({ length: 16 }, (_, index) => index + 1);
+/** 模擬モジュールの `prf_salt` が返す salt。 */
+export const FAKE_PRF_SALT = Uint8Array.from({ length: 32 }, (_, index) => 0xa0 + index);
 /** 模擬モジュールの保存が返す Vault。 */
 export const FAKE_SEALED = Uint8Array.of(0x46, 0x56, 0x02);
 
@@ -264,6 +266,28 @@ export function createFakeSessionModule(): FakeSessionModule {
     fidelogic_wasm_vault_is_unlocked(handle) {
       lockChecks.push(handle);
       return module.unlocked ? 1 : 0;
+    },
+    fidelogic_wasm_vault_unlock_prf(handle, ptr, len) {
+      calls.push(["unlockPrf", handle]);
+      read(ptr, len);
+      return status("unlockPrf");
+    },
+    fidelogic_wasm_vault_prf_salt(handle, saltOut) {
+      calls.push(["prfSalt", handle]);
+      if (status("prfSalt") === 0) {
+        new Uint8Array(base.memory.buffer, saltOut, FAKE_PRF_SALT.length).set(FAKE_PRF_SALT);
+      }
+      return status("prfSalt");
+    },
+    fidelogic_wasm_vault_add_prf_slot(handle, prfPtr, prfLen, saltPtr, saltLen) {
+      calls.push(["addPrfSlot", handle]);
+      read(prfPtr, prfLen);
+      read(saltPtr, saltLen);
+      return status("addPrfSlot");
+    },
+    fidelogic_wasm_vault_remove_prf_slot(handle) {
+      calls.push(["removePrfSlot", handle]);
+      return status("removePrfSlot");
     },
   };
   return module;
