@@ -46,6 +46,17 @@ function loadPrfFixture() {
   };
 }
 
+/**
+ * `start` 番目以降の転送した領域の長さを、送信の前と後の組で返す。
+ * 送信の後の 0 だけでは、空の領域や別の領域を送った場合と区別できないため、前の長さと組で比べる。
+ */
+function transfersSince(port: ThreadPort, start: number) {
+  return {
+    before: port.byteLengthsBeforeSend.slice(start),
+    after: port.sentByteLengths.slice(start),
+  };
+}
+
 /** 長さ 32 の PRF の出力を、乱数で作る。 */
 function randomPrf(): Uint8Array<ArrayBuffer> {
   return globalThis.crypto.getRandomValues(new Uint8Array(32));
@@ -125,6 +136,7 @@ describe("PRF の API と本番の Wasm", { timeout: 180_000 }, () => {
       const session = await client.openVault(vault);
       const port = ports.at(-1);
       assert.ok(port);
+      const sent = port.sentByteLengths.length;
 
       for (const wrong of [prf.slice(0, 31), new Uint8Array(0), randomPrf(), new Uint8Array(32)]) {
         await assert.rejects(session.unlockWithPrf(wrong), rejectsVault("authenticationFailed"));
@@ -137,6 +149,11 @@ describe("PRF の API と本番の Wasm", { timeout: 180_000 }, () => {
       await session.lock();
       // 送った領域は、すべて送信側から切り離されている。
       assert.ok(port.sentByteLengths.every((length) => length === 0));
+      // 失敗した 4 回と成功した 1 回は、渡した出力と同じ長さの複製を送っている。
+      assert.deepEqual(transfersSince(port, sent), {
+        before: [31, 0, 32, 32, 32],
+        after: [0, 0, 0, 0, 0],
+      });
     });
 
     test("PRF の出力の複製を転送し、転送した配列の長さは 0 になる", async () => {
@@ -144,11 +161,11 @@ describe("PRF の API と本番の Wasm", { timeout: 180_000 }, () => {
       const session = await client.openVault(vault);
       const port = ports.at(-1);
       assert.ok(port);
-      const before = port.sentByteLengths.length;
+      const sent = port.sentByteLengths.length;
 
       await session.unlockWithPrf(prf.slice());
 
-      assert.deepEqual(port.sentByteLengths.slice(before), [0]);
+      assert.deepEqual(transfersSince(port, sent), { before: [32], after: [0] });
       await session.lock();
     });
 
@@ -190,8 +207,8 @@ describe("PRF の API と本番の Wasm", { timeout: 180_000 }, () => {
 
       assert.ok(isZero(prf));
       assert.deepEqual(salt, saltBefore);
-      // 出力と salt の 2 つの領域が、どちらも切り離される。
-      assert.deepEqual(port.sentByteLengths.slice(sent), [0, 0]);
+      // 出力と salt の 2 つの領域を送り、どちらも切り離される。
+      assert.deepEqual(transfersSince(port, sent), { before: [32, 32], after: [0, 0] });
       const stored = await sealAndLock(session);
 
       const reopened = await client.openVault(stored);
@@ -265,8 +282,11 @@ describe("PRF の API と本番の Wasm", { timeout: 180_000 }, () => {
       );
 
       assert.ok(isZero(short));
-      // 失敗した 3 回の送信でも、出力と salt の 2 つの領域が、すべて切り離される。
-      assert.deepEqual(port.sentByteLengths.slice(sent), Array(6).fill(0));
+      // 失敗した 3 回の送信でも、出力と salt の 2 つの領域を送り、すべて切り離される。
+      assert.deepEqual(transfersSince(port, sent), {
+        before: [31, 32, 32, 31, 32, 33],
+        after: Array(6).fill(0),
+      });
       // 失敗で再認証は失効せず、正しい追加が続けて通る。
       await session.addPrfSlot(randomPrf(), generatePrfSalt());
       await session.lock();
