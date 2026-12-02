@@ -23,9 +23,11 @@ shasum -a 256 out/vault.wasm out/fidelogic-vault-*.tgz    # Linux では sha256s
 - OS、CPU アーキテクチャ、ツールの版が同じなら、チェックアウト先と `CARGO_HOME` が違っても `vault.wasm` は一致する (CI が確かめる)。tarball の一致は、CI では確かめていない
 - macOS (arm64) と linux/amd64 の `vault.wasm` は一致しないため、パッケージの tarball も一致しない。macOS で作った成果物は、基準の成果物との比較に使えない。パッケージの JS と型定義の出力は、2 つの環境で一致した
 
+amd64 の実機との一致は、`vault.wasm` について確かめた。GitHub Actions のランナー (amd64 の実機) が `Dockerfile.dist` のコンテナで作った `vault.wasm` の SHA-256 は、Apple シリコン上のエミュレーションで同じコンテナが作った値と一致した。確かめたのは配布の仕組みを入れた時点のソースでの 1 回で、ソースが変わるたびに比べているわけではない。
+
 次の一致は確かめていない。
 
-- Apple シリコン上のエミュレーションのコンテナと、amd64 の実機 (GitHub Actions のランナーを含む)
+- 実機とエミュレーションの tarball どうしの一致 (SHA-256 を比べていない)
 - linux/arm64 の成果物どうし、または linux/amd64 との比較
 
 ## 固定しているもの
