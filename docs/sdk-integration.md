@@ -11,7 +11,7 @@ SDK が消去を扱うのは、Wasm の線形メモリと、SDK が受け渡す 
 | :-- | :-- | :-- |
 | Wasm の取得 | `integrity` (SRI のハッシュ) を必須とし、`fetch` で検証する | 配布物のハッシュを指定する |
 | 秘密の受け渡し | 受け取った秘密の `Uint8Array` を、呼び出しの中でゼロで上書きする。返す秘密は、コールバックの終了時にゼロで上書きする | 入力欄の文字列、表示した平文、複製した値を扱う |
-| セッション | セッションごとに Worker を 1 つ起動し、施錠と破棄の応答を上限の時間まで待って Worker を停止する。成功を確認できなければ `lockNotConfirmed` で失敗する | 使い終えたセッションと、ページを離れるときのセッションを施錠する |
+| セッション | セッションごとに Worker を 1 つ起動し、施錠と破棄の応答を上限の時間まで待って Worker を停止する。成功を確認できなければ `lockNotConfirmed` で失敗する。無操作の期限、タブが隠れたとき、ページを離れるときにも施錠する (「自動施錠と再認証」の節) | 使い終えたセッションを施錠する。自動で施錠されたセッションの後始末 (`onLocked` の通知を受けた画面の切り替え) と、開き直し |
 | 保存 | `seal` に渡された世代がセッションの世代と違えば、`rollbackDetected` で拒否する | Vault を保管し、タブ間で排他し、保管先を読み直した世代を渡す |
 | ページ | なし | XSS への備え (CSP、Trusted Types、SRI、依存の監査) と、COOP / COEP の設定 |
 
@@ -192,11 +192,57 @@ SDK が消去するのは、SDK が受け取る秘密の `Uint8Array` と、コ�
 - 入力欄の値は SDK を呼ぶ直前に `TextEncoder` で `Uint8Array` にし、入力欄を空にする。SDK に渡す前に失敗した場合も、配列をゼロで上書きする
 - 秘密のフィールドは `withSecretField` で取り出し、コールバックの外へ配列を持ち出さない。持ち出す場合は、複製した値をアプリが管理する
 - 表示は `textContent` で行い、HTML として解釈させない
-- 施錠するときに、表示した平文と、送信していない入力を DOM から取り除く
+- 施錠するときに、表示した平文と、送信していない入力を DOM から取り除く。SDK が自動で施錠した場合 (`onLocked` の通知) も同じである。SDK は DOM を扱わないため、通知を受けたアプリが取り除く
 - ページを離れるとき (`pagehide`) もセッションを施錠する
 - 作成で示されたリカバリーコードは、利用者が控えたことを確かめるまで Vault を保管せず、確かめた後に DOM から取り除く。`createVault` は、コールバックの決着を待ってから Vault を返す
 
 クリップボードへの複写、画面の読み上げ、ブラウザの自動入力などに渡した値も、SDK の消去の対象外である。
+
+## 自動施錠と再認証
+
+解錠したセッションは、次の場合に SDK が自動で施錠する。期限の判定と施錠は Wasm が行い、SDK は経過時間の通知とページの出来事の購読だけを担う。
+
+| 場合 | 動作 |
+| :-- | :-- |
+| 無操作の経過が `idleLimitMs` に達した | Wasm が施錠し、Worker を停止する。DEK と付随データは Wasm の線形メモリから消える |
+| 再認証が `maxReauthFailures` 回続けて失敗した | 同上 |
+| ページを離れる (`pagehide`) | 常に施錠する。bfcache から復元されたページでも、セッションは施錠済みのままである。アプリは、`pageshow` の `persisted` が真のときに、`openVault` し直す |
+| タブが隠れた (`visibilitychange`) | `lockOnHidden: true` のときだけ施錠する。既定は施錠しない |
+
+`openVault` の第 2 引数で設定する。省略した項目は既定値になる。設定は、セッションを開く前に検査する。範囲外の値は `RangeError`、型の誤りは `TypeError` になり、Worker は起動しない。
+
+| 項目 | 既定値 | 内容 |
+| :-- | :-- | :-- |
+| `idleLimitMs` | 300000 (5 分) | 無操作の上限 (ミリ秒)。エントリの操作を行うたびに、経過は 0 に戻る |
+| `reauthWindowMs` | 60000 (1 分) | 再認証の有効期間 (ミリ秒)。特権操作 (`changePassword`) は、再認証からこの間だけ行える |
+| `maxReauthFailures` | 5 | 再認証の連続失敗の上限。上限に達すると施錠する |
+| `singleUseReauth` | `false` | `true` なら、1 回の再認証で特権操作を 1 回だけ許す |
+| `lockOnHidden` | `false` | タブが隠れたときに施錠するか |
+| `onLocked` | なし | SDK が自動で施錠したときに、理由 (`"expired"`、`"hidden"`、`"pagehide"`) を受け取る関数。関数が例外を投げても、SDK は無視する |
+
+```ts
+const session = await client.openVault(vaultBytes, {
+  idleLimitMs: 120_000,
+  lockOnHidden: true,
+  onLocked: (reason) => showLockedScreen(reason),
+});
+await session.unlockWithPassword(password);
+
+// 特権操作の前に再認証する。再認証の資格情報が違えば、認証の失敗で拒否する。
+await session.reauthWithPassword(currentPassword);
+await session.changePassword(newPassword);
+```
+
+- 期限などで自動で施錠された後、そのセッションの操作は `SessionWorkerError` (`closed`) で失敗する。Vault は、保管先から読み直して `openVault` し直す。`seal` していない変更 (追加、更新、削除、`changePassword`) は、施錠で失われる。保存の頻度は、`idleLimitMs` に合わせて決める
+- `changePassword` は、マスターパスワードのスロットだけを新しいパスワードで包み直す。DEK は変わらない。結果を保管先へ書くには、これまでどおり `seal` を呼ぶ。保管先の古い Vault は、古いパスワードで開けるままになる。DEK が同じため、変更前の Vault の複製と古いパスワードを持つ者は、その複製から DEK を得て、変更後の Vault の内容も復号できる。古いパスワードの漏洩に備える場合は、パスワードの変更ではなく、DEK を入れ替える手段 (CLI の `rotate-key --full-dek`。既定の `--kek-only` は DEK を変えない。SDK には無い) を使う
+- 再認証の資格情報は、マスターパスワード (`reauthWithPassword`) かリカバリーコード (`reauthWithRecoveryCode`) である。再認証に失敗する原因は区別されない
+- Wasm が経過を知るのは、SDK が通知したときだけである。通知は 1 秒ごとのため、期限を過ぎてから施錠されるまで、最大で約 1 秒かかる。その間に行った操作は、期限の前の操作として扱われる。ブラウザがタイマーを抑制するバックグラウンドのタブでは、施錠はさらに遅れる。タブが表示に戻ったときは、すぐに通知する
+- 経過時間は、単調時計 (`performance.now()`) と壁時計 (`Date.now()`) の進みのうち、大きいほうを採る。スリープで単調時計が止まる環境でも、壁時計が進めばその分を数える。利用者が時刻を戻しても、単調時計が進めばその分を数える。この SDK は、時計を差し替える手段を提供しない
+- 通知が止まると、期限では施錠されない。ページのスクリプトが止まる場合 (タブの凍結など) は、再開した最初の通知で、溜まった経過をまとめて渡す。凍結中の秘密の保護は、ブラウザに依存する
+- 実ブラウザでの確認は、Playwright の `clock` で時計を進めて行った。バックグラウンドのタブでブラウザがタイマーを抑制する挙動と、実際のスリープは再現していない。どちらも、タブが表示に戻ったときの通知か、壁時計の進みで取り戻す設計で、その挙動は Node.js のテスト (偽の時計) で確かめた。実ブラウザでは確かめていない
+- この見張りの処理 (タイマーとページの出来事の購読) は、Rocq の証明と Wasm の逆アセンブル検査の対象外である。期限の判定そのもの (Wasm の側) は、証明のモデルに対応する。範囲は [保証の範囲](assurance-scope.md) にある
+- サンプルは、`pagehide` での施錠を自前でも行う。SDK の自動施錠と重複しても、施錠は 1 回だけ行われる
+- サンプルは `onLocked` を購読し、自動で施錠された場合に、ユーザーの施錠と同じ後始末 (施錠の画面、DOM の消去、ロックの解放) を行う。状態の表示には、理由と、保存していない変更が失われたことを出す。期限などの設定の画面は持たず、既定 (無操作 5 分) のままである
 
 ## Spectre 系への備え (COOP / COEP)
 
@@ -228,7 +274,7 @@ SDK は Vault を保管しない。保管先、タブ間の排他、世代の照
 2. ロックを保持したまま、保管先から Vault を読み込み、`openVault` でセッションを開く。ロックは施錠するまで保持する
 3. 保存では保管先を読み直し、`readVaultMetadata` で求めた世代を `seal` に渡す
 4. `seal` が返した Vault で、保管先を置き換える。置き換えでは、保管先の世代が手順 3 で読んだ世代のままであることを確かめる
-5. 施錠するときは実行中の保存の決着を待ってから `lock` を呼び、その後にロックを解放する
+5. 施錠するときは実行中の保存の決着を待ってから `lock` を呼び、その後にロックを解放する。SDK が自動で施錠した場合 (期限、連続失敗、`pagehide`、`lockOnHidden`) も、`onLocked` の通知を受けて同じ手順を行う。SDK は Worker を止めるだけで、ロックを解放しない。解放しないと、画面が解錠状態のまま残り、別のタブも同じ Vault を開けない。止まったセッションの `lock` は、SDK が行った施錠と同じ結果になる。期限と連続失敗では確認済みとして成功し、タブが隠れた場合と `pagehide` では、成功を確認できなければ `lockNotConfirmed` で失敗する
 
 - 開いた時点の世代を `seal` に渡すと、セッションの世代と常に一致するため、保管先の変化を検知できない
 - 同じセッションの保存は 1 つずつ行う。続けて呼ぶと、2 回目の読み直しが 1 回目の書き込みの前になり、`rollbackDetected` で失敗する
@@ -249,7 +295,7 @@ SDK は Vault を保管しない。保管先、タブ間の排他、世代の照
 | `sample/serve.ts` | 組み立てと配信。CSP、COOP / COEP のヘッダー、`vault.wasm` の SRI のハッシュの埋め込み |
 | `sample/app/worker-policy.ts` | Trusted Types のポリシーを通した Worker の生成 |
 | `sample/app/vault-lock.ts` | Web Locks API のロック |
-| `sample/app/vault-service.ts` | 作成、開く、保存、施錠の手順 |
+| `sample/app/vault-service.ts` | 作成、開く、保存、施錠の手順。自動施錠の通知を受ける関数の受け渡し |
 | `sample/app/indexeddb-store.ts`、`sample/app/opfs-store.ts` | 保管先 |
 | `sample/app/main.ts` | 画面と、平文の扱い |
 
@@ -258,13 +304,16 @@ SDK は Vault を保管しない。保管先、タブ間の排他、世代の照
 SDK とサンプルの挙動は `packages/vault/browser-test/` の実ブラウザのテスト (Chromium 159、Firefox 159、WebKit 27.2) で確かめている。COOP、COEP、CORP の各ヘッダーの働きの説明は各仕様によるもので、テストで確かめたのは、サンプルで `crossOriginIsolated` が `true` になることである。サンプルのテストは `src/` を束ねて配信し、ほかのテストは配布物と同じ工程で組み立てた `dist/` を配信する。
 
 - `policy.test.ts`: CSP に `'wasm-unsafe-eval'` が無い場合の失敗、Worker の CSP の違い、Trusted Types の強制で既定の Worker の生成が失敗すること
-- `sample.test.ts`: 上の CSP、Trusted Types の強制、COOP / COEP の下でのサンプルの操作、`crossOriginIsolated`、タブ間の排他、`rollbackDetected`、書き込みの失敗からの保存し直し
+- `sample.test.ts`: 上の CSP、Trusted Types の強制、COOP / COEP の下でのサンプルの操作、`crossOriginIsolated`、タブ間の排他、`rollbackDetected`、書き込みの失敗からの保存し直し、無操作の期限での自動施錠 (施錠の画面、平文と入力の消去、ロックの解放、開き直し。時計は Playwright の `clock` で進める)
 - `sample-store.test.ts`: 保管先の世代の照合、OPFS の途中で切れたファイルの読み飛ばし、ロックの取得と解放、保存の手順
+- `timing.test.ts`: 無操作の期限での施錠と Worker の停止、壁時計だけが進む場合 (スリープを模す) の施錠、再認証の前と有効期間の後のパスワードの変更の拒否、再認証の後の変更から保存、開き直し、新しいパスワードでの解錠、連続失敗での施錠、`lockOnHidden` と `pagehide`。時計は Playwright の `clock` で進める。ページの出来事は、`visibilityState` の差し替えと、`visibilitychange`、`pagehide` の発火で起こす (タブの切り替えそのものではない)
 
 モバイルのブラウザ、CDN からの配信、別のオリジンのリソースを使うページでは確かめていない。
 
 Node.js での挙動は、`packages/vault/test/` のテスト (Node.js 24) と、CI の Node.js 22.0.0 での確認で確かめている。
 
 - `session-integration.test.ts`、`client-integration.test.ts`: 配布する `worker_threads` の入口と送受信口で、本番ビルドの Wasm を使った一連の操作、故障 (トラップ、応答しない Worker、非同期の例外、処理されない拒否) の扱い
+- `client-integration.test.ts` (無操作の期限の節): 本番ビルドの Wasm で、期限の施錠、無操作の経過のリセット、再認証の窓の境界、連続失敗での施錠、パスワードの変更から保存と開き直しまで、1 回で使い切る再認証
+- `timing.test.ts`: 設定の検査、経過時間の通知 (2 つの時計、失敗した通知の取り戻し、重複の抑止)、ページの出来事 (表示、隠れる、`pagehide`)、Wasm の施錠の通知を受けた Worker の停止。時計とページの出来事は、テストで差し替えた偽の実装で確かめた。実ブラウザでのタイマーの抑制は確かめていない
 - `node.test.ts`: 送受信口が、例外と Worker のスレッドの終了を内容を渡さない故障にすること
 - `package.test.ts`: 組み立てた配布物をパッケージ名で読み込み、`scripts/check-node.mjs` で一連の操作を行う

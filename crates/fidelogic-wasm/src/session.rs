@@ -22,6 +22,22 @@
 //!
 //! リカバリーコードは、正準化を伴わない [`SlotCredential::recovery`] に渡す。
 //!
+//! ## Reauthentication
+//!
+//! 再認証は、解錠状態のセッションに資格情報を求め直す。解錠と同じ規則で入力を正準化し、
+//! 同じ種類のスロットを開き直して、得た DEK をセッションの DEK と定数時間で比べる。
+//! 検証用の秘密は別に持たない。開き直しは、セッションの状態機械とは別の一時の状態機械で行い、
+//! 比べた後に DEK ごと消去する。対象のスロットが無い場合と無効な場合は、解錠と同じダミーの演算を行う。
+//! 失敗は原因によらず [`WasmStatusCode::AuthenticationFailed`] にそろえ、連続失敗の上限と施錠はハンドル表が扱う。
+//!
+//! ## Password Change
+//!
+//! マスターパスワードの変更は特権操作で、再認証が窓の中にあるときだけ実行する。
+//! DEK を保ち、Slot 0 だけを、作成と同じ規則で作り直す ([`change_password`])。
+//! マニフェストはスロットの構成に結び付くため、新しいスロットで Vault を組み立て直し (全エントリを同じ世代で暗号化し直す)、
+//! 乱数、鍵導出、暗号化がすべて成功した後で、セッションの Vault に置く。
+//! 失敗では、Vault も時刻の状態も変えない。
+//!
 //! ## Key Derivation Limit
 //!
 //! 読み込みでは、Slot 0 の `m_cost` が [`MAX_WASM_SLOT0_M_COST_KIB`] を超える Vault を拒否する。
@@ -35,8 +51,9 @@
 
 use alloc::vec::Vec;
 
+use fidelogic_core::constant_time::ct_eq_32;
 use fidelogic_core::entry::open_entries;
-use fidelogic_core::envelope::{SLOT_ID_ARGON2ID, VaultEngine};
+use fidelogic_core::envelope::{DEK_LEN, SLOT_ID_ARGON2ID, SlotKind, SlotStatus, VaultEngine};
 use fidelogic_core::error::{SystemError, TlvParseError, VaultError};
 use fidelogic_core::kdf::Argon2Params;
 use fidelogic_core::precis::PrecisProfile;
@@ -46,12 +63,13 @@ use fidelogic_core::recovery_code::{
 };
 use fidelogic_core::slots::{Argon2idSlotPayload, SlotCredential};
 use fidelogic_core::tlv::{KekSlotEntry, Vault};
-use fidelogic_core::vault_create::create_vault;
+use fidelogic_core::vault_create::{create_vault, new_password_slot, replace_slot};
 use fidelogic_core::vault_load::load_vault;
-use fidelogic_core::zeroize::{SecretBytes, SecretVec};
+use fidelogic_core::zeroize::{SecretBytes, SecretVec, volatile_zeroize};
 use fidelogic_core::{CipherSuiteId, VaultCipher};
 
 use crate::WasmStatusCode;
+use crate::entries::with_replaced_slots;
 use crate::handle_table::{HandleTable, MAX_SESSIONS, SessionHandle};
 
 /// Wasm で受け付ける Slot 0 の `m_cost` の上限 (KiB 単位、128 MiB)。
@@ -114,12 +132,154 @@ pub(crate) fn unlock_with_recovery_code(
     input: &[u8],
 ) -> Result<(), WasmStatusCode> {
     table.unlock(handle, |engine, vault| {
-        let mut code = SecretBytes::<RECOVERY_CODE_LEN>::zero();
-        parse_recovery_code(input, code.as_mut_bytes())
-            .map_err(|_| VaultError::AuthenticationFailed)?;
+        let code = read_recovery_code(input)?;
         engine.unlock_vault_with_credential(vault, SlotCredential::recovery(code.as_slice()))?;
         authenticate_entries(engine, vault)
     })
+}
+
+/// 解錠状態のセッションを、利用者が入力したパスワードで再認証する。手順はモジュール doc のとおりである。
+///
+/// # Errors
+///
+/// - `handle` が無効な場合と、`Unlocked` でない場合は [`WasmStatusCode::InvalidState`]。鍵導出はしない。
+/// - 正準化、スロットの開き直し、DEK の比較のいずれかの失敗は [`WasmStatusCode::AuthenticationFailed`]。
+///   連続失敗数が上限に達したセッションは、施錠する。
+pub(crate) fn reauth_with_password(
+    table: &mut SessionTable,
+    handle: SessionHandle,
+    input: &[u8],
+) -> Result<(), WasmStatusCode> {
+    table.reauth(handle, |engine, vault| {
+        let password =
+            canonicalize_password(input).map_err(|()| VaultError::AuthenticationFailed)?;
+        verify_credential(engine, vault, SlotCredential::password(password.as_slice()))
+    })
+}
+
+/// 解錠状態のセッションを、利用者が入力したリカバリーコードで再認証する。手順はモジュール doc のとおりである。
+///
+/// # Errors
+///
+/// [`reauth_with_password`] と同じ。
+pub(crate) fn reauth_with_recovery_code(
+    table: &mut SessionTable,
+    handle: SessionHandle,
+    input: &[u8],
+) -> Result<(), WasmStatusCode> {
+    table.reauth(handle, |engine, vault| {
+        let code = read_recovery_code(input)?;
+        verify_credential(engine, vault, SlotCredential::recovery(code.as_slice()))
+    })
+}
+
+/// 解錠状態のセッションの Slot 0 (マスターパスワード) を、新しいパスワードで作り直す。
+///
+/// 特権操作で、再認証が窓の中にあるときだけ実行する。DEK は変えず、Slot 0 だけを、作成と同じ規則で
+/// 作り直して、セッションの Vault の同じ位置に置く。他のスロットとヘッダーは変えない。
+/// マニフェストはスロットの構成に結び付くため、全エントリを同じ世代で暗号化し直す (`entries::with_replaced_slots`)。
+/// ファイルへの書き出しは、次の保存 (`vault_seal`) が行う。
+///
+/// # Args
+///
+/// - `input`: 正準化前の新しいパスワード。
+/// - `params`: 新しい Slot 0 の鍵導出パラメータ。
+/// - `fill_random`: Slot 0 のソルト、ノンスの順に読み、続けて、エントリを暗号化し直すための乱数を読む。
+///
+/// # Errors
+///
+/// - ハンドルが無効な場合、`Unlocked` でない場合、再認証が無いか窓の外の場合は [`WasmStatusCode::InvalidState`]。
+///   パスワードの正準化も、乱数と鍵導出も行わず、セッションは変わらない。
+/// - 新しいパスワードが UTF-8 でない場合と、正準化で拒否された場合は [`WasmStatusCode::InvalidParameter`]。
+/// - 乱数源の失敗は [`WasmStatusCode::SystemError`]、鍵導出と暗号化の失敗は [`WasmStatusCode::ExecutionFailed`]。
+///
+/// どのエラーでも、セッションの Vault は変えず、時刻の状態も進めない。
+pub(crate) fn change_password<R>(
+    table: &mut SessionTable,
+    handle: SessionHandle,
+    input: &[u8],
+    params: &Argon2Params,
+    mut fill_random: R,
+) -> Result<(), WasmStatusCode>
+where
+    R: FnMut(&mut [u8]) -> Result<(), SystemError>,
+{
+    table.privileged(handle, |engine, vault| {
+        let password =
+            canonicalize_password(input).map_err(|()| WasmStatusCode::InvalidParameter)?;
+        let dek = engine.dek().map_err(|_| WasmStatusCode::InvalidState)?;
+        let slot = new_password_slot(
+            dek,
+            &vault.header,
+            password.as_slice(),
+            params,
+            &mut fill_random,
+        )
+        .map_err(|error| match error {
+            VaultError::System(_) => WasmStatusCode::SystemError,
+            _ => WasmStatusCode::ExecutionFailed,
+        })?;
+        let mut slots = vault.slots.clone();
+        replace_slot(&mut slots, slot);
+        // マニフェストがスロットの構成に結び付くため、エントリも同じ世代で暗号化し直す。
+        let suite = CipherSuiteId::from_u8(vault.header.suite_id)
+            .map_err(|_| WasmStatusCode::ExecutionFailed)?;
+        let cipher = VaultCipher::new(suite, dek.as_bytes());
+        let rebuilt = with_replaced_slots(&cipher, vault, slots, fill_random)?;
+        // Slot 0 が無かった Vault でも、以後の解錠で使えるように、健全性を有効にする。
+        // 失敗しうる処理は、すべてここより前に終える。失敗時に、Vault もスロットの健全性も変えないため。
+        engine
+            .set_slot_status(SlotKind::Argon2id, SlotStatus::Valid)
+            .map_err(|_| WasmStatusCode::InvalidState)?;
+        *vault = rebuilt;
+        Ok(())
+    })
+}
+
+/// 利用者が入力したリカバリーコードを、正準形に読み取る。
+///
+/// 読み取りに失敗した場合は、途中まで書いた正準形を消去して [`VaultError::AuthenticationFailed`] を返す。
+/// コアの [`parse_recovery_code`] も失敗時に消去するが、呼び出し元が複数になると最適化が同関数を
+/// 取り込まなくなるため、各エクスポートの本体に消去が残るよう、ここでも消去する。
+/// 呼び出し元ごとに展開する。
+#[inline(always)]
+fn read_recovery_code(input: &[u8]) -> Result<SecretBytes<RECOVERY_CODE_LEN>, VaultError> {
+    let mut code = SecretBytes::<RECOVERY_CODE_LEN>::zero();
+    if parse_recovery_code(input, code.as_mut_bytes()).is_err() {
+        volatile_zeroize(code.as_mut_bytes());
+        return Err(VaultError::AuthenticationFailed);
+    }
+    Ok(code)
+}
+
+/// 一時の状態機械で `credential` のスロットを開き、得た DEK がセッションの DEK と一致することを確かめる。
+///
+/// 一時の状態機械は、戻る前に DEK ごと消去する。
+/// 呼び出し元ごとに展開する。[`deks_match`] の呼び出し元が 1 つになると、最適化がその関数を取り込み、
+/// 比較と、その後の分岐が同じ関数に入る。
+#[inline(always)]
+fn verify_credential(
+    engine: &VaultEngine,
+    vault: &Vault,
+    credential: SlotCredential<'_>,
+) -> Result<(), VaultError> {
+    let mut probe = VaultEngine::from_slot_entries(&vault.slots);
+    probe.unlock_vault_with_credential(vault, credential)?;
+    if deks_match(engine.dek()?, probe.dek()?) {
+        Ok(())
+    } else {
+        Err(VaultError::AuthenticationFailed)
+    }
+}
+
+/// 2 つの DEK が一致するかを、定数時間で判定する。
+///
+/// 比較は分岐を持たない。結果の `bool` への変換と、その結果による分岐は、呼び出し元で行う。
+/// 比較とその後の分岐が同じ関数に入ると、逆アセンブル検査が比較の関数に分岐を見つけるため、
+/// インライン化せず、独立した関数として残す。
+#[inline(never)]
+fn deks_match(a: &SecretBytes<DEK_LEN>, b: &SecretBytes<DEK_LEN>) -> bool {
+    ct_eq_32(a.as_bytes(), b.as_bytes()).into()
 }
 
 /// 利用者が入力したパスワードで、新しい Vault を作る。
@@ -266,6 +426,11 @@ mod tests {
 
     /// [`sample_vault`] に、2 チャンクになるエントリ 1 件を封入した Vault。
     fn vault_with_entry() -> Result<Vault, String> {
+        vault_with_entry_and_records(&[])
+    }
+
+    /// [`vault_with_entry`] に、未知のレコード `records` を加えた Vault。
+    fn vault_with_entry_and_records(records: &[TlvRecord]) -> Result<Vault, String> {
         let vault = sample_vault()?;
         let mut engine = VaultEngine::from_slot_entries(&vault.slots);
         engine
@@ -284,7 +449,7 @@ mod tests {
             &cipher,
             vault.header,
             vault.slots.clone(),
-            &vault.records,
+            records,
             &[entry],
             counting_source(&mut Vec::new()),
         )
@@ -776,5 +941,713 @@ mod tests {
                 failing + 1
             );
         }
+    }
+
+    // 再認証のテスト。
+
+    use crate::handle_table::TimingConfig;
+
+    /// 失敗の上限を `failure_limit` にした、解錠状態のセッション。
+    fn unlocked_with_failure_limit(
+        failure_limit: u32,
+    ) -> Result<(SessionTable, SessionHandle), String> {
+        let mut table = SessionTable::new();
+        let config = TimingConfig::new(1_000, 1_000, failure_limit, false)
+            .ok_or_else(|| String::from("設定の範囲の確認に失敗。"))?;
+        table
+            .set_config(config)
+            .map_err(|code| format!("{code:?}"))?;
+        let handle = open(&mut table, &sample_bytes()?).map_err(|code| format!("{code:?}"))?;
+        unlock_with_password(&mut table, handle, PASSWORD).map_err(|code| format!("{code:?}"))?;
+        Ok((table, handle))
+    }
+
+    #[test]
+    fn test_reauth_succeeds_with_password_and_recovery_code() -> TestResult {
+        let (mut table, handle) = start(Start::Unlocked)?;
+        assert_eq!(
+            reauth_with_password(&mut table, handle, PASSWORD),
+            Ok(()),
+            "パスワードでの再認証に失敗。"
+        );
+        assert_eq!(
+            reauth_with_recovery_code(&mut table, handle, RECOVERY_CODE),
+            Ok(()),
+            "リカバリーコードでの再認証に失敗。"
+        );
+        assert_eq!(
+            reauth_with_recovery_code(&mut table, handle, b"fl000 ooooo 00000 00000 00000 000i4"),
+            Ok(()),
+            "区切りと読み替えを含むリカバリーコードでの再認証に失敗。"
+        );
+        assert_eq!(
+            table.state(handle).ok(),
+            Some(VaultState::Unlocked),
+            "再認証の後も解錠状態であることの確認に失敗。"
+        );
+        // 再認証は DEK を変えず、エントリの認証も引き続き通る。
+        let authenticated = table
+            .with_unlocked(handle, |dek, vault| {
+                let suite = CipherSuiteId::from_u8(vault.header.suite_id).ok()?;
+                let cipher = VaultCipher::new(suite, dek.as_bytes());
+                open_entries(&cipher, vault).ok().map(drop)
+            })
+            .map_err(|code| format!("{code:?}"))?;
+        assert_eq!(
+            authenticated,
+            Some(()),
+            "再認証の後のエントリの認証に失敗。"
+        );
+        Ok(())
+    }
+
+    /// 資格情報を受け取る再認証の関数。
+    type Reauth = fn(&mut SessionTable, SessionHandle, &[u8]) -> Result<(), WasmStatusCode>;
+
+    #[test]
+    fn test_reauth_failures_are_uniform_and_lock_at_limit() -> TestResult {
+        let cases: [(&str, Reauth, &[u8]); 8] = [
+            ("誤ったパスワード", reauth_with_password, b"wrong password"),
+            ("空のパスワード", reauth_with_password, b""),
+            ("UTF-8 でないパスワード", reauth_with_password, b"\xff\xfe"),
+            (
+                "正準化で拒否されるパスワード",
+                reauth_with_password,
+                b"tab\tpassword",
+            ),
+            (
+                "別のリカバリーコード",
+                reauth_with_recovery_code,
+                OTHER_RECOVERY_CODE,
+            ),
+            (
+                "チェックサムの誤り",
+                reauth_with_recovery_code,
+                b"FL000-00000-00000-00000-00000-00015",
+            ),
+            ("文字数の誤り", reauth_with_recovery_code, b"FL000-00000"),
+            (
+                "使えない文字",
+                reauth_with_recovery_code,
+                b"FL000-00000-00000-00000-00000-0001U",
+            ),
+        ];
+        for (name, reauth, input) in cases {
+            let (mut table, handle) = unlocked_with_failure_limit(3)?;
+            for count in 1..=2 {
+                assert_eq!(
+                    reauth(&mut table, handle, input),
+                    Err(AUTH_FAILED),
+                    "{name}の{count}回目の失敗の報告に失敗。"
+                );
+                assert_eq!(
+                    table.state(handle).ok(),
+                    UNLOCKED,
+                    "{name}の{count}回目の失敗の後も解錠状態であることの確認に失敗。"
+                );
+            }
+            assert_eq!(
+                reauth(&mut table, handle, input),
+                Err(AUTH_FAILED),
+                "{name}の上限に達した失敗の報告に失敗。"
+            );
+            assert_eq!(
+                table.state(handle).ok(),
+                LOCKED,
+                "{name}の上限での施錠に失敗。"
+            );
+            assert_eq!(
+                reauth_with_password(&mut table, handle, PASSWORD),
+                Err(INVALID_STATE),
+                "{name}の施錠の後の再認証の拒否に失敗。"
+            );
+            assert_eq!(
+                unlock_with_password(&mut table, handle, PASSWORD),
+                Ok(()),
+                "{name}の施錠の後の解錠に失敗。"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_reauth_success_resets_consecutive_failures() -> TestResult {
+        let (mut table, handle) = unlocked_with_failure_limit(3)?;
+        for _ in 0..2 {
+            assert_eq!(
+                reauth_with_password(&mut table, handle, b"wrong password"),
+                Err(AUTH_FAILED),
+                "失敗の報告に失敗。"
+            );
+        }
+        assert_eq!(
+            reauth_with_password(&mut table, handle, PASSWORD),
+            Ok(()),
+            "成功した再認証に失敗。"
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                reauth_with_recovery_code(&mut table, handle, OTHER_RECOVERY_CODE),
+                Err(AUTH_FAILED),
+                "成功の後の失敗の報告に失敗。"
+            );
+        }
+        assert_eq!(
+            table.state(handle).ok(),
+            UNLOCKED,
+            "成功による連続失敗数の復帰の確認に失敗。"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_reauth_requires_unlocked_session() -> TestResult {
+        for at in [Start::Locked, Start::Destroyed] {
+            let (mut table, handle) = start(at)?;
+            for reauth in [reauth_with_password as Reauth, reauth_with_recovery_code] {
+                for input in [PASSWORD, RECOVERY_CODE, b"wrong password".as_slice()] {
+                    assert_eq!(
+                        reauth(&mut table, handle, input),
+                        Err(INVALID_STATE),
+                        "{at:?} での再認証の拒否に失敗。"
+                    );
+                }
+            }
+            assert_eq!(
+                table.state(handle).ok(),
+                (!matches!(at, Start::Destroyed)).then_some(VaultState::Locked),
+                "{at:?} での拒否の後の状態の確認に失敗。"
+            );
+        }
+        Ok(())
+    }
+
+    /// 乱数が全バイト 0x55 で、DEK だけが [`sample_vault`] と異なる Vault。パスワードとリカバリーコードは同じである。
+    fn vault_with_other_dek() -> Result<Vec<u8>, String> {
+        let mut code = [0u8; RECOVERY_CODE_LEN];
+        parse_recovery_code(RECOVERY_CODE, &mut code).map_err(|error| format!("{error}"))?;
+        create_vault(
+            PASSWORD,
+            &code,
+            &Argon2Params::fast_test(),
+            |destination: &mut [u8]| {
+                destination.fill(0x55);
+                Ok(())
+            },
+        )
+        .map_err(|error| format!("{error}"))
+    }
+
+    /// セッションの DEK を複写して返す。
+    fn dek_of(table: &mut SessionTable, handle: SessionHandle) -> Result<[u8; 32], String> {
+        table
+            .with_unlocked(handle, |dek, _| *dek.as_bytes())
+            .map_err(|code| format!("{code:?}"))
+    }
+
+    #[test]
+    fn test_reauth_rejects_credential_that_opens_a_different_dek() -> TestResult {
+        let (mut table, handle) = start(Start::Unlocked)?;
+        let other_bytes = vault_with_other_dek()?;
+        // 同じパスワードで解錠できる別の Vault の DEK は、セッションの DEK と異なる。
+        let mut other_table = SessionTable::new();
+        let other_handle =
+            open(&mut other_table, &other_bytes).map_err(|code| format!("{code:?}"))?;
+        unlock_with_password(&mut other_table, other_handle, PASSWORD)
+            .map_err(|code| format!("{code:?}"))?;
+        assert_ne!(
+            dek_of(&mut table, handle)?,
+            dek_of(&mut other_table, other_handle)?,
+            "異なる DEK であることの確認に失敗。"
+        );
+
+        // セッションの DEK はそのままで、スロットだけを別の DEK を包んだものに差し替える。
+        let other_slots = load_vault(&other_bytes)
+            .map_err(|error| format!("{error}"))?
+            .slots;
+        table
+            .with_unlocked(handle, |_, vault| vault.slots = other_slots)
+            .map_err(|code| format!("{code:?}"))?;
+        let cases: [(Reauth, &[u8]); 2] = [
+            (reauth_with_password, PASSWORD),
+            (reauth_with_recovery_code, RECOVERY_CODE),
+        ];
+        for (reauth, input) in cases {
+            assert_eq!(
+                reauth(&mut table, handle, input),
+                Err(AUTH_FAILED),
+                "別の DEK を包んだスロットでの再認証の拒否に失敗。"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_reauth_rejects_when_credential_slot_is_missing() -> TestResult {
+        use fidelogic_core::envelope::SLOT_ID_RECOVERY;
+
+        let cases: [(Reauth, &[u8], u8); 2] = [
+            (reauth_with_password, PASSWORD, SLOT_ID_ARGON2ID),
+            (reauth_with_recovery_code, RECOVERY_CODE, SLOT_ID_RECOVERY),
+        ];
+        for (reauth, input, slot_id) in cases {
+            let (mut table, handle) = start(Start::Unlocked)?;
+            table
+                .with_unlocked(handle, |_, vault| {
+                    vault.slots.retain(|slot| slot.slot_id() != slot_id);
+                })
+                .map_err(|code| format!("{code:?}"))?;
+            assert_eq!(
+                reauth(&mut table, handle, input),
+                Err(AUTH_FAILED),
+                "スロット {slot_id} が無い Vault での再認証の拒否に失敗。"
+            );
+            assert_eq!(
+                table.state(handle).ok(),
+                Some(VaultState::Unlocked),
+                "失敗の上限に達しない拒否の後の状態の確認に失敗。"
+            );
+        }
+        Ok(())
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// 任意のバイト列 (長さ 0 を含む) の再認証は、パニックせず、認証の失敗で拒否され、解錠状態を保つ。
+        #[test]
+        fn prop_reauth_rejects_arbitrary_input(
+            input in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..300),
+            use_recovery_code in proptest::prelude::any::<bool>(),
+        ) {
+            let (mut table, handle) = unlocked_with_failure_limit(1_000)
+                .map_err(proptest::test_runner::TestCaseError::fail)?;
+            let result = if use_recovery_code {
+                reauth_with_recovery_code(&mut table, handle, &input)
+            } else {
+                reauth_with_password(&mut table, handle, &input)
+            };
+            proptest::prop_assert_eq!(result, Err(AUTH_FAILED));
+            proptest::prop_assert_eq!(table.state(handle).ok(), Some(VaultState::Unlocked));
+        }
+    }
+
+    // パスワードの変更のテスト。
+
+    const NEW_PASSWORD: &[u8] = b"a completely different password";
+
+    /// Slot 0 の作り直しで使う、高速な鍵導出パラメータ。
+    fn change_params() -> Argon2Params {
+        Argon2Params::fast_test()
+    }
+
+    /// `config` を設定した、再認証を済ませた解錠状態のセッション。`vault_bytes` を読み込む。
+    fn reauthenticated(
+        config: TimingConfig,
+        vault_bytes: &[u8],
+    ) -> Result<(SessionTable, SessionHandle), String> {
+        let mut table = SessionTable::new();
+        table
+            .set_config(config)
+            .map_err(|code| format!("{code:?}"))?;
+        let handle = open(&mut table, vault_bytes).map_err(|code| format!("{code:?}"))?;
+        unlock_with_password(&mut table, handle, PASSWORD).map_err(|code| format!("{code:?}"))?;
+        reauth_with_password(&mut table, handle, PASSWORD).map_err(|code| format!("{code:?}"))?;
+        Ok((table, handle))
+    }
+
+    fn default_config() -> Result<TimingConfig, String> {
+        // 無操作の上限は、窓より十分に大きくする。窓の外での拒否を、無操作の施錠と区別するため。
+        TimingConfig::new(100_000, 1_000, 5, false)
+            .ok_or_else(|| String::from("設定の範囲の確認に失敗。"))
+    }
+
+    /// セッションの Vault のスロットの識別子と内容の組。
+    fn slot_snapshot(
+        table: &mut SessionTable,
+        handle: SessionHandle,
+    ) -> Result<Vec<(u8, Vec<u8>)>, String> {
+        table
+            .with_unlocked(handle, |_, vault| {
+                vault
+                    .slots
+                    .iter()
+                    .map(|slot| (slot.slot_id(), slot.wrapped_dek().to_vec()))
+                    .collect()
+            })
+            .map_err(|code| format!("{code:?}"))
+    }
+
+    /// セッションの Vault 全体 (ヘッダー、スロット、未知のレコード、エントリ) を直列化したバイト列。
+    fn vault_snapshot(table: &mut SessionTable, handle: SessionHandle) -> Result<Vec<u8>, String> {
+        table
+            .with_unlocked(handle, |_, vault| {
+                serialize(vault).map_err(|error| format!("{error}"))
+            })
+            .map_err(|code| format!("{code:?}"))?
+    }
+
+    /// 保存して直列化した Vault のバイト列。世代は進む。
+    fn sealed_bytes(table: &mut SessionTable, handle: SessionHandle) -> Result<Vec<u8>, String> {
+        let epoch = table
+            .with_unlocked(handle, |_, vault| vault.header.epoch_id)
+            .map_err(|code| format!("{code:?}"))?;
+        crate::entries::seal(
+            table,
+            handle,
+            epoch,
+            counting_source(&mut Vec::new()),
+            |bytes| Ok(bytes.to_vec()),
+        )
+        .map_err(|code| format!("保存に失敗: {code:?}"))
+    }
+
+    #[test]
+    fn test_change_password_requires_valid_reauthentication() -> TestResult {
+        let bytes = serialize(&vault_with_entry()?).map_err(|error| format!("{error}"))?;
+        let config = default_config()?;
+        let cases: [&str; 4] = ["再認証が無い", "窓の外", "施錠状態", "無操作の期限"];
+        for case in cases {
+            let mut table = SessionTable::new();
+            table
+                .set_config(config)
+                .map_err(|code| format!("{code:?}"))?;
+            let handle = open(&mut table, &bytes).map_err(|code| format!("{code:?}"))?;
+            unlock_with_password(&mut table, handle, PASSWORD)
+                .map_err(|code| format!("{code:?}"))?;
+            let before = vault_snapshot(&mut table, handle)?;
+            // 施錠した後は、Vault を読めないため、不変の確認は施錠しないケースに限る。
+            let mut snapshot = Some(before);
+            match case {
+                "窓の外" => {
+                    reauth_with_password(&mut table, handle, PASSWORD)
+                        .map_err(|code| format!("{code:?}"))?;
+                    // 窓 (1,000) に届く。無操作の上限 (100,000) には届かない。
+                    table.elapse(1_000);
+                }
+                "施錠状態" => {
+                    reauth_with_password(&mut table, handle, PASSWORD)
+                        .map_err(|code| format!("{code:?}"))?;
+                    table.lock(handle).map_err(|code| format!("{code:?}"))?;
+                    snapshot = None;
+                }
+                "無操作の期限" => {
+                    reauth_with_password(&mut table, handle, PASSWORD)
+                        .map_err(|code| format!("{code:?}"))?;
+                    // 無操作の上限に届くと、セッションが施錠される。
+                    table.elapse(100_000);
+                    snapshot = None;
+                }
+                _ => {}
+            }
+            // 入力の形式の誤りがあっても、先に状態の誤りで拒否され、乱数も読まない。
+            for input in [NEW_PASSWORD, b"\xff\xfe".as_slice()] {
+                let mut lengths = Vec::new();
+                let result = change_password(
+                    &mut table,
+                    handle,
+                    input,
+                    &change_params(),
+                    counting_source(&mut lengths),
+                );
+                assert_eq!(
+                    result,
+                    Err(WasmStatusCode::InvalidState),
+                    "{case}での拒否に失敗。"
+                );
+                assert!(
+                    lengths.is_empty(),
+                    "{case}で乱数を読まないことの確認に失敗。"
+                );
+            }
+            if let Some(snapshot) = snapshot {
+                assert_eq!(
+                    vault_snapshot(&mut table, handle)?,
+                    snapshot,
+                    "{case}で Vault が変わらないことの確認に失敗。"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// 未知のレコードのタグと生バイト列の列と、全エントリの識別子と平文の組の列。
+    type ContentsSnapshot = (Vec<(u8, Vec<u8>)>, Vec<([u8; 16], Vec<u8>)>);
+
+    /// セッションの Vault の、未知のレコードと、全エントリの識別子と平文の組。
+    fn contents_snapshot(
+        table: &mut SessionTable,
+        handle: SessionHandle,
+    ) -> Result<ContentsSnapshot, String> {
+        table
+            .with_unlocked(handle, |dek, vault| {
+                let suite = CipherSuiteId::from_u8(vault.header.suite_id)
+                    .map_err(|error| format!("{error}"))?;
+                let cipher = VaultCipher::new(suite, dek.as_bytes());
+                let opened = open_entries(&cipher, vault).map_err(|error| format!("{error}"))?;
+                let entries = opened
+                    .iter()
+                    .map(|entry| (entry.entry_id, entry.data.as_slice().to_vec()))
+                    .collect();
+                let unknown = vault
+                    .records
+                    .iter()
+                    .filter_map(|record| {
+                        record
+                            .raw_bytes()
+                            .map(|raw_bytes| (record.tag(), raw_bytes.to_vec()))
+                    })
+                    .collect();
+                Ok((unknown, entries))
+            })
+            .map_err(|code| format!("{code:?}"))?
+    }
+
+    #[test]
+    fn test_changed_password_unlocks_saved_vault_and_other_slots_stay() -> TestResult {
+        let unknown =
+            TlvRecord::new_unknown(0x7e, b"keep".to_vec()).map_err(|error| format!("{error}"))?;
+        let bytes = serialize(&vault_with_entry_and_records(&[unknown])?)
+            .map_err(|error| format!("{error}"))?;
+        let (mut table, handle) = reauthenticated(default_config()?, &bytes)?;
+        let before = slot_snapshot(&mut table, handle)?;
+        let contents_before = contents_snapshot(&mut table, handle)?;
+        assert_eq!(
+            contents_before.0.len(),
+            1,
+            "未知のレコードを持つ Vault の準備に失敗。"
+        );
+        let dek_before = dek_of(&mut table, handle)?;
+        let header_before = table
+            .with_unlocked(handle, |_, vault| {
+                (
+                    vault.header.version,
+                    vault.header.suite_id,
+                    vault.header.epoch_id,
+                )
+            })
+            .map_err(|code| format!("{code:?}"))?;
+
+        let mut lengths = Vec::new();
+        change_password(
+            &mut table,
+            handle,
+            NEW_PASSWORD,
+            &change_params(),
+            counting_source(&mut lengths),
+        )
+        .map_err(|code| format!("{code:?}"))?;
+        assert_eq!(
+            lengths.get(..2),
+            Some([16, 24].as_slice()),
+            "Slot 0 の乱数の要求 (ソルト、ノンス) の確認に失敗。"
+        );
+        assert!(
+            lengths.len() > 2,
+            "エントリの暗号化し直しの乱数の要求の確認に失敗。"
+        );
+
+        let after = slot_snapshot(&mut table, handle)?;
+        assert_eq!(
+            after.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            before.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "スロットの識別子と順序が変わらないことの確認に失敗。"
+        );
+        assert_ne!(after.first(), before.first(), "Slot 0 の更新の確認に失敗。");
+        assert_eq!(
+            after.get(1..),
+            before.get(1..),
+            "Slot 0 以外が変わらないことの確認に失敗。"
+        );
+        assert_eq!(
+            dek_of(&mut table, handle)?,
+            dek_before,
+            "DEK が変わらないことの確認に失敗。"
+        );
+        let header_after = table
+            .with_unlocked(handle, |_, vault| {
+                (
+                    vault.header.version,
+                    vault.header.suite_id,
+                    vault.header.epoch_id,
+                )
+            })
+            .map_err(|code| format!("{code:?}"))?;
+        assert_eq!(
+            header_after, header_before,
+            "ヘッダーが変わらないことの確認に失敗。"
+        );
+        assert_eq!(
+            contents_snapshot(&mut table, handle)?,
+            contents_before,
+            "未知のレコードとエントリの平文が変わらないことの確認に失敗。"
+        );
+
+        // 保存した Vault は、新しいパスワードとリカバリーコードで解錠でき、古いパスワードでは解錠できない。
+        let saved = sealed_bytes(&mut table, handle)?;
+        let cases: [(&str, Result<(), WasmStatusCode>); 3] = [
+            ("新しいパスワード", Ok(())),
+            ("リカバリーコード", Ok(())),
+            ("古いパスワード", Err(AUTH_FAILED)),
+        ];
+        for (label, expected) in cases {
+            let mut fresh = SessionTable::new();
+            let opened = open(&mut fresh, &saved).map_err(|code| format!("{code:?}"))?;
+            let result = match label {
+                "新しいパスワード" => {
+                    unlock_with_password(&mut fresh, opened, NEW_PASSWORD)
+                }
+                "リカバリーコード" => {
+                    unlock_with_recovery_code(&mut fresh, opened, RECOVERY_CODE)
+                }
+                _ => unlock_with_password(&mut fresh, opened, PASSWORD),
+            };
+            assert_eq!(result, expected, "{label}での解錠の確認に失敗。");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_failed_change_keeps_vault_and_reauthentication() -> TestResult {
+        let bytes = serialize(&vault_with_entry()?).map_err(|error| format!("{error}"))?;
+        // 乱数の要求の総数 (Slot 0 の 2 回と、エントリの暗号化し直し) を、別のセッションで数える。
+        let total_requests = {
+            let (mut counted, counted_handle) = reauthenticated(default_config()?, &bytes)?;
+            let mut lengths = Vec::new();
+            change_password(
+                &mut counted,
+                counted_handle,
+                NEW_PASSWORD,
+                &change_params(),
+                counting_source(&mut lengths),
+            )
+            .map_err(|code| format!("{code:?}"))?;
+            lengths.len()
+        };
+        // 1 回で使い切る設定でも、失敗は再認証を使い切らない。
+        let config = TimingConfig::new(1_000, 1_000, 5, true)
+            .ok_or_else(|| String::from("設定の範囲の確認に失敗。"))?;
+        let (mut table, handle) = reauthenticated(config, &bytes)?;
+        let before = vault_snapshot(&mut table, handle)?;
+
+        let mut lengths = Vec::new();
+        assert_eq!(
+            change_password(
+                &mut table,
+                handle,
+                b"\xff\xfe",
+                &change_params(),
+                counting_source(&mut lengths),
+            ),
+            Err(WasmStatusCode::InvalidParameter),
+            "UTF-8 でないパスワードの拒否に失敗。"
+        );
+        assert!(
+            lengths.is_empty(),
+            "拒否の前に乱数を読まないことの確認に失敗。"
+        );
+
+        for failing in 0..total_requests {
+            let mut requests = 0usize;
+            let source = |destination: &mut [u8]| -> Result<(), SystemError> {
+                if requests == failing {
+                    return Err(SystemError::EntropySourceFailed);
+                }
+                requests += 1;
+                destination.fill(1);
+                Ok(())
+            };
+            assert_eq!(
+                change_password(&mut table, handle, NEW_PASSWORD, &change_params(), source),
+                Err(WasmStatusCode::SystemError),
+                "{} 回目の乱数の失敗の報告に失敗。",
+                failing + 1
+            );
+        }
+        assert_eq!(
+            vault_snapshot(&mut table, handle)?,
+            before,
+            "失敗の後に Vault が変わらないことの確認に失敗。"
+        );
+
+        change_password(
+            &mut table,
+            handle,
+            NEW_PASSWORD,
+            &change_params(),
+            counting_source(&mut Vec::new()),
+        )
+        .map_err(|code| format!("再認証が使い切られていた: {code:?}"))?;
+        assert_eq!(
+            change_password(
+                &mut table,
+                handle,
+                NEW_PASSWORD,
+                &change_params(),
+                counting_source(&mut Vec::new()),
+            ),
+            Err(WasmStatusCode::InvalidState),
+            "1 回で使い切る設定での 2 回目の拒否に失敗。"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_change_adds_slot0_when_vault_has_none() -> TestResult {
+        // マニフェストはスロットの構成に結び付くため、Slot 2 だけを持つ Vault は、正規の手順で組み立てる。
+        let vault = sample_vault()?;
+        let mut engine = VaultEngine::from_slot_entries(&vault.slots);
+        engine
+            .unlock_vault_with_credential(&vault, SlotCredential::password(PASSWORD))
+            .map_err(|error| format!("{error}"))?;
+        let dek = engine.dek().map_err(|error| format!("{error}"))?;
+        let mut code = [0u8; RECOVERY_CODE_LEN];
+        parse_recovery_code(RECOVERY_CODE, &mut code).map_err(|error| format!("{error}"))?;
+        let recovery_slot = fidelogic_core::vault_create::new_recovery_slot(
+            dek,
+            &vault.header,
+            &code,
+            &mut counting_source(&mut Vec::new()),
+        )
+        .map_err(|error| format!("{error}"))?;
+        let cipher = VaultCipher::new(CipherSuiteId::XChaCha20Poly1305, dek.as_bytes());
+        let slot2_only = seal_vault(
+            &cipher,
+            vault.header,
+            vec![recovery_slot],
+            &[],
+            &[],
+            counting_source(&mut Vec::new()),
+        )
+        .map_err(|error| format!("{error}"))?;
+        let bytes = serialize(&slot2_only).map_err(|error| format!("{error}"))?;
+        let mut table = SessionTable::new();
+        let handle = open(&mut table, &bytes).map_err(|code| format!("{code:?}"))?;
+        unlock_with_recovery_code(&mut table, handle, RECOVERY_CODE)
+            .map_err(|code| format!("リカバリーコードでの解錠に失敗: {code:?}"))?;
+        reauth_with_recovery_code(&mut table, handle, RECOVERY_CODE)
+            .map_err(|code| format!("リカバリーコードでの再認証に失敗: {code:?}"))?;
+        change_password(
+            &mut table,
+            handle,
+            NEW_PASSWORD,
+            &change_params(),
+            counting_source(&mut Vec::new()),
+        )
+        .map_err(|code| format!("{code:?}"))?;
+        let ids: Vec<u8> = slot_snapshot(&mut table, handle)?
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(ids, [2, 0], "Slot 0 が末尾に加わることの確認に失敗。");
+
+        // 施錠した後も、追加した Slot 0 で解錠できる。
+        table.lock(handle).map_err(|code| format!("{code:?}"))?;
+        assert_eq!(
+            unlock_with_password(&mut table, handle, NEW_PASSWORD),
+            Ok(()),
+            "追加した Slot 0 での再解錠に失敗。"
+        );
+        Ok(())
     }
 }

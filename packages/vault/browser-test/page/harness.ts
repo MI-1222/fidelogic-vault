@@ -45,6 +45,8 @@ export interface Monitoring {
   readonly longTasks: number[] | null;
 }
 
+/** パスワードの変更で使う、テスト専用の新しいパスワード。 */
+const NEW_PASSWORD = "changed password for browser";
 const SECRET_FIELDS: readonly SecretFieldName[] = ["password", "totp", "notes"];
 /** 故障を起こす Worker が、実行を続けている間に通知を送るチャンネル。 */
 const LIVENESS_CHANNEL = "fidelogic-fault-liveness";
@@ -196,6 +198,32 @@ async function monitor<T>(
     result,
     { maxGapMs, maxGapPhase, ticks, longTasks: observer === undefined ? null : longTasks },
   ];
+}
+
+/** 無操作の期限と再認証のテストが指定する、`openVault` の設定。 */
+export interface GuardOptions {
+  readonly idleLimitMs?: number;
+  readonly reauthWindowMs?: number;
+  readonly maxReauthFailures?: number;
+  readonly lockOnHidden?: boolean;
+}
+
+/** 無操作の期限と再認証のテストで、操作の間に保つセッション。 */
+let guarded:
+  | {
+      client: VaultClient;
+      session: VaultSession;
+      locked: string[];
+      masterPassword: string;
+    }
+  | undefined;
+
+/** {@link guarded} を返す。無い場合は、操作の順序の誤りとして失敗する。 */
+function guardedState(): NonNullable<typeof guarded> {
+  if (guarded === undefined) {
+    throw new Error("セッションの作成の前に呼び出したことが原因で失敗しました。");
+  }
+  return guarded;
 }
 
 /** 故障の前後で同じページの状態を使うための、クライアントとセッション。 */
@@ -408,6 +436,89 @@ const operations = {
       return { unlockMs, ticksDuringUnlock, entryCount: entries.length };
     });
     return { ...result, ...monitoring };
+  },
+
+  /**
+   * Vault を作り、`options` の設定で開いて、パスワードで解錠する。
+   * SDK が自動で施錠した理由は、{@link operations.guardLocked} で読む。
+   */
+  async guardStart(integrity: string, masterPassword: string, options: GuardOptions) {
+    const client = await loadClient(integrity);
+    const created = await client.createVault(text(masterPassword), () => {});
+    const locked: string[] = [];
+    const session = await client.openVault(created.vault, {
+      ...options,
+      onLocked: (reason) => locked.push(reason),
+    });
+    await session.unlockWithPassword(text(masterPassword));
+    await session.upsertEntry(
+      { title: text("kept entry"), password: text("kept secret") },
+      { now: 1n },
+    );
+    guarded = { client, session, locked, masterPassword };
+  },
+
+  /** SDK が自動で施錠した理由を、通知された順に返す。 */
+  async guardLocked(): Promise<string[]> {
+    return [...guardedState().locked];
+  },
+
+  /**
+   * セッションに操作を行い、失敗を返す。成功した場合は `null`。
+   *
+   * @param operation `list`: 一覧の取得。`reauth`: 正しいパスワードでの再認証。`reauthWrong`: 誤ったパスワードでの再認証。
+   *   `change`: 新しいパスワードへの変更。
+   */
+  async guardTry(operation: "list" | "reauth" | "reauthWrong" | "change") {
+    const { session, masterPassword } = guardedState();
+    switch (operation) {
+      case "list":
+        return failureOf(session.listEntries());
+      case "reauth":
+        return failureOf(session.reauthWithPassword(text(masterPassword)));
+      case "reauthWrong":
+        return failureOf(session.reauthWithPassword(text("wrong password")));
+      case "change":
+        return failureOf(session.changePassword(text(NEW_PASSWORD)));
+    }
+  },
+
+  /**
+   * 変更したパスワードの Vault を保存して施錠し、開き直す。
+   * 新しいパスワードで解錠でき、古いパスワードでは解錠できないことを観測する。
+   */
+  async guardSealAndReopen() {
+    const { client, session, masterPassword } = guardedState();
+    const sealed = await session.seal(session.metadata.epoch);
+    await session.lock();
+    const withNew = await client.openVault(sealed.vault);
+    const newFailure = await failureOf(withNew.unlockWithPassword(text(NEW_PASSWORD)));
+    const entries =
+      newFailure === null
+        ? await Promise.all(
+            (await withNew.listEntries()).map(async (entry) => {
+              const password = await withNew.withSecretField(entry.entryId, "password", (value) =>
+                decoder.decode(value),
+              );
+              return `${decoder.decode(entry.title)}:${password}`;
+            }),
+          )
+        : null;
+    await withNew.lock();
+    const withOld = await client.openVault(sealed.vault);
+    const oldFailure = await failureOf(withOld.unlockWithPassword(text(masterPassword)));
+    await withOld.lock();
+    return { newFailure, entries, oldFailure };
+  },
+
+  /** タブが隠れた出来事 (`hidden`) か、ページを離れる出来事 (`pagehide`) を、ページで起こす。 */
+  async guardPageEvent(kind: "hidden" | "pagehide"): Promise<void> {
+    if (kind === "hidden") {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    } else {
+      window.dispatchEvent(new Event("pagehide"));
+    }
   },
 
   /** 監視の対照として、メインスレッドを指定の時間だけ占有する。 */

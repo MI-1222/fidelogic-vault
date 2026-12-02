@@ -296,10 +296,12 @@ const storeHarness = {
   ): Promise<number | string> {
     const events: string[] = [];
     try {
-      const vault = await OpenedVault.open(fakeClient(kind, events, options), {
-        store: await openStore(kind),
-        lockName,
-      });
+      // 偽のセッションは自動で施錠しないため、通知は何もしない。
+      const vault = await OpenedVault.open(
+        fakeClient(kind, events, options),
+        { store: await openStore(kind), lockName },
+        () => undefined,
+      );
       const id = nextFakeId;
       nextFakeId += 1;
       fakeVaults.set(id, { vault, events, lockName });

@@ -50,6 +50,8 @@ THEORY_FILES=(
   "proofs/Theories/HandleTableGolden.v"
   "proofs/Theories/NonInterference.v"
   "proofs/Theories/PrecisProfile.v"
+  "proofs/Theories/TimedHandleTableFsm.v"
+  "proofs/Theories/TimedHandleTableGolden.v"
   "proofs/Theories/TlvRoundtrip.v"
   "proofs/Theories/TlvSoundness.v"
   "proofs/Theories/TlvTotality.v"

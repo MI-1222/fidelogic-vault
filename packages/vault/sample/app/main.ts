@@ -7,6 +7,7 @@
  */
 import {
   type EntrySummary,
+  type LockReason,
   SessionWorkerError,
   VaultClient,
   VaultError,
@@ -70,6 +71,14 @@ const SAMPLE_MESSAGES: Record<SampleError["code"], string> = {
     "保管先への書き込みに失敗しました。保管先は変わっていないため、もう一度実行できます。",
   unavailable: "この環境では、選んだ保管先を使えません。",
   closed: "施錠した Vault は操作できません。開き直してください。",
+};
+
+/** SDK が自動で施錠した理由ごとの表示。保存していない変更が失われたことを、すべてに含める。 */
+const AUTO_LOCK_MESSAGES: Record<LockReason, string> = {
+  expired:
+    "無操作の期限か再認証の連続失敗により、自動で施錠しました。保存していない変更は失われました。",
+  hidden: "タブが隠れたため、自動で施錠しました。保存していない変更は失われました。",
+  pagehide: "ページを離れたため、自動で施錠しました。保存していない変更は失われました。",
 };
 
 /** 失敗をメッセージとコードにする。 */
@@ -260,6 +269,27 @@ async function closeOpened(): Promise<void> {
   await current?.close();
 }
 
+/**
+ * SDK が自動で施錠したときの後始末。ユーザーの施錠と同じく、画面を戻し、`close` でロックを解放する。
+ *
+ * SDK は Worker を止めるだけで、ロックは解放しない。ここで解放しなければ、画面は解錠状態のまま残り、
+ * 別のタブも同じ Vault を開けない。
+ * `opened` が対象でない場合は、何もしない。ユーザーの施錠や、`pagehide` の `closeOpened` が先に処理した場合である。
+ */
+function handleAutoLocked(reason: LockReason, vault: OpenedVault): void {
+  if (opened !== vault) {
+    return;
+  }
+  closeOpened().then(
+    () => report(AUTO_LOCK_MESSAGES[reason], `autoLocked:${reason}`),
+    (error: unknown) => {
+      // 画面は施錠の状態になっている。施錠の理由も、失敗の表示に添える。
+      const { message, code } = describeFailure(error);
+      report(`${AUTO_LOCK_MESSAGES[reason]}${message}`, code);
+    },
+  );
+}
+
 createForm.addEventListener("submit", (event) => {
   event.preventDefault();
   const password = takeInput(createPassword);
@@ -285,7 +315,11 @@ unlockForm.addEventListener("submit", (event) => {
   const secret = takeInput(unlockSecret);
   void run(async () => {
     try {
-      const candidate = await OpenedVault.open(requireClient(), await selectedTarget());
+      const candidate = await OpenedVault.open(
+        requireClient(),
+        await selectedTarget(),
+        handleAutoLocked,
+      );
       // 解錠の途中でページを離れた場合も、`pagehide` で閉じられるようにする。
       opened = candidate;
       storeSelect.disabled = true;

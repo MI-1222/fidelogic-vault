@@ -86,6 +86,8 @@ if profile == "profile-vault":
         "fidelogic_wasm_vault_decrypt",
         "fidelogic_wasm_vault_unlock_password",
         "fidelogic_wasm_vault_unlock_recovery_code",
+        "fidelogic_wasm_vault_reauth_password",
+        "fidelogic_wasm_vault_reauth_recovery_code",
     ]:
         root_id = resolve_export(sym)
         if not root_id:
@@ -541,12 +543,38 @@ if mode == "with-secrets":
     if not barrier_funcs:
         print(f"Error: [{profile}] subtle のバリア関数を特定できません。", file=sys.stderr)
         sys.exit(1)
-    for sym in ["fidelogic_wasm_vault_unlock_password", "fidelogic_wasm_vault_unlock_recovery_code"]:
+    for sym in [
+        "fidelogic_wasm_vault_unlock_password",
+        "fidelogic_wasm_vault_unlock_recovery_code",
+        "fidelogic_wasm_vault_reauth_password",
+        "fidelogic_wasm_vault_reauth_recovery_code",
+    ]:
         root_id = exports.get(sym)
         if not root_id or root_id not in funcs:
             print(f"Error: [{profile}] 本番シンボル '{sym}' が見つかりません。", file=sys.stderr)
             sys.exit(1)
         verify_tag_comparison(sym, root_id)
+
+    # 再認証は、一時の状態機械で得た DEK とセッションの DEK を比べる。この比較は解錠の経路に無い。
+    # 再認証だけが到達する関数に、バリアを直接呼び、分岐を持たないものがあることを確かめる。
+    # 比較が `subtle` を通らない形 (`==` や `memcmp` など) に置き換わると、その関数が無くなり失敗する。
+    unlock_reachable = set()
+    for sym in ["fidelogic_wasm_vault_unlock_password", "fidelogic_wasm_vault_unlock_recovery_code"]:
+        unlock_reachable |= set(collect_reachable(exports[sym]))
+    for sym in ["fidelogic_wasm_vault_reauth_password", "fidelogic_wasm_vault_reauth_recovery_code"]:
+        reauth_only = set(collect_reachable(exports[sym])) - unlock_reachable
+        dek_compare_funcs = sorted(
+            (
+                fid for fid in reauth_only
+                if fid in funcs and (direct_calls(fid) & barrier_funcs)
+                and not any(branch_pattern.search(line) for line in funcs[fid][1])
+            ),
+            key=lambda x: (len(x), x),
+        )
+        if not dek_compare_funcs:
+            print(f"Error: [{profile}] '{sym}' にだけ到達する、バリアを直接呼び、分岐を持たない関数 (DEK の比較) が検出されませんでした (再認証だけが到達する関数: {sorted(reauth_only)})。", file=sys.stderr)
+            sys.exit(1)
+        print(f"==> [{profile}] [SUCCESS] Verified {sym} compares the DEK through the subtle barrier without branches (funcs {dek_compare_funcs}).")
 
 # 3. 全エクスポートのコールグラフに、浮動小数点の命令と型が無いことの確認.
 # 直接の call だけをたどるため、他の形式の呼び出しと、許可していない本体の無い呼び出し先は、確認できないものとして失敗にする.
@@ -602,9 +630,9 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| Profile | Checked Targets | Result |"
     echo "| :--- | :--- | :--- |"
     echo "| \`profile-lite\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\` | **PASS** |"
-    echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\` (tag ct_eq) | **PASS** |"
+    echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\`, \`fidelogic_wasm_vault_reauth_password\`, \`fidelogic_wasm_vault_reauth_recovery_code\` (tag ct_eq) | **PASS** |"
     echo "| \`profile-lite\` (production) | all exports (floating-point and untraceable calls) | **PASS** |"
-    echo "| \`profile-vault\` (production) | \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\` (tag ct_eq), all exports (floating-point and untraceable calls) | **PASS** |"
+    echo "| \`profile-vault\` (production) | \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\`, \`fidelogic_wasm_vault_reauth_password\`, \`fidelogic_wasm_vault_reauth_recovery_code\` (tag ct_eq; reauth also DEK compare), all exports (floating-point and untraceable calls) | **PASS** |"
     echo ""
     echo "本番ビルドは、解錠の 2 エクスポートのタグの照合の処理の分岐の形と、全エクスポートの浮動小数点の命令と型の有無を確認しました。"
     echo "WebAssembly逆アセンブル解析により、検査用ビルドで、\`constant_time_eq_32\` の呼び出し先の無分岐性と、復号、解錠、鍵共有からの比較関数またはバリアへの到達、タグの照合の処理の分岐の形を確認しました。"

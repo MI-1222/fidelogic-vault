@@ -15,7 +15,7 @@ import {
   LinearMemoryError,
   type MemoryScope,
 } from "./memory.ts";
-import type { MessageEndpoint, SessionRequest, SessionResponse } from "./protocol.ts";
+import type { MessageEndpoint, SessionRequest, SessionResponse, TimingConfig } from "./protocol.ts";
 import { createHostRandom } from "./random.ts";
 
 /** セッションの処理で呼び出す、`profile-vault` のエクスポート。 */
@@ -51,6 +51,17 @@ export interface SessionExports extends AllocatorExports {
   fidelogic_wasm_vault_seal(handle: number, expectedEpoch: bigint, out: number): number;
   fidelogic_wasm_vault_lock(handle: number): number;
   fidelogic_wasm_vault_destroy(handle: number): number;
+  fidelogic_wasm_vault_set_timing(
+    idleLimit: bigint,
+    reauthWindow: bigint,
+    failureLimit: number,
+    singleUse: number,
+  ): number;
+  fidelogic_wasm_vault_elapse(delta: bigint): number;
+  fidelogic_wasm_vault_reauth_password(handle: number, ptr: number, len: number): number;
+  fidelogic_wasm_vault_reauth_recovery_code(handle: number, ptr: number, len: number): number;
+  fidelogic_wasm_vault_change_password(handle: number, ptr: number, len: number): number;
+  fidelogic_wasm_vault_is_unlocked(handle: number): number;
 }
 
 /** モジュールのインスタンス化。 */
@@ -67,6 +78,32 @@ const INVALID_STATE = 5;
 const NO_HANDLE = 0;
 /** エントリの識別子の長さ。 */
 const ENTRY_ID_LEN = 16;
+
+/** 資格情報を受け取る要求と、呼び出すエクスポート。 */
+const CREDENTIAL_EXPORTS = {
+  unlockPassword: "fidelogic_wasm_vault_unlock_password",
+  unlockRecoveryCode: "fidelogic_wasm_vault_unlock_recovery_code",
+  reauthPassword: "fidelogic_wasm_vault_reauth_password",
+  reauthRecoveryCode: "fidelogic_wasm_vault_reauth_recovery_code",
+  changePassword: "fidelogic_wasm_vault_change_password",
+} as const;
+
+/**
+ * 実行の後に、セッションが解錠状態かを確かめる要求。
+ *
+ * 失敗した場合 (経過の通知は成功でも) に、無操作の期限か再認証の連続失敗で施錠した可能性があるものである。
+ */
+const LOCK_CHECKED_OPS: ReadonlySet<SessionRequest["op"]> = new Set<SessionRequest["op"]>([
+  "elapse",
+  "reauthPassword",
+  "reauthRecoveryCode",
+  "changePassword",
+  "listEntries",
+  "getSecretField",
+  "upsertEntry",
+  "deleteEntry",
+  "seal",
+]);
 
 /** 要求の実行の結果。値は、成功した場合に限り持つ。 */
 interface Result {
@@ -208,11 +245,33 @@ class Session {
       this.#post({ type: "allocationFailed", id: request.id });
       return;
     }
-    this.#reply(request.id, result);
+    this.#reply(request.id, result, this.#isLocked(memory, request.op, result.status));
+  }
+
+  /**
+   * 要求の実行の後に、セッションが解錠状態でなくなったかを返す。
+   *
+   * 確かめるのは {@link LOCK_CHECKED_OPS} の要求のうち、失敗したものと経過の通知だけである。
+   * 成功したセッションの操作は、解錠状態でなければ成功しない。
+   */
+  #isLocked(
+    memory: LinearMemory<SessionExports>,
+    op: SessionRequest["op"],
+    status: number,
+  ): boolean {
+    const handle = this.#handle;
+    if (
+      handle === undefined ||
+      !LOCK_CHECKED_OPS.has(op) ||
+      (status === SUCCESS && op !== "elapse")
+    ) {
+      return false;
+    }
+    return memory.call((e) => e.fidelogic_wasm_vault_is_unlocked, handle) === 0;
   }
 
   /** 要求の結果を通知する。値は転送し、送れなかった値は消去する。 */
-  #reply(id: number, { status, output, recoveryCode }: Result): void {
+  #reply(id: number, { status, output, recoveryCode }: Result, locked: boolean): void {
     const values = [output, recoveryCode].filter((value) => value !== undefined);
     try {
       this.#post(
@@ -222,6 +281,7 @@ class Session {
           status,
           ...(output === undefined ? {} : { output: output.buffer }),
           ...(recoveryCode === undefined ? {} : { recoveryCode: recoveryCode.buffer }),
+          ...(locked ? { locked: true } : {}),
         },
         values.map((value) => value.buffer),
       );
@@ -241,19 +301,26 @@ class Session {
       case "createVault":
         return this.#createVault(memory, new Uint8Array(request.secret));
       case "open":
-        return { status: this.#open(memory, new Uint8Array(request.vault)) };
+        return { status: this.#open(memory, new Uint8Array(request.vault), request.timing) };
       case "unlockPassword":
-      case "unlockRecoveryCode": {
-        const unlock =
-          request.op === "unlockPassword"
-            ? "fidelogic_wasm_vault_unlock_password"
-            : "fidelogic_wasm_vault_unlock_recovery_code";
+      case "unlockRecoveryCode":
+      case "reauthPassword":
+      case "reauthRecoveryCode":
+      case "changePassword": {
+        const credential = CREDENTIAL_EXPORTS[request.op];
         const status = memory.scope((scope) => {
           const secret = scope.input(new Uint8Array(request.secret));
-          return memory.call((e) => e[unlock], this.#handle ?? NO_HANDLE, secret.ptr, secret.len);
+          return memory.call(
+            (e) => e[credential],
+            this.#handle ?? NO_HANDLE,
+            secret.ptr,
+            secret.len,
+          );
         });
         return { status };
       }
+      case "elapse":
+        return { status: memory.call((e) => e.fidelogic_wasm_vault_elapse, request.delta) };
       case "listEntries":
         return this.#listEntries(memory);
       case "getSecretField":
@@ -304,9 +371,26 @@ class Session {
     });
   }
 
-  #open(memory: LinearMemory<SessionExports>, vault: Uint8Array): number {
+  #open(
+    memory: LinearMemory<SessionExports>,
+    vault: Uint8Array,
+    timing: TimingConfig | undefined,
+  ): number {
     if (this.#handle !== undefined) {
       return INVALID_STATE;
+    }
+    if (timing !== undefined) {
+      // 設定は、開いているセッションが無い間だけ変えられる。
+      const configured = memory.call(
+        (e) => e.fidelogic_wasm_vault_set_timing,
+        timing.idleLimit,
+        timing.reauthWindow,
+        timing.failureLimit,
+        timing.singleUse ? 1 : 0,
+      );
+      if (configured !== SUCCESS) {
+        return configured;
+      }
     }
     return memory.scope((scope) => {
       const input = scope.input(vault);

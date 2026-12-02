@@ -1318,10 +1318,10 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_open(
     }
 }
 
-/// 入力の領域を検証して `unlock` で解錠し、入力をゼロ消去する。
+/// 入力の領域を検証して `unlock` で解錠、再認証またはパスワードの変更をし、入力をゼロ消去する。
 ///
 /// `unlock` は総称の引数で受け取る。関数ポインタにすると最適化後も間接呼び出しが残り、
-/// 逆アセンブル検査が解錠の処理をたどれない。
+/// 逆アセンブル検査が解錠と再認証の処理をたどれない。
 ///
 /// # Safety
 ///
@@ -1430,6 +1430,61 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_unlock_recovery_code(
 }
 
 #[cfg(feature = "profile-vault")]
+/// 解錠状態のセッションのマスターパスワード (Slot 0) を変える外部 C ABI エクスポート関数。
+///
+/// 特権操作で、直前の再認証 ([`fidelogic_wasm_vault_reauth_password`] または
+/// [`fidelogic_wasm_vault_reauth_recovery_code`]) からの経過が窓 ([`fidelogic_wasm_vault_set_timing`]) 未満の場合だけ実行する。
+/// DEK は変えず、Slot 0 だけを、[`fidelogic_wasm_vault_create`] と同じ規則 (PRECIS で正準化、
+/// [`fidelogic_core::Argon2Params::for_wasm`]) で作り直し、セッションの Vault の同じ位置に置く。
+/// Slot 0 以外のスロットとヘッダーは変えない。ファイルへの書き出しは、次の [`fidelogic_wasm_vault_seal`] が行う。
+/// 乱数 (ソルトとノンス) はホストの `env.fidelogic_host_random` から読む。
+///
+/// 失敗した場合は、セッションの Vault も、再認証の有効期間も変わらない。
+/// 成功すると無操作の経過を 0 に戻し、1 回で使い切る設定では再認証を失効させる。
+///
+/// `password_ptr` の領域は、結果によらず戻る前にゼロ消去する (ポインタの検証に失敗した場合を除く)。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `password_ptr` は `password_len` バイトの読み書き可能な領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `password_ptr`, `password_len`: 正準化前の新しいマスターパスワード。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 変更に成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタの検証の失敗。
+/// - `2` ([`WasmStatusCode::InvalidParameter`]): 新しいパスワードが UTF-8 でないか、正準化で拒否された。
+///   エントリの暗号化し直しで、1 エントリのチャンク数が上限を超えた場合も、この値になる。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): 鍵導出または暗号化の失敗。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、解錠状態でない、再認証が無いか窓の外、表が使用中。
+///   正準化も乱数の取得もしない。
+/// - `7` ([`WasmStatusCode::SystemError`]): 乱数の取得の失敗。ネイティブのビルドでは、ここまで進むと常にこの値になる。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_change_password(
+    handle: u32,
+    password_ptr: *mut u8,
+    password_len: usize,
+) -> u32 {
+    let params = fidelogic_core::Argon2Params::for_wasm();
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    unsafe {
+        unlock_session(
+            handle,
+            password_ptr,
+            password_len,
+            |sessions, handle, input| {
+                session::change_password(sessions, handle, input, &params, fill_random)
+            },
+        )
+    }
+}
+
+#[cfg(feature = "profile-vault")]
 /// 解錠状態のセッションを施錠し、DEK を消去する外部 C ABI エクスポート関数。
 ///
 /// # Args
@@ -1463,6 +1518,193 @@ pub extern "C" fn fidelogic_wasm_vault_lock(handle: u32) -> u32 {
 pub extern "C" fn fidelogic_wasm_vault_destroy(handle: u32) -> u32 {
     let handle = handle_table::SessionHandle::from_raw(handle);
     status_of(with_sessions(|sessions| sessions.destroy(handle)))
+}
+
+#[cfg(feature = "profile-vault")]
+/// 時間に関する設定を置き換える外部 C ABI エクスポート関数。
+///
+/// 設定は表の全体に 1 つで、単位は [`fidelogic_wasm_vault_elapse`] に渡す時間と同じである。
+/// 時刻の状態は設定を前提に保たれるため、開いているセッションがある間は変えられない。
+/// SDK は、セッションを開く前に一度だけ呼ぶ。呼ばれる前の既定は、無操作の上限が `u64` の最大値 (経過の通知が飽和しない限り自動施錠なし)、
+/// 窓が 60,000、失敗の上限が 5、1 回で使い切らない設定である。
+///
+/// # Args
+///
+/// - `idle_limit`: 無操作の経過がこの値以上になった解錠状態のセッションを施錠する。1 以上。
+/// - `reauth_window`: 再認証からの経過がこの値未満の間だけ、特権操作を許可する。1 以上。
+/// - `failure_limit`: 再認証の連続失敗数がこの値以上になったセッションを施錠する。1 以上。
+/// - `single_use`: 特権操作の許可で再認証を使い切るかどうか。`0` または `1`。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 設定に成功。
+/// - `2` ([`WasmStatusCode::InvalidParameter`]): 上限、窓、失敗の上限のいずれかが 0、または `single_use` が `0` と `1` のどちらでもない。設定は変わらない。
+/// - `5` ([`WasmStatusCode::InvalidState`]): 開いているセッションがある、表が使用中。設定は変わらない。
+#[unsafe(no_mangle)]
+pub extern "C" fn fidelogic_wasm_vault_set_timing(
+    idle_limit: u64,
+    reauth_window: u64,
+    failure_limit: u32,
+    single_use: u32,
+) -> u32 {
+    let single_use = match single_use {
+        0 => false,
+        1 => true,
+        _ => return WasmStatusCode::InvalidParameter.as_u32(),
+    };
+    let Some(config) =
+        handle_table::TimingConfig::new(idle_limit, reauth_window, failure_limit, single_use)
+    else {
+        return WasmStatusCode::InvalidParameter.as_u32();
+    };
+    status_of(with_sessions(|sessions| sessions.set_config(config)))
+}
+
+#[cfg(feature = "profile-vault")]
+/// 経過時間を全セッションに通知する外部 C ABI エクスポート関数。
+///
+/// ホストは、前回の通知からの経過を差分で渡す。モジュールは時計を持たず、通知が無ければ施錠しない。
+/// 無操作の経過が上限以上になった解錠状態のセッションを、DEK を消去して施錠する。
+/// 加算は `u64` の飽和加算で、巻き戻らない。施錠状態のセッションと、セッションが無い表は変わらない。
+///
+/// # Args
+///
+/// - `delta`: 前回の通知からの経過。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 通知に成功。施錠したセッションの有無は返さない。
+/// - `5` ([`WasmStatusCode::InvalidState`]): 表が使用中。
+#[unsafe(no_mangle)]
+pub extern "C" fn fidelogic_wasm_vault_elapse(delta: u64) -> u32 {
+    status_of(with_sessions(|sessions| {
+        sessions.elapse(delta);
+        Ok(())
+    }))
+}
+
+#[cfg(feature = "profile-vault")]
+/// 解錠状態の全セッションを施錠する外部 C ABI エクスポート関数。
+///
+/// 各セッションの DEK を消去する。再認証と無操作の経過も初期に戻す。セッションが無い表でも成功する。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 施錠に成功。
+/// - `5` ([`WasmStatusCode::InvalidState`]): 表が使用中。
+#[unsafe(no_mangle)]
+pub extern "C" fn fidelogic_wasm_vault_lock_all() -> u32 {
+    status_of(with_sessions(|sessions| {
+        sessions.lock_all();
+        Ok(())
+    }))
+}
+
+#[cfg(feature = "profile-vault")]
+/// セッションが解錠状態かを返す外部 C ABI エクスポート関数。
+///
+/// 無操作の期限と再認証の連続失敗による施錠は、通知の関数の戻り値には現れない。
+/// ホストは、その後にこの関数で施錠の有無を知る。状態も時刻の状態も変えず、秘密を扱わない。
+/// 状態コードではなく述語で、解錠状態でない理由は区別しない。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+///
+/// # Returns
+///
+/// - `1`: ハンドルが有効で、解錠状態である。
+/// - `0`: それ以外。施錠状態、無効なハンドル (破棄済み、値 0 を含む)、表が使用中の場合である。
+#[unsafe(no_mangle)]
+pub extern "C" fn fidelogic_wasm_vault_is_unlocked(handle: u32) -> u32 {
+    let handle = handle_table::SessionHandle::from_raw(handle);
+    let unlocked = matches!(
+        with_sessions(|sessions| sessions.state(handle)),
+        Ok(fidelogic_core::VaultState::Unlocked)
+    );
+    u32::from(unlocked)
+}
+
+#[cfg(feature = "profile-vault")]
+/// 解錠状態のセッションを、マスターパスワードで再認証する外部 C ABI エクスポート関数。
+///
+/// 解錠と同じ規則でパスワードを正準化し、Slot 0 を開き直して得た DEK を、セッションの DEK と定数時間で比べる。
+/// 対象のスロットが無い場合と無効な場合は、解錠と同じ種類のダミーの演算を行う。
+/// 成功すると、再認証からの経過を 0 にし、無操作の経過と連続失敗数を 0 に戻す。
+/// 失敗は原因によらず `4` で、連続失敗数を 1 増やす。増やした値が上限以上になると、セッションを施錠する。
+/// 形式の誤り (UTF-8 でない、正準化で拒否される) は、鍵導出をせずに `4` を返す。
+/// 解錠状態でないセッションは、入力によらず `5` を返し、鍵導出をしない。
+///
+/// `password_ptr` の領域は、結果によらず戻る前にゼロ消去する (ポインタの検証に失敗した場合を除く)。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `password_ptr` は `password_len` バイトの読み書き可能な領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `password_ptr`, `password_len`: 正準化前のマスターパスワード。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 再認証に成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタの検証の失敗。
+/// - `4` ([`WasmStatusCode::AuthenticationFailed`]): 認証の失敗。原因は区別しない。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、解錠状態でない、表が使用中。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_reauth_password(
+    handle: u32,
+    password_ptr: *mut u8,
+    password_len: usize,
+) -> u32 {
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    unsafe {
+        unlock_session(
+            handle,
+            password_ptr,
+            password_len,
+            session::reauth_with_password,
+        )
+    }
+}
+
+#[cfg(feature = "profile-vault")]
+/// 解錠状態のセッションを、リカバリーコードで再認証する外部 C ABI エクスポート関数。
+///
+/// 入力の読み取りは [`fidelogic_wasm_vault_unlock_recovery_code`] と同じで、Slot 2 を開き直す。
+/// 失敗の扱いと入力の消去は [`fidelogic_wasm_vault_reauth_password`] と同じである。
+/// 形式の誤り (文字数、プレフィックス、文字、チェックサム) は、鍵導出をせずに `4` を返す。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `code_ptr` は `code_len` バイトの読み書き可能な領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `code_ptr`, `code_len`: 利用者が入力したリカバリーコード。
+///
+/// # Returns
+///
+/// [`fidelogic_wasm_vault_reauth_password`] と同じ。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_reauth_recovery_code(
+    handle: u32,
+    code_ptr: *mut u8,
+    code_len: usize,
+) -> u32 {
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    unsafe {
+        unlock_session(
+            handle,
+            code_ptr,
+            code_len,
+            session::reauth_with_recovery_code,
+        )
+    }
 }
 
 /// `HostBuffer` の出力先を検証して空にする。
@@ -3742,9 +3984,20 @@ mod session_export_tests {
                 fidelogic_wasm_vault_unlock_recovery_code(1, code.as_mut_ptr(), code.len()),
                 fidelogic_wasm_vault_lock(1),
                 fidelogic_wasm_vault_destroy(1),
+                fidelogic_wasm_vault_reauth_password(1, password.as_mut_ptr(), password.len()),
+                fidelogic_wasm_vault_reauth_recovery_code(1, code.as_mut_ptr(), code.len()),
+                fidelogic_wasm_vault_set_timing(1, 1, 1, 0),
+                fidelogic_wasm_vault_elapse(1),
+                fidelogic_wasm_vault_lock_all(),
+                fidelogic_wasm_vault_change_password(1, password.as_mut_ptr(), password.len()),
             ]
         };
-        assert_eq!(statuses, [busy; 4], "使用中の表に対する拒否に失敗。");
+        assert_eq!(statuses, [busy; 10], "使用中の表に対する拒否に失敗。");
+        assert_eq!(
+            fidelogic_wasm_vault_is_unlocked(1),
+            0,
+            "使用中の表での解錠状態の照会に失敗。"
+        );
         assert!(
             password.iter().chain(code.iter()).all(|&byte| byte == 0),
             "使用中の拒否での入力の消去に失敗。"

@@ -26,7 +26,7 @@
 
 use fidelogic_core::{
     Argon2Params, CipherSuiteId, DEK_LEN, KekSlotEntry, SLOT_ID_PRF, SecretBytes, SystemError,
-    VaultCipher, VaultError, VaultHeader, new_password_slot, new_recovery_slot,
+    VaultCipher, VaultError, VaultHeader, new_password_slot, new_recovery_slot, replace_slot,
 };
 
 use crate::recovery_code::RecoveryCode;
@@ -116,18 +116,6 @@ where
         cipher: VaultCipher::new(suite, dek.as_bytes()),
         slots: updated,
     })
-}
-
-/// 同じ識別子の最初のスロットの位置に `slot` を置き、同じ識別子の残りを取り除く。無ければ末尾に加える。
-fn replace_slot(slots: &mut Vec<KekSlotEntry>, slot: KekSlotEntry) {
-    let slot_id = slot.slot_id();
-    let position = slots
-        .iter()
-        .position(|existing| existing.slot_id() == slot_id)
-        .unwrap_or(slots.len());
-    // `position` より前には同じ識別子が無いため、取り除いた後も挿入の位置は変わらない。
-    slots.retain(|existing| existing.slot_id() != slot_id);
-    slots.insert(position, slot);
 }
 
 #[cfg(test)]

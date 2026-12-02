@@ -51,7 +51,7 @@ use fidelogic_core::entry::{
 };
 use fidelogic_core::error::{CryptoError, SystemError, VaultError};
 use fidelogic_core::precis::PrecisProfile;
-use fidelogic_core::tlv::{Vault, VaultHeader, serialize};
+use fidelogic_core::tlv::{KekSlotEntry, Vault, VaultHeader, serialize};
 use fidelogic_core::zeroize::SecretVec;
 
 use crate::WasmStatusCode;
@@ -454,6 +454,31 @@ fn source_of(entry: &OpenedEntry) -> EntrySource<'_> {
         entry_id: entry.entry_id,
         data: entry.data.as_slice(),
     }
+}
+
+/// `vault` のスロットを `slots` に差し替えた Vault を、同じ世代で組み立てる。
+///
+/// マニフェストはスロットの構成に結び付くため、スロットだけを差し替えると、エントリの認証が通らなくなる。
+/// 全エントリを復号して、新しいスロットの構成で暗号化し直す。ヘッダーと未知のレコードは引き継ぐ。
+/// `vault` は変えない。
+///
+/// # Errors
+///
+/// - エントリの認証と復号の失敗は [`WasmStatusCode::ExecutionFailed`]。
+/// - 暗号化し直す処理の失敗は [`reseal`] と同じ。
+pub(crate) fn with_replaced_slots<R>(
+    cipher: &VaultCipher,
+    vault: &Vault,
+    slots: Vec<KekSlotEntry>,
+    fill_random: R,
+) -> Result<Vault, WasmStatusCode>
+where
+    R: FnMut(&mut [u8]) -> Result<(), SystemError>,
+{
+    let opened = decrypt_entries(cipher, vault)?;
+    let sources: Vec<EntrySource<'_>> = opened.iter().map(source_of).collect();
+    let base = Vault::new(vault.header, slots, vault.records.clone());
+    reseal(cipher, vault.header, &base, &sources, fill_random)
 }
 
 /// `base` のスロットと未知のレコードを引き継ぎ、`entries` を `header` の世代で暗号化し直す。

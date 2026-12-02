@@ -16,6 +16,19 @@
 //! 表の操作の前後で観測できる状態は、`Locked` と `Unlocked` だけである。
 //! 無効なハンドルと、状態に合わない操作は、[`WasmStatusCode::InvalidState`] で拒否する。
 //!
+//! ## Timing
+//!
+//! 行ごとに、無操作の経過、再認証からの経過、再認証の連続失敗数を持つ ([`RowTiming`])。
+//! 時間は、ホストが [`HandleTable::elapse`] で渡す差分だけで進む。モジュールは時計を読まない。
+//! 経過は `u64` の飽和加算で数え、巻き戻らない。時間に関する値は [`TimingConfig`] で表の全体に 1 つ持つ。
+//!
+//! - 無操作の経過が上限以上になった解錠状態の行は、施錠する (上限ちょうどで施錠)。
+//! - 再認証 ([`HandleTable::reauth`]) は、解錠状態の行だけを受け付ける。成功すると再認証からの経過を 0 にする。
+//!   失敗は原因によらず同じ結果で、連続失敗数が上限に達した行は施錠する。
+//! - 特権操作 ([`HandleTable::privileged`]) は、再認証からの経過が窓未満の間だけ許可する。
+//! - 成功した解錠、施錠、破棄は時刻の状態を初期に戻す。解錠状態の内容の利用の成功は、無操作の経過だけを 0 に戻す。
+//!   拒否された入力と、解錠の失敗は、時刻の状態を変えない。
+//!
 //! ## Secret Placement
 //!
 //! セッションは施錠状態で登録するため、登録で DEK が複写されることは無い。
@@ -28,9 +41,15 @@
 //! ## Formal Model
 //!
 //! 表の形式モデルは `proofs/Theories/HandleTableFsm.v` である。
+//! 時間と権限を加えたモデルは `proofs/Theories/TimedHandleTableFsm.v` である。
 //! モデルは手書きである。本モジュールとの一致は、テストで確かめる。
-//! テストは `proofs/Theories/HandleTableGolden.v` のベクタを読み込み、出力と状態を照合する。
-//! 遷移を変える場合は、モデルとベクタも合わせて直すこと。
+//! テストは `proofs/Theories/HandleTableGolden.v` と `proofs/Theories/TimedHandleTableGolden.v` のベクタを読み込み、
+//! 出力と状態を照合する。遷移を変える場合は、モデルとベクタも合わせて直すこと。
+//!
+//! モデルと違う点は次のとおりである。ベクタは観測できる出力と時刻の状態だけを照合するため、どちらも影響しない。
+//!
+//! - 時刻の状態は、モデルでは表と同じ長さの別の列で持つが、本モジュールでは行のセッションに持たせる。
+//! - 特権操作の中身が失敗した場合は、時刻の状態を変えない。モデルは操作の中身を持たず、許可されるかどうかだけを扱う。
 
 use fidelogic_core::envelope::{DEK_LEN, VaultEngine, VaultState};
 use fidelogic_core::error::VaultError;
@@ -85,10 +104,98 @@ impl SessionHandle {
     }
 }
 
+/// 時間に関する設定。値は表の全体に 1 つ持ち、単位はホストが [`HandleTable::elapse`] で渡す時間の単位と同じである。
+///
+/// 上限と窓と失敗の上限は、いずれも 1 以上である。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimingConfig {
+    /// 無操作の経過がこの値以上になった解錠状態の行を施錠する。
+    idle_limit: u64,
+    /// 再認証からの経過がこの値未満の間だけ、特権操作を許可する。
+    reauth_window: u64,
+    /// 再認証の連続失敗数がこの値以上になった行を施錠する。
+    failure_limit: u32,
+    /// 特権操作の許可で、再認証を使い切るかどうか。
+    single_use: bool,
+}
+
+impl TimingConfig {
+    /// 設定が呼ばれる前の既定。
+    ///
+    /// 無操作の上限は `u64` の最大値で、経過の通知が飽和しない限り自動施錠は起きない。
+    pub(crate) const DEFAULT: Self = Self {
+        idle_limit: u64::MAX,
+        reauth_window: 60_000,
+        failure_limit: 5,
+        single_use: false,
+    };
+
+    /// 設定を作る。上限、窓、失敗の上限のいずれかが 0 の場合は `None`。
+    pub(crate) const fn new(
+        idle_limit: u64,
+        reauth_window: u64,
+        failure_limit: u32,
+        single_use: bool,
+    ) -> Option<Self> {
+        if idle_limit == 0 || reauth_window == 0 || failure_limit == 0 {
+            return None;
+        }
+        Some(Self {
+            idle_limit,
+            reauth_window,
+            failure_limit,
+            single_use,
+        })
+    }
+}
+
+/// 行ごとの時刻の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowTiming {
+    /// 最後の操作からの経過。
+    idle_elapsed: u64,
+    /// 最後の再認証の成功からの経過。再認証が無い、または使い切った場合は `None`。
+    reauth_elapsed: Option<u64>,
+    /// 再認証の連続失敗数。
+    failure_count: u32,
+}
+
+impl RowTiming {
+    /// 解錠の直後と、施錠している行の状態。
+    const FRESH: Self = Self {
+        idle_elapsed: 0,
+        reauth_elapsed: None,
+        failure_count: 0,
+    };
+
+    /// 無操作の経過だけを 0 に戻す。
+    const fn touched(self) -> Self {
+        Self {
+            idle_elapsed: 0,
+            ..self
+        }
+    }
+}
+
 /// 開いている 1 件の Vault の状態。
 struct Session<T> {
     engine: VaultEngine,
     payload: T,
+    timing: RowTiming,
+}
+
+impl<T> Session<T> {
+    /// 解錠状態のセッションを施錠し、時刻の状態を初期に戻す。
+    ///
+    /// 施錠できない場合は、DEK を消去して施錠状態へ戻す。
+    fn force_lock(&mut self) {
+        if self.engine.lock().is_err() {
+            self.engine.emergency_zeroize();
+            // 再初期化の失敗は、状態機械が `Zeroized` のまま残るだけで、DEK は既に消えている。
+            let _ = self.engine.reset();
+        }
+        self.timing = RowTiming::FRESH;
+    }
 }
 
 /// 表の 1 行。
@@ -132,6 +239,7 @@ impl<T> Row<T> {
 /// ```
 pub(crate) struct HandleTable<T, const N: usize> {
     rows: [Row<T>; N],
+    config: TimingConfig,
 }
 
 impl<T, const N: usize> HandleTable<T, N> {
@@ -145,6 +253,7 @@ impl<T, const N: usize> HandleTable<T, N> {
         }
         Self {
             rows: [const { Row::vacant() }; N],
+            config: TimingConfig::DEFAULT,
         }
     }
 
@@ -171,7 +280,11 @@ impl<T, const N: usize> HandleTable<T, N> {
             .enumerate()
             .find(|(_, row)| row.is_available())
             .ok_or(WasmStatusCode::InvalidState)?;
-        row.session = Some(Session { engine, payload });
+        row.session = Some(Session {
+            engine,
+            payload,
+            timing: RowTiming::FRESH,
+        });
         Ok(SessionHandle::from_parts(index, row.generation))
     }
 
@@ -180,8 +293,6 @@ impl<T, const N: usize> HandleTable<T, N> {
     /// # Errors
     ///
     /// `handle` が無効な場合は [`WasmStatusCode::InvalidState`]。
-    // 状態を照会するエクスポートは無く、テストからだけ呼ぶ。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn state(&self, handle: SessionHandle) -> Result<VaultState, WasmStatusCode> {
         self.rows
             .get(handle.index())
@@ -215,6 +326,7 @@ impl<T, const N: usize> HandleTable<T, N> {
         }
         let result = authenticate(&mut session.engine, &mut session.payload);
         if result.is_ok() && session.engine.state().is_unlocked() {
+            session.timing = RowTiming::FRESH;
             return Ok(());
         }
         // どの状態からでも DEK を消去して隔離し、再初期化して施錠状態へ戻す。
@@ -232,15 +344,19 @@ impl<T, const N: usize> HandleTable<T, N> {
     ///
     /// `handle` が無効な場合と、`Unlocked` でない場合は [`WasmStatusCode::InvalidState`]。
     pub(crate) fn lock(&mut self, handle: SessionHandle) -> Result<(), WasmStatusCode> {
-        self.session_mut(handle)?
+        let session = self.session_mut(handle)?;
+        session
             .engine
             .lock()
-            .map_err(|_| WasmStatusCode::InvalidState)
+            .map_err(|_| WasmStatusCode::InvalidState)?;
+        session.timing = RowTiming::FRESH;
+        Ok(())
     }
 
     /// 解錠状態のセッションの DEK と付随データを、`operation` に渡す。
     ///
     /// エントリの参照や保存など、解錠済みであることを前提とする操作に使う。
+    /// 呼び出しが受け付けられると、無操作の経過を 0 に戻す。`operation` の結果は問わない。
     ///
     /// # Errors
     ///
@@ -251,9 +367,142 @@ impl<T, const N: usize> HandleTable<T, N> {
         handle: SessionHandle,
         operation: impl FnOnce(&SecretBytes<DEK_LEN>, &mut T) -> R,
     ) -> Result<R, WasmStatusCode> {
-        let Session { engine, payload } = self.session_mut(handle)?;
+        let Session {
+            engine,
+            payload,
+            timing,
+        } = self.session_mut(handle)?;
         let dek = engine.dek().map_err(|_| WasmStatusCode::InvalidState)?;
+        *timing = timing.touched();
         Ok(operation(dek, payload))
+    }
+
+    /// 時間に関する設定を置き換える。
+    ///
+    /// 時刻の状態は設定を前提に保たれるため、開いているセッションがある間は変えられない。
+    ///
+    /// # Errors
+    ///
+    /// 使用中の行がある場合は [`WasmStatusCode::InvalidState`]。設定は変わらない。
+    pub(crate) fn set_config(&mut self, config: TimingConfig) -> Result<(), WasmStatusCode> {
+        if self.rows.iter().any(|row| row.session.is_some()) {
+            return Err(WasmStatusCode::InvalidState);
+        }
+        self.config = config;
+        Ok(())
+    }
+
+    /// 経過時間 `delta` を全行に加え、無操作の経過が上限以上になった解錠状態の行を施錠する。
+    ///
+    /// 加算は `u64` の飽和加算である。施錠状態の行と空きの行は変わらない。
+    pub(crate) fn elapse(&mut self, delta: u64) {
+        let idle_limit = self.config.idle_limit;
+        for session in self.rows.iter_mut().filter_map(|row| row.session.as_mut()) {
+            if !session.engine.state().is_unlocked() {
+                continue;
+            }
+            let idle_elapsed = session.timing.idle_elapsed.saturating_add(delta);
+            if idle_elapsed >= idle_limit {
+                session.force_lock();
+            } else {
+                session.timing = RowTiming {
+                    idle_elapsed,
+                    reauth_elapsed: session
+                        .timing
+                        .reauth_elapsed
+                        .map(|elapsed| elapsed.saturating_add(delta)),
+                    failure_count: session.timing.failure_count,
+                };
+            }
+        }
+    }
+
+    /// 解錠状態の全行を施錠し、全行の時刻の状態を初期に戻す。
+    ///
+    /// セッションが無い表でも成功する。
+    pub(crate) fn lock_all(&mut self) {
+        for session in self.rows.iter_mut().filter_map(|row| row.session.as_mut()) {
+            if session.engine.state().is_unlocked() {
+                session.force_lock();
+            }
+            session.timing = RowTiming::FRESH;
+        }
+    }
+
+    /// 解錠状態のセッションを、`verify` による資格情報の照合で再認証する。
+    ///
+    /// `verify` は、解錠状態の状態機械と付随データを読むだけで、照合に成功すると `Ok` を返す。
+    /// 成功すると、再認証からの経過を 0 にし、無操作の経過と連続失敗数を 0 に戻す。
+    /// 失敗は原因によらず同じ結果で、連続失敗数を 1 増やす。増やした値が上限以上になると、セッションを施錠する。
+    ///
+    /// # Errors
+    ///
+    /// - `handle` が無効な場合と、`Unlocked` でない場合は [`WasmStatusCode::InvalidState`]。
+    ///   `verify` は呼ばず、時刻の状態は変わらない。
+    /// - `verify` が `Err` を返した場合は、原因によらず [`WasmStatusCode::AuthenticationFailed`]。
+    pub(crate) fn reauth(
+        &mut self,
+        handle: SessionHandle,
+        verify: impl FnOnce(&VaultEngine, &T) -> Result<(), VaultError>,
+    ) -> Result<(), WasmStatusCode> {
+        let failure_limit = self.config.failure_limit;
+        let session = self.session_mut(handle)?;
+        if !session.engine.state().is_unlocked() {
+            return Err(WasmStatusCode::InvalidState);
+        }
+        if verify(&session.engine, &session.payload).is_ok() {
+            session.timing = RowTiming {
+                idle_elapsed: 0,
+                reauth_elapsed: Some(0),
+                failure_count: 0,
+            };
+            return Ok(());
+        }
+        let failure_count = session.timing.failure_count.saturating_add(1);
+        if failure_count >= failure_limit {
+            session.force_lock();
+        } else {
+            session.timing.failure_count = failure_count;
+        }
+        Err(WasmStatusCode::AuthenticationFailed)
+    }
+
+    /// 再認証が有効な解錠状態のセッションに対して、特権操作 `operation` を実行する。
+    ///
+    /// 再認証からの経過が窓未満の間だけ許可する。`operation` が `Ok` を返すと、無操作の経過を 0 に戻し、
+    /// 1 回で使い切る設定では再認証を失効させる。`operation` が `Err` を返した場合は、時刻の状態を変えない。
+    ///
+    /// # Errors
+    ///
+    /// - `handle` が無効な場合、`Unlocked` でない場合、再認証が無い場合、再認証が窓の外の場合は、
+    ///   [`WasmStatusCode::InvalidState`]。`operation` は呼ばず、時刻の状態は変わらない。
+    /// - `operation` が返した `Err`。
+    pub(crate) fn privileged<R>(
+        &mut self,
+        handle: SessionHandle,
+        operation: impl FnOnce(&mut VaultEngine, &mut T) -> Result<R, WasmStatusCode>,
+    ) -> Result<R, WasmStatusCode> {
+        let TimingConfig {
+            reauth_window,
+            single_use,
+            ..
+        } = self.config;
+        let session = self.session_mut(handle)?;
+        if !session.engine.state().is_unlocked() {
+            return Err(WasmStatusCode::InvalidState);
+        }
+        let elapsed = session
+            .timing
+            .reauth_elapsed
+            .filter(|&elapsed| elapsed < reauth_window)
+            .ok_or(WasmStatusCode::InvalidState)?;
+        let result = operation(&mut session.engine, &mut session.payload)?;
+        session.timing = RowTiming {
+            idle_elapsed: 0,
+            reauth_elapsed: if single_use { None } else { Some(elapsed) },
+            failure_count: session.timing.failure_count,
+        };
+        Ok(result)
     }
 
     /// セッションを状態によらず破棄し、行の世代を進める。
@@ -274,6 +523,15 @@ impl<T, const N: usize> HandleTable<T, N> {
             RETIRED_GENERATION
         };
         Ok(())
+    }
+
+    /// `handle` の添字の行の時刻の状態。世代と使用中かどうかは問わず、空きの行は初期の状態を返す。
+    #[cfg(test)]
+    pub(crate) fn timing(&self, handle: SessionHandle) -> RowTiming {
+        self.rows
+            .get(handle.index())
+            .and_then(|row| row.session.as_ref())
+            .map_or(RowTiming::FRESH, |session| session.timing)
     }
 
     /// `handle` が指す使用中の行。
@@ -298,6 +556,9 @@ mod tests {
     use super::*;
 
     mod golden;
+    mod timed;
+    mod timed_golden;
+    mod vector_reader;
 
     use alloc::boxed::Box;
     use alloc::collections::BTreeSet;

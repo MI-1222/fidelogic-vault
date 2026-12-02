@@ -47,8 +47,9 @@ import {
   type VaultMetadata,
 } from "./codec.ts";
 import { VaultError, vaultErrorOf } from "./errors.ts";
+import { startGuard } from "./guard.ts";
 import { loadVaultModule, type VaultModuleSource } from "./load.ts";
-import type { WorkerPort } from "./protocol.ts";
+import type { TimingConfig, WorkerPort } from "./protocol.ts";
 import { assertTimeouts, SessionWorker } from "./session-worker.ts";
 
 /** {@link VaultClient.load} の指定。 */
@@ -64,6 +65,114 @@ export interface VaultClientOptions {
   readonly lockTimeoutMs?: number;
   /** Vault の作成の応答を待つ上限 (ミリ秒)。範囲は同じで、省略した場合は 10,000。 */
   readonly createTimeoutMs?: number;
+}
+
+/** セッションが施錠された理由。`expired` は、無操作の期限か再認証の連続失敗である。 */
+export type LockReason = "expired" | "hidden" | "pagehide";
+
+/**
+ * {@link VaultClient.openVault} の指定。時間はミリ秒で、省略した項目は既定を使う。
+ *
+ * 期限の判定と施錠は Wasm が行う。SDK は 1 秒ごとに経過時間を通知するため、施錠は期限から最大で約 1 秒遅れる。
+ * ブラウザがタブのタイマーを抑制している間は、通知が遅れ、施錠もその分だけ遅れる。
+ * タブが前面に戻ると、溜まった経過をすぐに通知する。
+ */
+export interface OpenVaultOptions {
+  /** 無操作で施錠するまでの時間。1 以上 `Number.MAX_SAFE_INTEGER` 以下の整数。既定は 300,000 (5 分)。 */
+  readonly idleLimitMs?: number;
+  /** 再認証から特権操作 (パスワードの変更) を許可する時間。範囲は同じで、既定は 60,000。 */
+  readonly reauthWindowMs?: number;
+  /** 再認証の連続失敗がこの回数に達すると施錠する。1 以上 4,294,967,295 以下の整数。既定は 5。 */
+  readonly maxReauthFailures?: number;
+  /** `true` の場合、特権操作を 1 回許可するたびに再認証を使い切る。既定は `false`。 */
+  readonly singleUseReauth?: boolean;
+  /** `true` の場合、タブが隠れたときにすぐ施錠する。ページの離脱 (`pagehide`) では、この指定によらず施錠する。既定は `false`。 */
+  readonly lockOnHidden?: boolean;
+  /**
+   * セッションが、{@link VaultSession.lock} によらずに施錠されたときに呼ぶ。Worker は停止している。
+   * 施錠した後は、{@link VaultClient.openVault} で開き直す。例外は無視する。
+   */
+  readonly onLocked?: (reason: LockReason) => void;
+}
+
+/** 検査した {@link OpenVaultOptions}。 */
+interface SessionSettings {
+  readonly timing: TimingConfig;
+  readonly lockOnHidden: boolean;
+  readonly onLocked: ((reason: LockReason) => void) | undefined;
+}
+
+const DEFAULT_IDLE_LIMIT_MS = 300_000;
+const DEFAULT_REAUTH_WINDOW_MS = 60_000;
+const DEFAULT_MAX_REAUTH_FAILURES = 5;
+const MAX_U32 = 0xffff_ffff;
+
+/** 省略するか、1 以上 `max` 以下の整数である値を調べる。範囲外の場合は `reject` の例外を送出する。 */
+function readCount(
+  value: unknown,
+  fallback: number,
+  max: number,
+  reject: () => RangeError,
+): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > max) {
+    throw reject();
+  }
+  return value as number;
+}
+
+/** 省略するか、真偽値である値を調べる。 */
+function readFlag(value: unknown): boolean {
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new TypeError("真偽値の指定が不正です。");
+  }
+  return value === true;
+}
+
+/**
+ * 指定を調べて、値を写し取る。呼び出しの後に指定のオブジェクトが変わっても影響を受けないようにする。
+ *
+ * @throws {TypeError} 型の誤り。
+ * @throws {RangeError} 時間と回数の範囲外。
+ */
+function readSettings(options: unknown): SessionSettings {
+  assertObject(options);
+  const given = options as OpenVaultOptions;
+  const { onLocked } = given;
+  if (onLocked !== undefined) {
+    assertFunction(onLocked);
+  }
+  return {
+    timing: {
+      idleLimit: BigInt(
+        readCount(
+          given.idleLimitMs,
+          DEFAULT_IDLE_LIMIT_MS,
+          Number.MAX_SAFE_INTEGER,
+          () => new RangeError("無操作の上限の指定が範囲外です。"),
+        ),
+      ),
+      reauthWindow: BigInt(
+        readCount(
+          given.reauthWindowMs,
+          DEFAULT_REAUTH_WINDOW_MS,
+          Number.MAX_SAFE_INTEGER,
+          () => new RangeError("再認証の有効期間の指定が範囲外です。"),
+        ),
+      ),
+      failureLimit: readCount(
+        given.maxReauthFailures,
+        DEFAULT_MAX_REAUTH_FAILURES,
+        MAX_U32,
+        () => new RangeError("再認証の連続失敗の上限の指定が範囲外です。"),
+      ),
+      singleUse: readFlag(given.singleUseReauth),
+    },
+    lockOnHidden: readFlag(given.lockOnHidden),
+    onLocked,
+  };
 }
 
 /** 作成した Vault。 */
@@ -221,25 +330,31 @@ export class VaultClient {
    * 失敗した場合は、起動した Worker を停止してから失敗する。
    *
    * @param vault Vault のバイト列。複製して渡し、配列は変更しない。
-   * @throws {TypeError} `vault` が `Uint8Array` でない場合。
+   * @param options 時間に関する設定など。解錠した後に、無操作の期限とページの出来事を見張る。
+   * @throws {TypeError} `vault` が `Uint8Array` でない場合と、`options` の型の誤り。Worker は起動しない。
+   * @throws {RangeError} `options` の時間と回数が範囲外の場合。Worker は起動しない。
    * @throws {VaultError} `executionFailed`: 形式の誤り。他に `invalidParameter` (Wasm の上限を超える鍵導出のパラメータ)、
    *   `invalidState`、`unsupportedVersion`。長さ 0 の入力は、Wasm が拒否し、`internalError` になる。
    * @throws {SessionWorkerError} `startFailed`, `crashed`, `allocationFailed`。
    */
-  async openVault(vault: Uint8Array): Promise<VaultSession> {
+  async openVault(vault: Uint8Array, options: OpenVaultOptions = {}): Promise<VaultSession> {
     assertBytes(vault);
+    const settings = readSettings(options);
     // Worker の起動を待つ間に呼び出し元が配列を変えても、開く内容とヘッダーの情報が食い違わないように、先に複製する。
     const snapshot = vault.slice();
     const { createWorker, startTimeoutMs, lockTimeoutMs } = this.#options;
+    // セッションは、Worker の後に作る。期限の通知は、解錠の後にしか起きない。
+    const expiry: { notify?: () => void } = {};
     const worker = await SessionWorker.start({
       module: this.#module,
       createWorker,
       startTimeoutMs,
       lockTimeoutMs,
+      onExpired: () => expiry.notify?.(),
     });
     try {
-      assertSuccess(await worker.open(snapshot));
-      return createSession(worker, metadataOf(snapshot));
+      assertSuccess(await worker.open(snapshot, settings.timing));
+      return createSession(worker, metadataOf(snapshot), settings, expiry);
     } catch (error) {
       await lockQuietly(worker);
       throw error;
@@ -248,7 +363,12 @@ export class VaultClient {
 }
 
 /** {@link VaultSession} を作る。{@link VaultSession} の静的初期化で設定する。 */
-let createSession: (worker: SessionWorker, metadata: VaultMetadata) => VaultSession;
+let createSession: (
+  worker: SessionWorker,
+  metadata: VaultMetadata,
+  settings: SessionSettings,
+  expiry: { notify?: () => void },
+) => VaultSession;
 
 /**
  * 1 件の Vault のセッション。{@link VaultClient.openVault} で作る。
@@ -259,24 +379,70 @@ let createSession: (worker: SessionWorker, metadata: VaultMetadata) => VaultSess
  * `Symbol.asyncDispose` は、実行環境に `Symbol.asyncDispose` がある場合に限り定義する。
  *
  * 変更 (追加、更新、削除) はセッションの中にだけ反映し、保管するバイト列は {@link VaultSession.seal} で取り出す。
+ *
+ * 解錠した後は、無操作の期限とページの出来事を見張る ({@link OpenVaultOptions})。
+ * 期限か再認証の連続失敗で施錠すると、Worker を停止する。以後の操作は `closed` で失敗し、
+ * {@link OpenVaultOptions.onLocked} が呼ばれる。続けて使う場合は、Vault を開き直す。
+ * マスターパスワードの変更は、{@link VaultSession.reauthWithPassword} などで再認証した後の、一定の時間だけ許可する。
  */
 export class VaultSession {
   declare readonly [Symbol.asyncDispose]: () => Promise<void>;
 
   readonly #worker: SessionWorker;
+  readonly #settings: SessionSettings;
   #metadata: VaultMetadata;
+  #stopGuard: (() => void) | undefined;
 
   static {
-    createSession = (worker, metadata): VaultSession =>
-      new VaultSession(INTERNAL, worker, metadata);
+    createSession = (worker, metadata, settings, expiry): VaultSession =>
+      new VaultSession(INTERNAL, worker, metadata, settings, expiry);
   }
 
-  private constructor(token: symbol, worker: SessionWorker, metadata: VaultMetadata) {
+  private constructor(
+    token: symbol,
+    worker: SessionWorker,
+    metadata: VaultMetadata,
+    settings: SessionSettings,
+    expiry: { notify?: () => void },
+  ) {
     if (token !== INTERNAL) {
       throw new TypeError("VaultSession は VaultClient.openVault で作る必要があります。");
     }
     this.#worker = worker;
     this.#metadata = metadata;
+    this.#settings = settings;
+    expiry.notify = (): void => {
+      this.#stopWatching();
+      this.#notifyLocked("expired");
+    };
+  }
+
+  /** 見張りを止める。 */
+  #stopWatching(): void {
+    this.#stopGuard?.();
+    this.#stopGuard = undefined;
+  }
+
+  #notifyLocked(reason: LockReason): void {
+    try {
+      this.#settings.onLocked?.(reason);
+    } catch {
+      // 通知先の例外で、施錠の処理を妨げない。
+    }
+  }
+
+  /** 解錠の後に、見張りを始める。 */
+  #watch(): void {
+    this.#stopGuard ??= startGuard(
+      this.#settings.lockOnHidden,
+      (delta) => this.#worker.elapse(delta),
+      (reason) => {
+        void this.lock().then(
+          () => this.#notifyLocked(reason),
+          () => this.#notifyLocked(reason),
+        );
+      },
+    );
   }
 
   /** 開いた時点のヘッダーの情報。保存に成功すると、進めた後の世代に変わる。 */
@@ -295,6 +461,7 @@ export class VaultSession {
   async unlockWithPassword(password: Uint8Array): Promise<void> {
     assertBytes(password);
     assertSuccess(await this.#worker.unlockPassword(password));
+    this.#watch();
   }
 
   /**
@@ -308,6 +475,53 @@ export class VaultSession {
   async unlockWithRecoveryCode(code: Uint8Array): Promise<void> {
     assertBytes(code);
     assertSuccess(await this.#worker.unlockRecoveryCode(code));
+    this.#watch();
+  }
+
+  /**
+   * 解錠したセッションを、マスターパスワードで再認証する。成功すると、再認証の有効期間が始まる。
+   *
+   * 連続して失敗した回数が上限 ({@link OpenVaultOptions.maxReauthFailures}) に達すると、セッションを施錠する。
+   *
+   * @param password 正準化前のパスワード (UTF-8)。結果によらず、呼び出しの中でゼロで上書きする。
+   * @throws {TypeError} `password` が `Uint8Array` でない場合。
+   * @throws {VaultError} `authenticationFailed`: 認証の失敗。`invalidState`: 解錠していない。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async reauthWithPassword(password: Uint8Array): Promise<void> {
+    assertBytes(password);
+    assertSuccess(await this.#worker.reauthPassword(password));
+  }
+
+  /**
+   * 解錠したセッションを、リカバリーコードで再認証する。結果の扱いは {@link VaultSession.reauthWithPassword} と同じである。
+   *
+   * @param code 利用者が入力したコード (UTF-8)。結果によらず、呼び出しの中でゼロで上書きする。
+   * @throws {TypeError} `code` が `Uint8Array` でない場合。
+   * @throws {VaultError} `authenticationFailed`: 認証の失敗。`invalidState`: 解錠していない。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async reauthWithRecoveryCode(code: Uint8Array): Promise<void> {
+    assertBytes(code);
+    assertSuccess(await this.#worker.reauthRecoveryCode(code));
+  }
+
+  /**
+   * マスターパスワードを変える。直前の再認証から {@link OpenVaultOptions.reauthWindowMs} の間だけ実行できる。
+   *
+   * DEK は変えず、Slot 0 だけを作り直す。リカバリーコードと、エントリの内容は変わらない。
+   * 変更はセッションの中にだけ反映するため、{@link VaultSession.seal} で取り出して保管する。
+   * 変更の前に保管した Vault と古いパスワードがあれば、変更の後の内容も復号できる。
+   *
+   * @param newPassword 正準化前の新しいパスワード (UTF-8)。結果によらず、呼び出しの中でゼロで上書きする。
+   * @throws {TypeError} `newPassword` が `Uint8Array` でない場合。
+   * @throws {VaultError} `invalidState`: 再認証が無いか、有効期間の外、解錠していない。要求の中身は処理しない。
+   *   `invalidParameter`: 正準化での拒否か、容量の超過。他に `executionFailed`, `systemError`。失敗した場合は、Vault も再認証も変わらない。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async changePassword(newPassword: Uint8Array): Promise<void> {
+    assertBytes(newPassword);
+    assertSuccess(await this.#worker.changePassword(newPassword));
   }
 
   /**
@@ -444,6 +658,7 @@ export class VaultSession {
    * @throws {SessionWorkerError} `lockNotConfirmed`: 施錠と破棄の成功を確認できない場合 (失敗の応答、故障、上限の経過)。Worker は停止している。
    */
   lock(): Promise<void> {
+    this.#stopWatching();
     return this.#worker.lock();
   }
 
