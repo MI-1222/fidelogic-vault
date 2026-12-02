@@ -636,6 +636,14 @@ pub const SLOT_HEADER_BINDING_LEN: usize = 6;
 /// `epoch_id` を含む [`VaultHeader::associated_data`] を結合するエントリ側の AAD が担う。
 /// 保存する世代の検査には [`VaultHeader::verify_epoch_progression`] を使う。
 /// 読み込みの巻き戻しは、呼び出し側が確認済みの世代と比べる。
+///
+/// スロットのラップ・アンラップ関数と [`VaultEngine::unlock_with_entry`] の `vault_aad` には、この関数の戻り値 (6 バイト) を渡す。
+/// [`VaultHeader::associated_data`] (14 バイト、`epoch_id` を含む) を渡してはならない。
+/// ラップは成功するが、Vault 全体から解錠する [`VaultEngine::unlock_vault_with_password`] などでは、
+/// どの世代でも解錠できないスロットが黙って作られる。
+/// ヘッダーが手元にある場合は、結合を内部で行う `*_for_header` 版 ([`wrap_dek_slot0_for_header`] など) を使うと、渡し間違いを避けられる。
+/// ペッパー併用の Slot 0 (`*_with_secret`) と `VaultEngine` のメソッド ([`VaultEngine::wrap_slot0`] など) には、
+/// `*_for_header` 版が無いため、`&slot_header_binding(&vault.header)` を渡す。
 #[inline]
 #[must_use]
 pub const fn slot_header_binding(header: &VaultHeader) -> [u8; SLOT_HEADER_BINDING_LEN] {
@@ -806,8 +814,10 @@ fn build_slot0_aad(
 
 /// Slot 0 (Argon2id マスターパスワード) により KEK を導出し、256-bit DEK を暗号化ラップする。
 ///
-/// `vault_aad` には通常 [`slot_header_binding`] を渡し、
+/// `vault_aad` には [`slot_header_binding`] の戻り値を渡し、
 /// Vault ヘッダーの不変部との暗号学的バインディングを確立する。
+/// [`VaultHeader::associated_data`] を渡してはならない。
+/// ヘッダーが手元にある場合は [`wrap_dek_slot0_for_header`] が結合を内部で行う。
 ///
 /// # Errors
 ///
@@ -880,6 +890,10 @@ fn unwrap_dek_with_kek(
 /// 処理中に生成される KEK および作業バッファは, [`SecretBytes`] と [`volatile_zeroize`] により、
 /// 正常終了時とエラー終了時の両方でゼロ消去される。
 ///
+/// `vault_aad` には `&slot_header_binding(&vault.header)` を渡す。
+/// ペッパー併用の `*_for_header` 版は無い。
+/// [`VaultHeader::associated_data`] を渡してはならない (詳細は [`slot_header_binding`])。
+///
 /// # Errors
 ///
 /// - パラメータ検証, AAD 構築, 鍵導出, AEAD 暗号化のいずれかに失敗した場合は対応する [`VaultError`] を返す。
@@ -937,6 +951,9 @@ pub fn wrap_dek_slot0_for_header(
 ///
 /// 復号に失敗した場合、中間 KEK および DEK 作業バッファは即座にゼロ消去される。
 ///
+/// `vault_aad` にはラップのときと同じ値を渡す。[`slot_header_binding`] の戻り値で作ったスロットには、
+/// その値を渡す。ヘッダーが手元にある場合は [`unwrap_dek_slot0_for_header`] が結合を内部で行う。
+///
 /// # Errors
 ///
 /// - スロット形式または Argon2id パラメータが不正な場合は [`VaultError::Parse`] または [`VaultError::Crypto`] を返す。
@@ -951,6 +968,9 @@ pub fn unwrap_dek_slot0(
 }
 
 /// ペッパー (`secret`) を併用し、Slot 0 の暗号化エントリから 256-bit DEK を復号する。
+///
+/// `vault_aad` にはラップのときと同じ値を渡す。[`slot_header_binding`] の戻り値で作ったスロットには、
+/// その値を渡す。ペッパー併用の `*_for_header` 版は無い。
 ///
 /// # Errors
 ///
@@ -1066,7 +1086,9 @@ fn unwrap_dek_hkdf_slot(
 /// Slot 1 (WebAuthn PRF / HKDF-SHA256) により KEK を導出し、256-bit DEK を暗号化ラップする。
 ///
 /// `prf_secret` には WebAuthn PRF 拡張から取得した 32バイト以上の高エントロピー出力を指定する。
-/// `vault_aad` には通常 [`slot_header_binding`] を渡し、Vault ヘッダーの不変部と暗号学的に結合する。
+/// `vault_aad` には [`slot_header_binding`] の戻り値を渡し、Vault ヘッダーの不変部と暗号学的に結合する。
+/// [`VaultHeader::associated_data`] を渡してはならない。
+/// ヘッダーが手元にある場合は [`wrap_dek_slot1_for_header`] が結合を内部で行う。
 ///
 /// # Errors
 ///
@@ -1100,6 +1122,9 @@ pub fn wrap_dek_slot1_for_header(
 }
 
 /// Slot 1 の暗号化エントリから HKDF-SHA256 により KEK を再導出し、256-bit DEK を復号する。
+///
+/// `vault_aad` にはラップのときと同じ値を渡す。[`slot_header_binding`] の戻り値で作ったスロットには、
+/// その値を渡す。ヘッダーが手元にある場合は [`unwrap_dek_slot1_for_header`] が結合を内部で行う。
 ///
 /// # Errors
 ///
@@ -1141,6 +1166,13 @@ pub fn is_valid_slot1_entry(entry: &KekSlotEntry) -> bool {
 /// 制御文字や非英数字記号が含まれる場合や、正準化後の長さが [`SLOT2_MIN_CODE_LEN`] 未満の場合は、
 /// 作業バッファを直ちにゼロ消去した上でエラーを返す。
 ///
+/// 戻り値の [`SecretVec`] は、ロックしていない通常のヒープに置かれる。
+/// 使用後はゼロ消去されるが、保持している間は、メモリが逼迫した場合にページがスワップへ書き出されうる。
+/// 秘密を `LockedBuffer` などロック済みの領域に保持する呼び出し元は、
+/// 入力が既に正準形 (区切り文字が無く、英字が大文字) であれば、この関数を通さず、
+/// [`wrap_dek_slot2_for_header`] や [`unwrap_dek_slot2_for_header`] へ直接渡すことで、複写を避けられる。
+/// 正準化が必要な入力には、複写を避ける手段が無い。
+///
 /// # Errors
 ///
 /// - 入力長が許容上限 (512バイト) を超える場合は [`VaultError::Crypto`] ([`CryptoError::InvalidSliceLength`]) を返す。
@@ -1176,6 +1208,9 @@ pub fn normalize_recovery_code(code: &[u8]) -> Result<SecretVec, VaultError> {
 ///
 /// `recovery_secret` には [`SLOT2_MIN_SECRET_LEN`] (16バイト = 128ビット) 以上の高エントロピー鍵素材を指定する。
 /// 整形済み英数字コードを用いる場合は [`wrap_dek_slot2_code`] を使用する。
+///
+/// `vault_aad` には [`slot_header_binding`] の戻り値を渡す。[`VaultHeader::associated_data`] を渡してはならない。
+/// ヘッダーが手元にある場合は [`wrap_dek_slot2_for_header`] が結合を内部で行う。
 ///
 /// # Errors
 ///
@@ -1217,6 +1252,11 @@ pub fn wrap_dek_slot2_for_header(
 /// 整形済み英数字リカバリーコードを正準化した上で、Slot 2 により 256-bit DEK を暗号化ラップする。
 ///
 /// 正準化で生成された中間バッファは、RAII および明示的 [`volatile_zeroize`] により即座にゼロ消去する。
+/// 中間バッファはロックしていない通常のヒープに置かれ、鍵導出と AEAD の処理の間は残る。
+/// 詳細は [`normalize_recovery_code`] を参照。
+///
+/// `vault_aad` には [`slot_header_binding`] の戻り値を渡す。[`VaultHeader::associated_data`] を渡してはならない。
+/// ヘッダーが手元にある場合は [`wrap_dek_slot2_code_for_header`] が結合を内部で行う。
 ///
 /// # Errors
 ///
@@ -1258,6 +1298,9 @@ pub fn wrap_dek_slot2_code_for_header(
 
 /// Slot 2 の暗号化エントリから生リカバリーシークレットを用いて 256-bit DEK を復号する。
 ///
+/// `vault_aad` にはラップのときと同じ値を渡す。[`slot_header_binding`] の戻り値で作ったスロットには、
+/// その値を渡す。ヘッダーが手元にある場合は [`unwrap_dek_slot2_for_header`] が結合を内部で行う。
+///
 /// # Errors
 ///
 /// - スロット形式または長さが不正な場合は [`VaultError::Parse`] を返す。
@@ -1287,6 +1330,11 @@ pub fn unwrap_dek_slot2_for_header(
 }
 
 /// 整形済み英数字リカバリーコードを正準化した上で、Slot 2 の暗号化エントリから 256-bit DEK を復号する。
+///
+/// 正準化した複写はロックしていない通常のヒープに置かれ、使用後にゼロ消去される。
+/// 詳細は [`normalize_recovery_code`] を参照。
+/// `vault_aad` にはラップのときと同じ値を渡す。[`slot_header_binding`] の戻り値で作ったスロットには、
+/// その値を渡す。ヘッダーが手元にある場合は [`unwrap_dek_slot2_code_for_header`] が結合を内部で行う。
 ///
 /// # Errors
 ///
@@ -1916,6 +1964,10 @@ impl VaultEngine {
     /// スロット無効時やフォーマット不正時も含めて資格情報に応じたダミー暗号演算を実行した上で、
     /// 失敗の原因をエラーの種類から区別させないため、単一の [`VaultError::AuthenticationFailed`] へ一様マスキングする。
     ///
+    /// `vault_aad` にはラップのときと同じ値を渡す。[`slot_header_binding`] の戻り値で作ったスロットには、
+    /// その値を渡す。値が違うと、[`VaultError::AuthenticationFailed`] になる。
+    /// [`Vault`] 全体から解錠する `unlock_vault_with_*` は、`slot_header_binding` の値を内部で結合する。
+    ///
     /// # Errors
     ///
     /// - 現在の状態が `Locked` でない場合は [`VaultError::InvalidState`] を返す。
@@ -2163,6 +2215,9 @@ impl VaultEngine {
 
     /// [`Vault`] コンテナ全体から Slot 2 (整形済みリカバリーコード) を検索し、
     /// Vault ヘッダーの不変部 ([`slot_header_binding`]) を AAD にバインドして解錠する。
+    ///
+    /// 正準化したコードの複写は、ロックしていない通常のヒープに置かれ、使用後にゼロ消去される。
+    /// 詳細は [`normalize_recovery_code`] を参照。
     ///
     /// # Errors
     ///
@@ -2417,6 +2472,10 @@ impl VaultEngine {
     ///
     /// 初期パスワード設定やマスターパスワード変更時のスロット再生成に使用する。
     ///
+    /// `vault_aad` には `&slot_header_binding(&vault.header)` を渡す。
+    /// `*_for_header` 版は無く、[`VaultHeader::associated_data`] を渡すと、解錠できないスロットが黙って作られる。
+    /// 詳細は [`slot_header_binding`] を参照。
+    ///
     /// # Errors
     ///
     /// - 現在の状態が [`crate::envelope::VaultState::Unlocked`] でない場合は [`VaultError::InvalidState`] を返す。
@@ -2433,6 +2492,8 @@ impl VaultEngine {
     }
 
     /// ペッパー (`secret`) を併用し、解錠状態の DEK から新しい Slot 0 エントリを生成する。
+    ///
+    /// `vault_aad` の渡し方は [`Self::wrap_slot0`] と同じである。
     ///
     /// # Errors
     ///
@@ -2452,6 +2513,8 @@ impl VaultEngine {
 
     /// 解錠状態の DEK を用いて新しい Slot 1 (WebAuthn PRF / HKDF-SHA256) エントリを生成する。
     ///
+    /// `vault_aad` の渡し方は [`Self::wrap_slot0`] と同じである。
+    ///
     /// # Errors
     ///
     /// - 現在の状態が [`crate::envelope::VaultState::Unlocked`] でない場合は [`VaultError::InvalidState`] を返す。
@@ -2469,6 +2532,8 @@ impl VaultEngine {
 
     /// 解錠状態の DEK を用いて新しい Slot 2 (生リカバリーシークレット) エントリを生成する。
     ///
+    /// `vault_aad` の渡し方は [`Self::wrap_slot0`] と同じである。
+    ///
     /// # Errors
     ///
     /// - 現在の状態が [`crate::envelope::VaultState::Unlocked`] でない場合は [`VaultError::InvalidState`] を返す。
@@ -2485,6 +2550,9 @@ impl VaultEngine {
     }
 
     /// 解錠状態の DEK を用いて新しい Slot 2 (整形済み英数字リカバリーコード) エントリを生成する。
+    ///
+    /// `vault_aad` の渡し方は [`Self::wrap_slot0`] と同じである。
+    /// 正準化した複写は、ロックしていない通常のヒープに置かれる (詳細は [`normalize_recovery_code`])。
     ///
     /// # Errors
     ///
