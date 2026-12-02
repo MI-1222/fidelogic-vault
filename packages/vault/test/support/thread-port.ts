@@ -28,6 +28,11 @@ export interface ThreadPort extends WorkerPort {
   readonly received: unknown[];
   /** `terminate` を呼んだ時点までに届いていた通知の数。呼んでいない場合は `undefined`。 */
   receivedAtTerminate: number | undefined;
+  /**
+   * 送信の直前の、メインスレッド側の転送元の長さ。{@link ThreadPort.sentByteLengths} と同じ順に並ぶ。
+   * 送信の直後の 0 だけでは区別できない、空の領域や別の領域の転送を検出するために使う。
+   */
+  readonly byteLengthsBeforeSend: number[];
   /** 送信の直後の、メインスレッド側の転送元の長さ。 */
   readonly sentByteLengths: number[];
   /** 親の `Worker` に届いた `error` イベントの値。入口が例外を捕捉していれば空のままである。 */
@@ -48,10 +53,12 @@ export function createThreadPort(fault?: ThreadFault, options: ThreadOptions = {
     reports: [],
     received: [],
     receivedAtTerminate: undefined,
+    byteLengthsBeforeSend: [],
     sentByteLengths: [],
     errors: [],
     exited: new Promise((resolve) => worker.once("exit", resolve)),
     postMessage(message, transfer) {
+      port.byteLengthsBeforeSend.push(...transfer.map((buffer) => buffer.byteLength));
       inner.postMessage(message, transfer);
       port.sentByteLengths.push(...transfer.map((buffer) => buffer.byteLength));
     },

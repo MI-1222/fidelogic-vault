@@ -605,6 +605,85 @@ const operations = {
   },
 
   /**
+   * Slot 1 を持つ Vault で、再認証の前と後の Slot 1 の削除、保存、開き直しを行う。
+   * 削除の前に、salt の取得と PRF での解錠で、Slot 1 の存在を確かめる。
+   * 削除の後は、PRF での解錠の失敗、salt の取得の失敗、パスワードとリカバリーコードでの解錠、
+   * 削除の前と同じエントリの読み出しを観測する。
+   */
+  async prfRemoveRoundTrip(integrity: string, masterPassword: string) {
+    const sdk = await loadSdk();
+    const client = await sdk.VaultClient.load({ integrity });
+    const transfers = recordTransfers();
+    let recoveryCode = new Uint8Array(0);
+    const created = await client.createVault(text(masterPassword), (code) => {
+      recoveryCode = code.slice();
+    });
+    const salt = sdk.generatePrfSalt();
+    const prf = crypto.getRandomValues(new Uint8Array(32));
+
+    const withPrfSession = await client.openVault(created.vault);
+    await withPrfSession.unlockWithPassword(text(masterPassword));
+    await withPrfSession.upsertEntry(
+      { title: text("kept entry"), password: text("kept secret") },
+      { now: 1n },
+    );
+    await withPrfSession.upsertEntry(
+      { title: text("second entry"), password: text("second secret") },
+      { now: 2n },
+    );
+    await withPrfSession.reauthWithPassword(text(masterPassword));
+    await withPrfSession.addPrfSlot(prf.slice(), salt);
+    const withPrf = await withPrfSession.seal(withPrfSession.metadata.epoch);
+    await withPrfSession.lock();
+
+    // 削除の前は、Slot 1 の salt を取得でき、PRF で解錠できる。
+    const session = await client.openVault(withPrf.vault);
+    const saltBeforeRemoval = await session.prfSalt();
+    const saltMatches =
+      saltBeforeRemoval.length === salt.length &&
+      saltBeforeRemoval.every((byte, index) => byte === salt[index]);
+    const prfBeforeRemoval = await failureOf(session.unlockWithPrf(prf.slice()));
+    const entriesBeforeRemoval = prfBeforeRemoval === null ? await readEntries(session) : null;
+    const removeBeforeReauth = await failureOf(session.removePrfSlot());
+    await session.reauthWithPassword(text(masterPassword));
+    const remove = await failureOf(session.removePrfSlot());
+    // 2 回目の削除は、Slot 1 が無い状態で呼ぶ。
+    const removeAgain = await failureOf(session.removePrfSlot());
+    const removed = await session.seal(session.metadata.epoch);
+    await session.lock();
+
+    const reopened = await client.openVault(removed.vault);
+    const saltAfterRemoval = await failureOf(reopened.prfSalt());
+    const old = prf.slice();
+    const prfAfterRemoval = await failureOf(reopened.unlockWithPrf(old));
+    const passwordUnlock = await failureOf(reopened.unlockWithPassword(text(masterPassword)));
+    const entries = passwordUnlock === null ? await readEntries(reopened) : null;
+    await reopened.lock();
+
+    const byRecovery = await client.openVault(removed.vault);
+    const recoveryUnlock = await failureOf(byRecovery.unlockWithRecoveryCode(recoveryCode));
+    const recoveryEntries = recoveryUnlock === null ? await readEntries(byRecovery) : null;
+    await byRecovery.lock();
+
+    return {
+      saltMatches,
+      prfBeforeRemoval,
+      entriesBeforeRemoval,
+      removeBeforeReauth,
+      remove,
+      removeAgain,
+      saltAfterRemoval,
+      prfAfterRemoval,
+      oldWiped: isZero(old),
+      passwordUnlock,
+      entries,
+      recoveryUnlock,
+      recoveryEntries,
+      transfers,
+    };
+  },
+
+  /**
    * 実際の `navigator.credentials` (仮想認証器) で、パスキーの登録から、Slot 1 の追加、保存、開き直し、
    * PRF での解錠までを行う。補助 (`@fidelogic/vault/webauthn`) を通して、指定を作り、出力を取り出す。
    *
