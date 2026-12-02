@@ -18,6 +18,7 @@ VAULT_WASM="${TARGET_DIR}/fidelogic_vault_prod_opt.wasm"
 # DEK、KEK、秘密鍵、鍵導出と鍵共有の出力は、ホストと受け渡さないことが、項目の追加の条件になる。
 # パスワード、リカバリーコード、秘密のフィールドの値の受け渡しは、許可済みのエクスポートに限る。
 LITE_EXPORTS="
+func fidelogic_wasm_abi_version
 func fidelogic_wasm_header_parse
 func fidelogic_wasm_status
 memory memory
@@ -26,6 +27,7 @@ memory memory
 LITE_IMPORTS=""
 
 VAULT_EXPORTS="
+func fidelogic_wasm_abi_version
 func fidelogic_wasm_alloc
 func fidelogic_wasm_dealloc
 func fidelogic_wasm_header_parse

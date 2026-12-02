@@ -6,6 +6,8 @@
 # 除去されていないかを関数スコープ限定で機械的に検証する。
 # 秘密を扱う本番のエクスポートは、同関数が直接呼ぶ消去の関数を起点に、
 # 消去する長さを指定した呼び出し、または消去の関数への到達も検証する。
+# 配布する本番ビルド (`profile-vault`) にも、同じ対象の判定を掛ける。
+# 本番に `fidelogic_wasm_zeroize_test` は無いため、消去の関数は `fidelogic_wasm_dealloc` の呼び出し先から特定する。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,9 +17,10 @@ cd "${REPO_ROOT}"
 TARGET_DIR="${REPO_ROOT}/target/wasm-size"
 LITE_WASM="${TARGET_DIR}/fidelogic_lite_opt.wasm"
 VAULT_WASM="${TARGET_DIR}/fidelogic_vault_opt.wasm"
+VAULT_PROD_WASM="${TARGET_DIR}/fidelogic_vault_prod_opt.wasm"
 
 # ビルド成果物が存在しない場合は先にサイズゲートスクリプトでビルドを実行。
-if [ ! -f "${LITE_WASM}" ] || [ ! -f "${VAULT_WASM}" ]; then
+if [ ! -f "${LITE_WASM}" ] || [ ! -f "${VAULT_WASM}" ] || [ ! -f "${VAULT_PROD_WASM}" ]; then
   echo "==> Building target Wasm binaries via check_wasm_size.sh..."
   "${SCRIPT_DIR}/check_wasm_size.sh"
 fi
@@ -254,11 +257,165 @@ for sym in reach_targets:
 EOF
 }
 
+
+# 本番ビルドの検査。`profile-lite` の本番は秘密を扱わないため、対象にしない。
+# 本番の WAT に関数名は無く、消去の関数は番号で表れる。
+# 消去の関数は、`fidelogic_wasm_dealloc` の直接の呼び出し先のうち、ゼロ書き込みのループを持ち、他の関数を呼ばないただ 1 つの関数とする。
+inspect_production_wat() {
+  local wasm_file="$1"
+  local wat_file="$2"
+
+  echo "==> [profile-vault (production)] Disassembling Wasm to WAT via wasm2wat..."
+  wasm2wat "${wasm_file}" -o "${wat_file}"
+
+  echo "==> [profile-vault (production)] Inspecting WAT for zeroize calls in the production exports..."
+
+  python3 - "${wat_file}" <<'EOF'
+import re
+import sys
+from collections import deque
+
+wat_path = sys.argv[1]
+profile = "profile-vault (production)"
+
+with open(wat_path, "r", encoding="utf-8") as f:
+    content = f.read()
+
+export_re = re.compile(r'\(export\s+"([^"]+)"\s+\(func\s+(?:\$)?([0-9a-zA-Z_.]+)\)\)')
+exports = {m.group(1): m.group(2) for m in export_re.finditer(content)}
+
+# 関数本体ブロックをパース.
+lines = content.splitlines()
+funcs = {}
+current_func_id = None
+current_func_lines = []
+current_start_line = 0
+paren_depth = 0
+in_func = False
+
+func_start_re = re.compile(r'^\s*\(func(?:\s+(?:\(;(\d+);\)|\$([0-9a-zA-Z_.]+)))?')
+
+for idx, line in enumerate(lines, start=1):
+    if not in_func:
+        m = func_start_re.match(line)
+        if m:
+            in_func = True
+            current_start_line = idx
+            current_func_lines = [line]
+            paren_depth = line.count('(') - line.count(')')
+            fid = m.group(1) or m.group(2)
+            if not fid:
+                fid = str(len(funcs))
+            current_func_id = fid
+            if paren_depth <= 0:
+                funcs[current_func_id] = (current_start_line, current_func_lines)
+                in_func = False
+    else:
+        current_func_lines.append(line)
+        paren_depth += line.count('(') - line.count(')')
+        if paren_depth <= 0:
+            funcs[current_func_id] = (current_start_line, current_func_lines)
+            in_func = False
+
+call_pattern = re.compile(r'\bcall\s+(?:\$)?([0-9a-zA-Z_.]+)\b')
+
+def trace_reachable(root_id):
+    visited = set()
+    queue = deque([root_id])
+    while queue:
+        curr_id = queue.popleft()
+        if curr_id in visited:
+            continue
+        visited.add(curr_id)
+        if curr_id not in funcs:
+            continue
+        for line in funcs[curr_id][1]:
+            for m_call in call_pattern.finditer(line):
+                if m_call.group(1) not in visited:
+                    queue.append(m_call.group(1))
+    return visited
+
+def direct_calls(fid):
+    return [m.group(1) for line in funcs[fid][1] for m in call_pattern.finditer(line)]
+
+def resolve_target(sym):
+    fid = exports.get(sym)
+    if not fid or fid not in funcs:
+        print(f"Error: [{profile}] 本番シンボル '{sym}' が WAT 内に見つかりません。", file=sys.stderr)
+        sys.exit(1)
+    return fid
+
+# ゼロ書き込みのループ、または memory.fill によるゼロ埋めを持つ関数.
+zero_loop_funcs = set()
+for fid, (_, f_lines) in funcs.items():
+    body = "\n".join(f_lines)
+    if ("loop" in body and re.search(r'i32\.const\s+0\s*\n\s*i32\.store8\b', body)) or re.search(r'i32\.const\s+0\s*\n[^\n]*\n\s*memory\.fill\b', body):
+        zero_loop_funcs.add(fid)
+
+# 消去の関数の特定. `dealloc` が消去を外すと候補が無くなり、失敗になる.
+dealloc_fid = resolve_target("fidelogic_wasm_dealloc")
+candidates = sorted(
+    fid for fid in set(direct_calls(dealloc_fid))
+    if fid in zero_loop_funcs and fid in funcs and not direct_calls(fid)
+)
+if len(candidates) != 1:
+    print(f"Error: [{profile}] 'fidelogic_wasm_dealloc' (func {dealloc_fid}) から消去の関数を特定できません (候補: {candidates})。", file=sys.stderr)
+    print("dealloc の消去がコンパイラ最適化 (DSE) により除去された可能性があります。", file=sys.stderr)
+    sys.exit(1)
+zeroize_fid = candidates[0]
+print(f"==> [{profile}] Identified zeroize function: func {zeroize_fid} (called directly by 'fidelogic_wasm_dealloc')")
+
+# 値は、消去の関数の第 2 引数 (消去する長さ) を積む命令である.
+# local.get はエクスポートの長さの引数を指すため、本体でその引数が書き換えられていないことも確かめる.
+# 対象と長さの指定は、検査用ビルドの節と同じである.
+direct_targets = {
+    "fidelogic_wasm_dealloc": ["local.get 1"],  # 解放する領域.
+    "fidelogic_wasm_vault_create": ["local.get 1"],  # 入力のパスワード.
+    "fidelogic_wasm_vault_unlock_password": ["local.get 2"],  # 入力のパスワード.
+    "fidelogic_wasm_vault_unlock_recovery_code": ["local.get 2", "i32.const 30"],  # 入力と、読み取りに失敗した場合のコード.
+    "fidelogic_wasm_vault_upsert_entry": ["local.get 4"],  # 入力のフィールド列.
+}
+reach_targets = [
+    "fidelogic_wasm_vault_lock",
+    "fidelogic_wasm_vault_destroy",
+    "fidelogic_wasm_vault_seal",
+]
+
+for sym, length_args in direct_targets.items():
+    fid = resolve_target(sym)
+    body = [line.strip() for line in funcs[fid][1]]
+    passed = set()
+    for idx in range(1, len(body)):
+        m_call = call_pattern.fullmatch(body[idx])
+        if m_call and m_call.group(1) == zeroize_fid:
+            passed.add(body[idx - 1])
+    for length_arg in length_args:
+        if length_arg not in passed:
+            print(f"Error: [{profile}] '{sym}' (func {fid}) の本体に、長さ '{length_arg}' を指定した消去の呼び出しがありません (検出した指定: {sorted(passed)})。", file=sys.stderr)
+            sys.exit(1)
+        if length_arg.startswith("local.get "):
+            local = length_arg.split()[1]
+            if any(line in (f"local.set {local}", f"local.tee {local}") for line in body):
+                print(f"Error: [{profile}] '{sym}' (func {fid}) の長さの引数 {local} が本体で書き換えられており、消去する長さを確認できません。", file=sys.stderr)
+                sys.exit(1)
+    print(f"==> [{profile}] [SUCCESS] Verified '{sym}' calls zeroize (func {zeroize_fid}) directly with lengths {length_args}")
+
+for sym in reach_targets:
+    fid = resolve_target(sym)
+    if zeroize_fid not in trace_reachable(fid):
+        print(f"Error: [{profile}] '{sym}' (func {fid}) から消去の関数 (func {zeroize_fid}) への到達が消失しました！", file=sys.stderr)
+        sys.exit(1)
+    print(f"==> [{profile}] [SUCCESS] Verified '{sym}' reaches zeroize (func {zeroize_fid})")
+EOF
+}
+
 LITE_WAT="${TARGET_DIR}/fidelogic_lite.wat"
 VAULT_WAT="${TARGET_DIR}/fidelogic_vault.wat"
+VAULT_PROD_WAT="${TARGET_DIR}/fidelogic_vault_prod_opt.wat"
 
 inspect_wat "${LITE_WASM}" "${LITE_WAT}" "profile-lite"
 inspect_wat "${VAULT_WASM}" "${VAULT_WAT}" "profile-vault"
+inspect_production_wat "${VAULT_PROD_WASM}" "${VAULT_PROD_WAT}"
 
 # GitHub Actions Step Summary の出力
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
@@ -272,10 +429,12 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| \`profile-lite\`, \`profile-vault\` | \`fidelogic_wasm_x25519_dh\` | Direct zeroize call with length | **PASS** |"
     echo "| \`profile-vault\` | \`dealloc\`, \`vault_create\`, \`vault_unlock_password\`, \`vault_unlock_recovery_code\`, \`vault_upsert_entry\` | Direct zeroize call with length | **PASS** |"
     echo "| \`profile-vault\` | \`vault_lock\`, \`vault_destroy\`, \`vault_seal\` | Zeroize reachable | **PASS** |"
+    echo "| \`profile-vault\` (production) | \`dealloc\`, \`vault_create\`, \`vault_unlock_password\`, \`vault_unlock_recovery_code\`, \`vault_upsert_entry\` | Direct zeroize call with length | **PASS** |"
+    echo "| \`profile-vault\` (production) | \`vault_lock\`, \`vault_destroy\`, \`vault_seal\` | Zeroize reachable | **PASS** |"
     echo ""
-    echo "WebAssembly逆アセンブル解析により、検証用スタブおよび検査用ビルドの暗号・鍵導出エクスポート関数からのゼロ消去処理への到達(DSE抑止)を確認しました。"
+    echo "WebAssembly逆アセンブル解析により、検証用スタブおよび検査用ビルドの暗号・鍵導出エクスポート関数からのゼロ消去処理への到達(DSE抑止)と、本番ビルド (\`profile-vault\`) の秘密を扱うエクスポートからの消去の呼び出しを確認しました。"
   } >> "${GITHUB_STEP_SUMMARY}"
 fi
 
 echo ""
-echo "==> [SUCCESS] Verified zeroize store instructions are preserved across all target Wasm binaries."
+echo "==> [SUCCESS] Verified zeroize store instructions are preserved across all target Wasm binaries (inspection and production builds)."

@@ -23,6 +23,7 @@ export interface ModuleShape {
 export const SESSION_EXPORTS: ReadonlyArray<{ readonly name: string; readonly kind: ExportKind }> =
   [
     { name: "memory", kind: "memory" },
+    { name: "fidelogic_wasm_abi_version", kind: "function" },
     { name: "fidelogic_wasm_alloc", kind: "function" },
     { name: "fidelogic_wasm_dealloc", kind: "function" },
     { name: "fidelogic_wasm_vault_create", kind: "function" },

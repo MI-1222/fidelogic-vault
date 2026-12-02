@@ -73,6 +73,8 @@ npm install https://github.com/<owner>/<repo>/releases/download/v<版>/fidelogic
 
 パッケージ名では、入口の `@fidelogic/vault` のほかに、`@fidelogic/vault/node`、`@fidelogic/vault/worker.js`、`@fidelogic/vault/vault.wasm`、`@fidelogic/vault/integrity.json` を参照できる。
 
+`vault.wasm` は、C ABI の版を `fidelogic_wasm_abi_version` で返す。セッションの Worker は、インスタンス化の直後に SDK が想定する版と照らし、一致しなければ起動の失敗 (`SessionWorkerError` の `startFailed`) にする。このため、`worker.js` と `vault.wasm` は同じ版のパッケージのものを組み合わせる。起動の失敗の原因が版の不一致であることは、コードから分からない。
+
 束ねずに配信する場合は、`dist/` をディレクトリごと配置する。既定では、`worker.js` と `vault.wasm` を SDK のモジュールと同じディレクトリから読み込む (`import.meta.url` からの相対の URL)。バンドラーでページのスクリプトに束ねると、この URL は束ねた後のファイルを基準にする。束ねる場合は `worker.js` も入口の 1 つとして束ね、`VaultClient.load` の `url` と `createWorker` で、配置した場所を指定する。
 
 `integrity` には、`integrity.json` の `vault.wasm` の `integrity` の値を指定する。次は JSON を読み込めるバンドラーで束ねる場合の例である。

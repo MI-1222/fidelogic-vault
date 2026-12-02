@@ -4,6 +4,7 @@ import type { HostRandom } from "../../src/random.ts";
 
 /** テストが呼び出す、本番ビルドの `profile-vault` のエクスポート。 */
 export interface VaultExports extends AllocatorExports {
+  fidelogic_wasm_abi_version(): number;
   fidelogic_wasm_vault_create(
     passwordPtr: number,
     passwordLen: number,

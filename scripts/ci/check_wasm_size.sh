@@ -19,7 +19,7 @@ MAX_LITE_WIRE=25600      # 25 KiB
 MAX_VAULT_WIRE=71680     # 70 KiB
 
 # 計測の対象。"出力名|プロファイル|ビルド種別|フィーチャー|Raw 上限|Wire 上限" の順。
-# `inspection` は `ci-inspection` を有効にした検査用ビルドで、逆アセンブル検査の対象。
+# `inspection` は `ci-inspection` を有効にした検査用ビルドで、検査用の関数を起点にする逆アセンブル検査の対象。
 # `production` は `ci-inspection` を含まない、配布する構成の本番ビルド。
 TARGETS=(
   "lite|profile-lite|inspection|profile-lite,ci-inspection|${MAX_LITE_RAW}|${MAX_LITE_WIRE}"

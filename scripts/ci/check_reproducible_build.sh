@@ -73,7 +73,7 @@ if [ "${ORIGINAL_HASH}" != "${RELOCATED_HASH}" ]; then
 fi
 
 # サイズゲートが作る本番ビルド (サイズとエクスポートの検査の対象) と、配布するビルドが同じバイナリであることの確認。
-# 逆アセンブル検査の対象は検査用のビルドで、別のバイナリである。
+# 逆アセンブル検査は、このビルドと、検査用の関数を加えた別のビルドの両方を対象にする。
 GATE_WASM="${REPO_ROOT}/target/wasm-size/fidelogic_vault_prod_opt.wasm"
 if [ -f "${GATE_WASM}" ] && [ "$(sha256_of "${GATE_WASM}")" != "${ORIGINAL_HASH}" ]; then
   echo "Error: サイズゲートの本番ビルドと一致しないため失敗しました。check_wasm_size.sh を実行し直してください。" >&2
