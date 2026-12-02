@@ -131,8 +131,6 @@ impl TimingConfig {
     };
 
     /// 設定を作る。上限、窓、失敗の上限のいずれかが 0 の場合は `None`。
-    // 設定を受け取るエクスポートはまだ無く、テストからだけ呼ぶ。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn new(
         idle_limit: u64,
         reauth_window: u64,
@@ -388,8 +386,6 @@ impl<T, const N: usize> HandleTable<T, N> {
     /// # Errors
     ///
     /// 使用中の行がある場合は [`WasmStatusCode::InvalidState`]。設定は変わらない。
-    // 設定を受け取るエクスポートはまだ無く、テストからだけ呼ぶ。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_config(&mut self, config: TimingConfig) -> Result<(), WasmStatusCode> {
         if self.rows.iter().any(|row| row.session.is_some()) {
             return Err(WasmStatusCode::InvalidState);
@@ -401,8 +397,6 @@ impl<T, const N: usize> HandleTable<T, N> {
     /// 経過時間 `delta` を全行に加え、無操作の経過が上限以上になった解錠状態の行を施錠する。
     ///
     /// 加算は `u64` の飽和加算である。施錠状態の行と空きの行は変わらない。
-    // 経過を通知するエクスポートはまだ無く、テストからだけ呼ぶ。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn elapse(&mut self, delta: u64) {
         let idle_limit = self.config.idle_limit;
         for session in self.rows.iter_mut().filter_map(|row| row.session.as_mut()) {
@@ -428,8 +422,6 @@ impl<T, const N: usize> HandleTable<T, N> {
     /// 解錠状態の全行を施錠し、全行の時刻の状態を初期に戻す。
     ///
     /// セッションが無い表でも成功する。
-    // 全施錠のエクスポートはまだ無く、テストからだけ呼ぶ。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lock_all(&mut self) {
         for session in self.rows.iter_mut().filter_map(|row| row.session.as_mut()) {
             if session.engine.state().is_unlocked() {
@@ -450,8 +442,6 @@ impl<T, const N: usize> HandleTable<T, N> {
     /// - `handle` が無効な場合と、`Unlocked` でない場合は [`WasmStatusCode::InvalidState`]。
     ///   `verify` は呼ばず、時刻の状態は変わらない。
     /// - `verify` が `Err` を返した場合は、原因によらず [`WasmStatusCode::AuthenticationFailed`]。
-    // 再認証のエクスポートはまだ無く、テストからだけ呼ぶ。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn reauth(
         &mut self,
         handle: SessionHandle,
@@ -489,7 +479,7 @@ impl<T, const N: usize> HandleTable<T, N> {
     /// - `handle` が無効な場合、`Unlocked` でない場合、再認証が無い場合、再認証が窓の外の場合は、
     ///   [`WasmStatusCode::InvalidState`]。`operation` は呼ばず、時刻の状態は変わらない。
     /// - `operation` が返した `Err`。
-    // 特権操作のエクスポートはまだ無く、テストからだけ呼ぶ。
+    // 特権操作を使うエクスポートはまだ無く、テストからだけ呼ぶ。
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn privileged<R>(
         &mut self,
