@@ -377,6 +377,30 @@ impl<T, const N: usize> HandleTable<T, N> {
         Ok(operation(dek, payload))
     }
 
+    /// 施錠状態のセッションの状態機械と付随データを、読み取りだけの `operation` に渡す。
+    ///
+    /// 解錠の前に、スロットの公開情報 (秘密ではない値) を読むために使う。
+    /// 時刻の状態は変えない。施錠状態の行は無操作の経過を数えないため。
+    ///
+    /// # Errors
+    ///
+    /// `handle` が無効な場合と、`Locked` でない場合は [`WasmStatusCode::InvalidState`]。
+    /// `operation` は呼ばない。
+    pub(crate) fn with_locked<R>(
+        &self,
+        handle: SessionHandle,
+        operation: impl FnOnce(&VaultEngine, &T) -> R,
+    ) -> Result<R, WasmStatusCode> {
+        let session = self
+            .rows
+            .get(handle.index())
+            .filter(|row| row.generation == handle.generation())
+            .and_then(|row| row.session.as_ref())
+            .filter(|session| session.engine.state().is_locked())
+            .ok_or(WasmStatusCode::InvalidState)?;
+        Ok(operation(&session.engine, &session.payload))
+    }
+
     /// 時間に関する設定を置き換える。
     ///
     /// 時刻の状態は設定を前提に保たれるため、開いているセッションがある間は変えられない。
@@ -1151,6 +1175,41 @@ mod tests {
             apply(&mut table, TableInput::Access { handle }),
             TableOutput::Observed { dek_byte: 4, id: 5 },
             "更新の保持に成功。"
+        );
+    }
+
+    #[test]
+    fn test_with_locked_reads_only_locked_sessions_and_keeps_timing() {
+        let mut table = HandleTable::<Payload, 1>::new();
+        let handle = match table.open(locked_engine(), Payload::new(8)) {
+            Ok(handle) => handle,
+            Err(code) => panic!("セッションを開くことに失敗: {code:?}"),
+        };
+        assert_eq!(
+            table.with_locked(handle, |engine, payload| (engine.state(), payload.id)),
+            Ok((VaultState::Locked, 8)),
+            "施錠状態の読み取りに成功。"
+        );
+        assert_eq!(
+            table.timing(handle),
+            RowTiming::FRESH,
+            "読み取りが時刻の状態を変えないことの確認に成功。"
+        );
+        assert_eq!(
+            table.unlock(handle, |engine, _| unlock_engine(engine, 8)),
+            Ok(()),
+            "解錠に成功。"
+        );
+        assert_eq!(
+            table.with_locked(handle, |_, payload| payload.id),
+            Err(WasmStatusCode::InvalidState),
+            "解錠状態の読み取りの拒否に成功。"
+        );
+        assert_eq!(table.destroy(handle), Ok(()), "破棄に成功。");
+        assert_eq!(
+            table.with_locked(handle, |_, payload| payload.id),
+            Err(WasmStatusCode::InvalidState),
+            "破棄したハンドルの読み取りの拒否に成功。"
         );
     }
 

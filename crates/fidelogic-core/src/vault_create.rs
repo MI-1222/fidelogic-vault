@@ -28,7 +28,8 @@ use crate::error::{SystemError, VaultError};
 use crate::kdf::Argon2Params;
 use crate::recovery_code::RECOVERY_CODE_LEN;
 use crate::slots::{
-    SLOT0_NONCE_LEN, SLOT0_SALT_LEN, SLOT2_NONCE_LEN, SLOT2_SALT_LEN, wrap_dek_slot0_for_header,
+    SLOT0_NONCE_LEN, SLOT0_SALT_LEN, SLOT1_NONCE_LEN, SLOT1_SALT_LEN, SLOT2_NONCE_LEN,
+    SLOT2_SALT_LEN, wrap_dek_slot0_for_header, wrap_dek_slot1_for_header,
     wrap_dek_slot2_for_header,
 };
 use crate::tlv::{KekSlotEntry, VaultHeader, serialize};
@@ -103,6 +104,39 @@ where
     wrap_dek_slot2_for_header(dek, recovery_code, &salt, &nonce, header)
 }
 
+/// DEK を WebAuthn PRF の出力で包んだ、新しい Slot 1 を作る。
+///
+/// ソルトは、ホストが PRF の評価 (登録時の `prf.eval.first`) に使った値で、呼び出し元が渡す。
+/// ノンスだけを乱数から読む。
+///
+/// # Args
+///
+/// - `dek`: 包む DEK。
+/// - `header`: スロットを置く Vault のヘッダー。関連データに不変部を結び付ける。
+/// - `prf_secret`: PRF の出力。32 バイト以上でなければならない。
+/// - `salt`: PRF の評価に使ったソルト。スロットに記録する。秘密ではない。
+/// - `fill_random`: ノンスの乱数を読む。
+///
+/// # Errors
+///
+/// - 乱数源が失敗した場合は [`VaultError::System`]。
+/// - `prf_secret` が短い場合と、鍵導出または暗号化に失敗した場合は、対応する [`VaultError`]。
+pub fn new_prf_slot<R>(
+    dek: &SecretBytes<DEK_LEN>,
+    header: &VaultHeader,
+    prf_secret: &[u8],
+    salt: &[u8; SLOT1_SALT_LEN],
+    fill_random: &mut R,
+) -> Result<KekSlotEntry, VaultError>
+where
+    R: FnMut(&mut [u8]) -> Result<(), SystemError>,
+{
+    // ノンスは秘密ではない。
+    let mut nonce = [0u8; SLOT1_NONCE_LEN];
+    fill_random(&mut nonce)?;
+    wrap_dek_slot1_for_header(dek, prf_secret, salt, &nonce, header)
+}
+
 /// 同じ識別子の最初のスロットの位置に `slot` を置き、同じ識別子の残りを取り除く。無ければ末尾に加える。
 ///
 /// スロットを作り直すときに、位置と、他のスロットの内容と順序を保つために使う。
@@ -170,7 +204,8 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::{
-        INITIAL_EPOCH_ID, create_vault, new_password_slot, new_recovery_slot, replace_slot,
+        INITIAL_EPOCH_ID, create_vault, new_password_slot, new_prf_slot, new_recovery_slot,
+        replace_slot,
     };
     use crate::cipher::{CipherSuiteId, VaultCipher};
     use crate::entry::open_entries;
@@ -179,7 +214,8 @@ mod tests {
     use crate::kdf::Argon2Params;
     use crate::recovery_code::{RECOVERY_CODE_LEN, parse_recovery_code};
     use crate::slots::{
-        Argon2idSlotPayload, unwrap_dek_slot0_for_header, unwrap_dek_slot2_for_header,
+        Argon2idSlotPayload, PrfSlotPayload, unwrap_dek_slot0_for_header,
+        unwrap_dek_slot1_for_header, unwrap_dek_slot2_for_header,
     };
     use crate::tlv::{KekSlotEntry, Vault, VaultHeader, deserialize};
     use crate::vault_load::SUPPORTED_VAULT_VERSION;
@@ -383,6 +419,73 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Slot 1 は、呼び出し元の salt を記録し、ノンスだけを乱数源から読み、ヘッダーに結び付くこと。
+    #[test]
+    fn test_new_prf_slot_records_given_salt_and_reads_only_nonce() -> TestResult {
+        let header = VaultHeader::new(
+            SUPPORTED_VAULT_VERSION,
+            CipherSuiteId::XChaCha20Poly1305.as_u8(),
+            INITIAL_EPOCH_ID,
+        );
+        let other_suite = VaultHeader::new(
+            SUPPORTED_VAULT_VERSION,
+            CipherSuiteId::Aes256GcmSiv.as_u8(),
+            INITIAL_EPOCH_ID,
+        );
+        let dek = SecretBytes::new([0x42; DEK_LEN]);
+        let prf_secret = [0xA5u8; 32];
+        let salt = [0x3Cu8; 32];
+
+        let mut lengths = Vec::new();
+        let slot = new_prf_slot(
+            &dek,
+            &header,
+            &prf_secret,
+            &salt,
+            &mut counting_source(&mut lengths),
+        )
+        .map_err(|error| format!("{error}"))?;
+        assert_eq!(
+            lengths,
+            [24],
+            "乱数を読む対象がノンスだけであることの確認に失敗。"
+        );
+        let payload = PrfSlotPayload::from_slot_entry(&slot).map_err(|error| format!("{error}"))?;
+        assert_eq!(payload.salt, salt, "salt の記録の確認に失敗。");
+        assert_eq!(payload.nonce, [1; 24], "ノンスの確認に失敗。");
+
+        let unwrapped = unwrap_dek_slot1_for_header(&slot, &prf_secret, &header)
+            .map_err(|error| format!("{error}"))?;
+        assert_eq!(unwrapped.as_bytes(), dek.as_bytes(), "DEK の確認に失敗。");
+        assert!(
+            unwrap_dek_slot1_for_header(&slot, &[0x5Au8; 32], &header).is_err(),
+            "誤った PRF の出力の拒否に失敗。"
+        );
+        assert!(
+            unwrap_dek_slot1_for_header(&slot, &prf_secret, &other_suite).is_err(),
+            "暗号スイートが異なるヘッダーの拒否に失敗。"
+        );
+
+        // 乱数源の失敗と、短い PRF の出力は、拒否する。
+        let result = new_prf_slot(&dek, &header, &prf_secret, &salt, &mut |_: &mut [u8]| {
+            Err(SystemError::EntropySourceFailed)
+        });
+        assert_eq!(
+            result.map(|_| ()),
+            Err(VaultError::System(SystemError::EntropySourceFailed)),
+            "乱数の失敗の報告に失敗。"
+        );
+        let result = new_prf_slot(
+            &dek,
+            &header,
+            &prf_secret[..31],
+            &salt,
+            &mut counting_source(&mut Vec::new()),
+        );
+        assert!(result.is_err(), "31 バイトの PRF の出力の拒否に失敗。");
         Ok(())
     }
 

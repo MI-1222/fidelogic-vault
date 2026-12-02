@@ -38,6 +38,19 @@
 //! 乱数、鍵導出、暗号化がすべて成功した後で、セッションの Vault に置く。
 //! 失敗では、Vault も時刻の状態も変えない。
 //!
+//! ## PRF Slot
+//!
+//! Slot 1 (WebAuthn PRF) は、ホストが PRF の出力を渡して解錠する。出力は正準化せず、そのまま HKDF の入力にする。
+//! 長さの不正 (32 バイト未満)、スロットの不在と破損は、コアがダミーの演算を行い、原因によらず
+//! [`WasmStatusCode::AuthenticationFailed`] にそろえる。
+//! ホストは、PRF の評価に使う salt を、施錠中に [`prf_salt`] で読む。salt は秘密ではない。
+//!
+//! Slot 1 の追加と削除は特権操作で、再認証が窓の中にあるときだけ実行する ([`add_prf_slot`]、[`remove_prf_slot`])。
+//! 結果の構成はバックアップ不変条件を満たす場合に限る (Slot 1 だけの構成と、健全なスロットが無い構成を作らない)。
+//! マスターパスワードの変更と同じく、マニフェストを作り直し、失敗では Vault も時刻の状態も変えない。
+//! Slot 1 だけの既存ファイルは、PRF で解錠できるが、エントリの変更と保存は、コアの保存の検査が `InvalidParameter` で拒否する
+//! (バックアップのスロットが無いため)。この値は、1 エントリのチャンク数の超過と区別できない。
+//!
 //! ## Key Derivation Limit
 //!
 //! 読み込みでは、Slot 0 の `m_cost` が [`MAX_WASM_SLOT0_M_COST_KIB`] を超える Vault を拒否する。
@@ -53,7 +66,9 @@ use alloc::vec::Vec;
 
 use fidelogic_core::constant_time::ct_eq_32;
 use fidelogic_core::entry::open_entries;
-use fidelogic_core::envelope::{DEK_LEN, SLOT_ID_ARGON2ID, SlotKind, SlotStatus, VaultEngine};
+use fidelogic_core::envelope::{
+    DEK_LEN, SLOT_ID_ARGON2ID, SLOT_ID_PRF, SlotKind, SlotStatus, VaultEngine,
+};
 use fidelogic_core::error::{SystemError, TlvParseError, VaultError};
 use fidelogic_core::kdf::Argon2Params;
 use fidelogic_core::precis::PrecisProfile;
@@ -61,9 +76,11 @@ use fidelogic_core::recovery_code::{
     GROUPED_RECOVERY_CODE_LEN, RECOVERY_CODE_LEN, RECOVERY_SECRET_LEN, encode_recovery_code,
     group_recovery_code, parse_recovery_code,
 };
-use fidelogic_core::slots::{Argon2idSlotPayload, SlotCredential};
+use fidelogic_core::slots::{
+    Argon2idSlotPayload, PrfSlotPayload, SLOT1_MIN_PRF_LEN, SLOT1_SALT_LEN, SlotCredential,
+};
 use fidelogic_core::tlv::{KekSlotEntry, Vault};
-use fidelogic_core::vault_create::{create_vault, new_password_slot, replace_slot};
+use fidelogic_core::vault_create::{create_vault, new_password_slot, new_prf_slot, replace_slot};
 use fidelogic_core::vault_load::load_vault;
 use fidelogic_core::zeroize::{SecretBytes, SecretVec, volatile_zeroize};
 use fidelogic_core::{CipherSuiteId, VaultCipher};
@@ -230,6 +247,168 @@ where
         // 失敗しうる処理は、すべてここより前に終える。失敗時に、Vault もスロットの健全性も変えないため。
         engine
             .set_slot_status(SlotKind::Argon2id, SlotStatus::Valid)
+            .map_err(|_| WasmStatusCode::InvalidState)?;
+        *vault = rebuilt;
+        Ok(())
+    })
+}
+
+/// 施錠状態のセッションを、WebAuthn PRF の出力で解錠する。手順はモジュール doc のとおりである。
+///
+/// `input` は PRF の出力そのもので、正準化しない。
+///
+/// # Errors
+///
+/// [`unlock_with_password`] と同じ。長さの不正も [`WasmStatusCode::AuthenticationFailed`] にそろえる。
+pub(crate) fn unlock_with_prf(
+    table: &mut SessionTable,
+    handle: SessionHandle,
+    input: &[u8],
+) -> Result<(), WasmStatusCode> {
+    table.unlock(handle, |engine, vault| {
+        engine.unlock_vault_with_credential(vault, SlotCredential::prf(input))?;
+        authenticate_entries(engine, vault)
+    })
+}
+
+/// 施錠状態のセッションの Slot 1 から、PRF の評価に使う salt を読む。
+///
+/// salt は Vault のファイルに平文で入っており、秘密ではない。
+///
+/// # Errors
+///
+/// - `handle` が無効な場合と、`Locked` でない場合は [`WasmStatusCode::InvalidState`]。
+/// - Slot 1 が無いか、重複するか、形式が不正な場合も [`WasmStatusCode::InvalidState`]。
+pub(crate) fn prf_salt(
+    table: &SessionTable,
+    handle: SessionHandle,
+) -> Result<[u8; SLOT1_SALT_LEN], WasmStatusCode> {
+    table
+        .with_locked(handle, |engine, vault| {
+            if !engine.slots().is_kind_valid(SlotKind::Prf) {
+                return None;
+            }
+            vault
+                .slots
+                .iter()
+                .find(|slot| slot.slot_id() == SLOT_ID_PRF)
+                .and_then(|slot| PrfSlotPayload::from_slot_entry(slot).ok())
+                .map(|payload| payload.salt)
+        })?
+        .ok_or(WasmStatusCode::InvalidState)
+}
+
+/// 解錠状態のセッションに、Slot 1 (WebAuthn PRF) を追加する。既にあれば置き換える。
+///
+/// 特権操作で、再認証が窓の中にあるときだけ実行する。DEK は変えず、Slot 1 だけを作って、
+/// セッションの Vault の同じ位置 (無ければ末尾) に置く。他のスロットとヘッダーは変えない。
+/// マニフェストはスロットの構成に結び付くため、全エントリを同じ世代で暗号化し直す (`entries::with_replaced_slots`)。
+/// ファイルへの書き出しは、次の保存 (`vault_seal`) が行う。
+///
+/// # Args
+///
+/// - `prf_secret`: PRF の出力。32 バイト以上。
+/// - `salt`: PRF の評価に使った salt。32 バイト。
+/// - `fill_random`: Slot 1 のノンスを読み、続けて、エントリを暗号化し直すための乱数を読む。
+///
+/// # Errors
+///
+/// - ハンドルが無効な場合、`Unlocked` でない場合、再認証が無いか窓の外の場合は [`WasmStatusCode::InvalidState`]。
+///   入力の検査も、乱数と暗号化もしない。
+/// - 追加の結果が、バックアップ不変条件を満たさない場合 (Slot 0 と Slot 2 のどちらも健全でない) は
+///   [`WasmStatusCode::InvalidState`]。乱数と暗号化は使わない。
+/// - `prf_secret` が 32 バイト未満の場合と、`salt` が 32 バイトでない場合は [`WasmStatusCode::InvalidParameter`]。
+/// - 乱数源の失敗は [`WasmStatusCode::SystemError`]、暗号化の失敗は [`WasmStatusCode::ExecutionFailed`]。
+///
+/// どのエラーでも、セッションの Vault は変えず、時刻の状態も進めない。
+pub(crate) fn add_prf_slot<R>(
+    table: &mut SessionTable,
+    handle: SessionHandle,
+    prf_secret: &[u8],
+    salt: &[u8],
+    mut fill_random: R,
+) -> Result<(), WasmStatusCode>
+where
+    R: FnMut(&mut [u8]) -> Result<(), SystemError>,
+{
+    table.privileged(handle, |engine, vault| {
+        let salt: &[u8; SLOT1_SALT_LEN] = salt
+            .try_into()
+            .map_err(|_| WasmStatusCode::InvalidParameter)?;
+        if prf_secret.len() < SLOT1_MIN_PRF_LEN {
+            return Err(WasmStatusCode::InvalidParameter);
+        }
+        let mut after = *engine.slots();
+        after.set_status(SlotKind::Prf, SlotStatus::Valid);
+        if !after.satisfies_backup_invariant() {
+            return Err(WasmStatusCode::InvalidState);
+        }
+        let dek = engine.dek().map_err(|_| WasmStatusCode::InvalidState)?;
+        let slot = new_prf_slot(dek, &vault.header, prf_secret, salt, &mut fill_random).map_err(
+            |error| match error {
+                VaultError::System(_) => WasmStatusCode::SystemError,
+                _ => WasmStatusCode::ExecutionFailed,
+            },
+        )?;
+        let mut slots = vault.slots.clone();
+        replace_slot(&mut slots, slot);
+        let suite = CipherSuiteId::from_u8(vault.header.suite_id)
+            .map_err(|_| WasmStatusCode::ExecutionFailed)?;
+        let cipher = VaultCipher::new(suite, dek.as_bytes());
+        let rebuilt = with_replaced_slots(&cipher, vault, slots, fill_random)?;
+        // 失敗しうる処理は、すべてここより前に終える。失敗時に、Vault もスロットの健全性も変えないため。
+        engine
+            .set_slot_status(SlotKind::Prf, SlotStatus::Valid)
+            .map_err(|_| WasmStatusCode::InvalidState)?;
+        *vault = rebuilt;
+        Ok(())
+    })
+}
+
+/// 解錠状態のセッションから、Slot 1 (WebAuthn PRF) を取り除く。
+///
+/// 特権操作で、再認証が窓の中にあるときだけ実行する。Slot 1 以外のスロットとヘッダーは変えず、
+/// マニフェストを作り直す。Slot 1 が無い場合は、何も変えずに成功する (再認証の窓は、他の特権操作と同じく扱う)。
+/// ファイルへの書き出しは、次の保存 (`vault_seal`) が行う。
+///
+/// # Args
+///
+/// - `fill_random`: エントリを暗号化し直すための乱数を読む。
+///
+/// # Errors
+///
+/// - ハンドルが無効な場合、`Unlocked` でない場合、再認証が無いか窓の外の場合は [`WasmStatusCode::InvalidState`]。
+/// - 取り除いた後に、健全なスロットが 1 つも残らない場合は [`WasmStatusCode::InvalidState`]。
+///   乱数と暗号化は使わない。
+/// - 乱数源の失敗は [`WasmStatusCode::SystemError`]、暗号化の失敗は [`WasmStatusCode::ExecutionFailed`]。
+///
+/// どのエラーでも、セッションの Vault は変えず、時刻の状態も進めない。
+pub(crate) fn remove_prf_slot<R>(
+    table: &mut SessionTable,
+    handle: SessionHandle,
+    fill_random: R,
+) -> Result<(), WasmStatusCode>
+where
+    R: FnMut(&mut [u8]) -> Result<(), SystemError>,
+{
+    table.privileged(handle, |engine, vault| {
+        if !vault.slots.iter().any(|slot| slot.slot_id() == SLOT_ID_PRF) {
+            return Ok(());
+        }
+        let mut after = *engine.slots();
+        after.set_status(SlotKind::Prf, SlotStatus::Unset);
+        if !after.any_valid() {
+            return Err(WasmStatusCode::InvalidState);
+        }
+        let dek = engine.dek().map_err(|_| WasmStatusCode::InvalidState)?;
+        let mut slots = vault.slots.clone();
+        slots.retain(|slot| slot.slot_id() != SLOT_ID_PRF);
+        let suite = CipherSuiteId::from_u8(vault.header.suite_id)
+            .map_err(|_| WasmStatusCode::ExecutionFailed)?;
+        let cipher = VaultCipher::new(suite, dek.as_bytes());
+        let rebuilt = with_replaced_slots(&cipher, vault, slots, fill_random)?;
+        engine
+            .set_slot_status(SlotKind::Prf, SlotStatus::Unset)
             .map_err(|_| WasmStatusCode::InvalidState)?;
         *vault = rebuilt;
         Ok(())
@@ -1648,6 +1827,678 @@ mod tests {
             Ok(()),
             "追加した Slot 0 での再解錠に失敗。"
         );
+        Ok(())
+    }
+
+    // WebAuthn PRF (Slot 1) のテスト。
+
+    const PRF_SECRET: [u8; 32] = [0xA5; 32];
+    const OTHER_PRF_SECRET: [u8; 32] = [0x5A; 32];
+    const PRF_SALT: [u8; 32] = [0x3C; 32];
+    const OTHER_PRF_SALT: [u8; 32] = [0xC3; 32];
+    const INVALID_PARAMETER: WasmStatusCode = WasmStatusCode::InvalidParameter;
+    const SYSTEM_ERROR: WasmStatusCode = WasmStatusCode::SystemError;
+
+    /// セッションの Vault のスロットの識別子を、並びの順に返す。
+    fn slot_ids(table: &mut SessionTable, handle: SessionHandle) -> Result<Vec<u8>, String> {
+        Ok(slot_snapshot(table, handle)?
+            .iter()
+            .map(|(id, _)| *id)
+            .collect())
+    }
+
+    /// 新しい表で `bytes` を開き、ハンドルを返す。
+    fn fresh_session(bytes: &[u8]) -> Result<(SessionTable, SessionHandle), String> {
+        let mut table = SessionTable::new();
+        let handle = open(&mut table, bytes).map_err(|code| format!("{code:?}"))?;
+        Ok((table, handle))
+    }
+
+    /// 保存した Vault を新しい表で開き、PRF の出力で解錠した結果を返す。
+    fn unlock_saved_with_prf(
+        saved: &[u8],
+        prf_secret: &[u8],
+    ) -> Result<Result<(), WasmStatusCode>, String> {
+        let (mut table, handle) = fresh_session(saved)?;
+        Ok(unlock_with_prf(&mut table, handle, prf_secret))
+    }
+
+    /// 保存した Vault を新しい表で開き、PRF の評価に使う salt を読む。
+    fn saved_prf_salt(saved: &[u8]) -> Result<Result<[u8; 32], WasmStatusCode>, String> {
+        let (table, handle) = fresh_session(saved)?;
+        Ok(prf_salt(&table, handle))
+    }
+
+    /// 保存した Vault を新しい表で開き、パスワードで解錠した結果を返す。
+    fn unlock_saved_with_password(saved: &[u8]) -> Result<Result<(), WasmStatusCode>, String> {
+        let (mut table, handle) = fresh_session(saved)?;
+        Ok(unlock_with_password(&mut table, handle, PASSWORD))
+    }
+
+    /// エントリを持つ Vault に Slot 1 ([`PRF_SECRET`]、[`PRF_SALT`]) を足して保存したバイト列。
+    fn saved_vault_with_prf() -> Result<Vec<u8>, String> {
+        let bytes = serialize(&vault_with_entry()?).map_err(|error| format!("{error}"))?;
+        let (mut table, handle) = reauthenticated(default_config()?, &bytes)?;
+        add_prf_slot(
+            &mut table,
+            handle,
+            &PRF_SECRET,
+            &PRF_SALT,
+            counting_source(&mut Vec::new()),
+        )
+        .map_err(|code| format!("{code:?}"))?;
+        sealed_bytes(&mut table, handle)
+    }
+
+    #[test]
+    fn test_prf_slot_add_replace_and_remove_round_trip() -> TestResult {
+        let bytes = serialize(&vault_with_entry()?).map_err(|error| format!("{error}"))?;
+        let (mut table, handle) = reauthenticated(default_config()?, &bytes)?;
+        let before = slot_snapshot(&mut table, handle)?;
+        let contents_before = contents_snapshot(&mut table, handle)?;
+        let dek_before = dek_of(&mut table, handle)?;
+
+        // 追加: Slot 1 は末尾に加わり、他のスロットと DEK、エントリは変わらない。
+        let mut lengths = Vec::new();
+        add_prf_slot(
+            &mut table,
+            handle,
+            &PRF_SECRET,
+            &PRF_SALT,
+            counting_source(&mut lengths),
+        )
+        .map_err(|code| format!("{code:?}"))?;
+        assert_eq!(
+            lengths.first(),
+            Some(&24),
+            "Slot 1 の乱数の要求 (ノンス) の確認に失敗。"
+        );
+        assert!(
+            lengths.len() > 1,
+            "エントリの暗号化し直しの乱数の要求の確認に失敗。"
+        );
+        assert_eq!(
+            slot_ids(&mut table, handle)?,
+            [0, 2, 1],
+            "Slot 1 が末尾に加わることの確認に失敗。"
+        );
+        assert_eq!(
+            slot_snapshot(&mut table, handle)?.get(..2),
+            before.get(..2),
+            "Slot 0 と Slot 2 が変わらないことの確認に失敗。"
+        );
+        assert_eq!(
+            dek_of(&mut table, handle)?,
+            dek_before,
+            "DEK が変わらないことの確認に失敗。"
+        );
+        assert_eq!(
+            contents_snapshot(&mut table, handle)?,
+            contents_before,
+            "エントリの平文が変わらないことの確認に失敗。"
+        );
+
+        // 保存した Vault は、PRF の出力、パスワード、リカバリーコードで解錠できる。
+        let saved = sealed_bytes(&mut table, handle)?;
+        assert_eq!(
+            saved_prf_salt(&saved)?,
+            Ok(PRF_SALT),
+            "施錠中の salt の取得に失敗。"
+        );
+        assert_eq!(
+            unlock_saved_with_prf(&saved, &PRF_SECRET)?,
+            Ok(()),
+            "追加した Slot 1 での解錠に失敗。"
+        );
+        assert_eq!(
+            unlock_saved_with_prf(&saved, &PRF_SECRET[..31])?,
+            Err(AUTH_FAILED),
+            "31 バイトの PRF の出力の拒否に失敗。"
+        );
+        assert_eq!(
+            unlock_saved_with_prf(&saved, &OTHER_PRF_SECRET)?,
+            Err(AUTH_FAILED),
+            "誤った PRF の出力の拒否に失敗。"
+        );
+        assert_eq!(
+            unlock_saved_with_password(&saved)?,
+            Ok(()),
+            "追加の後のパスワードでの解錠に失敗。"
+        );
+        let (mut recovery, recovery_handle) = fresh_session(&saved)?;
+        assert_eq!(
+            unlock_with_recovery_code(&mut recovery, recovery_handle, RECOVERY_CODE),
+            Ok(()),
+            "追加の後のリカバリーコードでの解錠に失敗。"
+        );
+
+        // 同じセッションで施錠しても、追加した Slot 1 は使える (スロットの健全性の更新の確認)。
+        table.lock(handle).map_err(|code| format!("{code:?}"))?;
+        assert_eq!(
+            prf_salt(&table, handle),
+            Ok(PRF_SALT),
+            "同じセッションの施錠中の salt の取得に失敗。"
+        );
+        assert_eq!(
+            unlock_with_prf(&mut table, handle, &PRF_SECRET),
+            Ok(()),
+            "同じセッションでの PRF での再解錠に失敗。"
+        );
+        reauth_with_password(&mut table, handle, PASSWORD).map_err(|code| format!("{code:?}"))?;
+
+        // 置き換え: 位置を保ち、古い PRF の出力は使えなくなる。
+        add_prf_slot(
+            &mut table,
+            handle,
+            &OTHER_PRF_SECRET,
+            &OTHER_PRF_SALT,
+            counting_source(&mut Vec::new()),
+        )
+        .map_err(|code| format!("{code:?}"))?;
+        assert_eq!(
+            slot_ids(&mut table, handle)?,
+            [0, 2, 1],
+            "置き換えで位置が保たれることの確認に失敗。"
+        );
+        let replaced = sealed_bytes(&mut table, handle)?;
+        assert_eq!(saved_prf_salt(&replaced)?, Ok(OTHER_PRF_SALT));
+        assert_eq!(
+            unlock_saved_with_prf(&replaced, &PRF_SECRET)?,
+            Err(AUTH_FAILED),
+            "置き換えの後の古い PRF の出力の拒否に失敗。"
+        );
+        assert_eq!(
+            unlock_saved_with_prf(&replaced, &OTHER_PRF_SECRET)?,
+            Ok(()),
+            "置き換えの後の新しい PRF の出力での解錠に失敗。"
+        );
+
+        // 削除: Slot 1 だけが無くなり、PRF では解錠できない。他の経路は残る。
+        remove_prf_slot(&mut table, handle, counting_source(&mut Vec::new()))
+            .map_err(|code| format!("{code:?}"))?;
+        assert_eq!(
+            slot_ids(&mut table, handle)?,
+            [0, 2],
+            "Slot 1 の削除の確認に失敗。"
+        );
+        assert_eq!(
+            contents_snapshot(&mut table, handle)?,
+            contents_before,
+            "削除の後のエントリの平文の確認に失敗。"
+        );
+        let removed = sealed_bytes(&mut table, handle)?;
+        assert_eq!(
+            unlock_saved_with_prf(&removed, &OTHER_PRF_SECRET)?,
+            Err(AUTH_FAILED),
+            "削除の後の PRF の出力の拒否に失敗。"
+        );
+        assert_eq!(
+            saved_prf_salt(&removed)?,
+            Err(INVALID_STATE),
+            "削除の後の salt の取得の拒否に失敗。"
+        );
+        assert_eq!(
+            unlock_saved_with_password(&removed)?,
+            Ok(()),
+            "削除の後のパスワードでの解錠に失敗。"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_prf_slot_accepts_long_prf_output() -> TestResult {
+        let bytes = serialize(&vault_with_entry()?).map_err(|error| format!("{error}"))?;
+        let (mut table, handle) = reauthenticated(default_config()?, &bytes)?;
+        let long_secret = [0x77u8; 48];
+        add_prf_slot(
+            &mut table,
+            handle,
+            &long_secret,
+            &PRF_SALT,
+            counting_source(&mut Vec::new()),
+        )
+        .map_err(|code| format!("{code:?}"))?;
+        let saved = sealed_bytes(&mut table, handle)?;
+        assert_eq!(
+            unlock_saved_with_prf(&saved, &long_secret)?,
+            Ok(()),
+            "32 バイトを超える PRF の出力での解錠に失敗。"
+        );
+        assert_eq!(
+            unlock_saved_with_prf(&saved, &long_secret[..32])?,
+            Err(AUTH_FAILED),
+            "先頭の 32 バイトだけの PRF の出力の拒否に失敗。"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_prf_slot_changes_require_valid_reauthentication() -> TestResult {
+        let bytes = serialize(&vault_with_entry()?).map_err(|error| format!("{error}"))?;
+        let config = default_config()?;
+        for case in ["再認証が無い", "窓の外", "施錠状態"] {
+            for removal in [false, true] {
+                let mut table = SessionTable::new();
+                table
+                    .set_config(config)
+                    .map_err(|code| format!("{code:?}"))?;
+                let handle = open(&mut table, &bytes).map_err(|code| format!("{code:?}"))?;
+                unlock_with_password(&mut table, handle, PASSWORD)
+                    .map_err(|code| format!("{code:?}"))?;
+                match case {
+                    "窓の外" => {
+                        reauth_with_password(&mut table, handle, PASSWORD)
+                            .map_err(|code| format!("{code:?}"))?;
+                        table.elapse(1_000);
+                    }
+                    "施錠状態" => table.lock(handle).map_err(|code| format!("{code:?}"))?,
+                    _ => {}
+                }
+                let before = if case == "施錠状態" {
+                    None
+                } else {
+                    Some(vault_snapshot(&mut table, handle)?)
+                };
+                let mut lengths = Vec::new();
+                let result = if removal {
+                    remove_prf_slot(&mut table, handle, counting_source(&mut lengths))
+                } else {
+                    add_prf_slot(
+                        &mut table,
+                        handle,
+                        &PRF_SECRET,
+                        &PRF_SALT,
+                        counting_source(&mut lengths),
+                    )
+                };
+                assert_eq!(
+                    result,
+                    Err(INVALID_STATE),
+                    "{case} (削除: {removal}) の拒否に失敗。"
+                );
+                assert!(
+                    lengths.is_empty(),
+                    "{case} (削除: {removal}) で乱数を読んだ。"
+                );
+                if let Some(before) = before {
+                    assert_eq!(
+                        vault_snapshot(&mut table, handle)?,
+                        before,
+                        "{case} (削除: {removal}) の拒否の後の Vault の不変の確認に失敗。"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 窓 (1,000) の直前までは受け付け、窓に達すると拒否する。
+    #[test]
+    fn test_prf_slot_changes_accept_until_the_window_closes() -> TestResult {
+        let bytes = serialize(&vault_with_entry()?).map_err(|error| format!("{error}"))?;
+        let (mut table, handle) = reauthenticated(default_config()?, &bytes)?;
+        table.elapse(999);
+        add_prf_slot(
+            &mut table,
+            handle,
+            &PRF_SECRET,
+            &PRF_SALT,
+            counting_source(&mut Vec::new()),
+        )
+        .map_err(|code| format!("窓の内側での追加に失敗: {code:?}"))?;
+        table.elapse(1);
+        assert_eq!(
+            remove_prf_slot(&mut table, handle, counting_source(&mut Vec::new())),
+            Err(INVALID_STATE),
+            "窓に達した後の削除の拒否に失敗。"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_prf_slot_add_rejects_invalid_input_and_keeps_vault() -> TestResult {
+        let bytes = serialize(&vault_with_entry()?).map_err(|error| format!("{error}"))?;
+        let (mut table, handle) = reauthenticated(default_config()?, &bytes)?;
+        let before = vault_snapshot(&mut table, handle)?;
+        let cases: [(&str, &[u8], &[u8]); 5] = [
+            ("PRF の出力が 31 バイト", &PRF_SECRET[..31], &PRF_SALT),
+            ("PRF の出力が空", &[], &PRF_SALT),
+            ("salt が 31 バイト", &PRF_SECRET, &PRF_SALT[..31]),
+            ("salt が 33 バイト", &PRF_SECRET, &[0x3C; 33]),
+            ("salt が空", &PRF_SECRET, &[]),
+        ];
+        for (label, secret, salt) in cases {
+            let mut lengths = Vec::new();
+            assert_eq!(
+                add_prf_slot(
+                    &mut table,
+                    handle,
+                    secret,
+                    salt,
+                    counting_source(&mut lengths)
+                ),
+                Err(INVALID_PARAMETER),
+                "{label}の拒否に失敗。"
+            );
+            assert!(lengths.is_empty(), "{label}で乱数を読んだ。");
+            assert_eq!(
+                vault_snapshot(&mut table, handle)?,
+                before,
+                "{label}の拒否の後の Vault の不変の確認に失敗。"
+            );
+        }
+        // 拒否は再認証を消費しない。
+        add_prf_slot(
+            &mut table,
+            handle,
+            &PRF_SECRET,
+            &PRF_SALT,
+            counting_source(&mut Vec::new()),
+        )
+        .map_err(|code| format!("拒否の後の追加に失敗: {code:?}"))
+    }
+
+    #[test]
+    fn test_prf_slot_changes_report_entropy_failure_and_keep_vault() -> TestResult {
+        let bytes = serialize(&vault_with_entry()?).map_err(|error| format!("{error}"))?;
+        // 追加と削除のそれぞれで、乱数の要求の総数を数える。
+        let (mut table, handle) = reauthenticated(default_config()?, &bytes)?;
+        let mut add_lengths = Vec::new();
+        add_prf_slot(
+            &mut table,
+            handle,
+            &PRF_SECRET,
+            &PRF_SALT,
+            counting_source(&mut add_lengths),
+        )
+        .map_err(|code| format!("{code:?}"))?;
+        let mut remove_lengths = Vec::new();
+        remove_prf_slot(&mut table, handle, counting_source(&mut remove_lengths))
+            .map_err(|code| format!("{code:?}"))?;
+
+        for removal in [false, true] {
+            let total = if removal {
+                remove_lengths.len()
+            } else {
+                add_lengths.len()
+            };
+            assert!(total > 0, "乱数の要求の数の確認に失敗。");
+            for failing_request in 1..=total {
+                let (mut table, handle) = reauthenticated(default_config()?, &bytes)?;
+                if removal {
+                    add_prf_slot(
+                        &mut table,
+                        handle,
+                        &PRF_SECRET,
+                        &PRF_SALT,
+                        counting_source(&mut Vec::new()),
+                    )
+                    .map_err(|code| format!("{code:?}"))?;
+                }
+                let before = vault_snapshot(&mut table, handle)?;
+                let mut seen = 0usize;
+                let failing = |destination: &mut [u8]| -> Result<(), SystemError> {
+                    seen += 1;
+                    if seen == failing_request {
+                        return Err(SystemError::EntropySourceFailed);
+                    }
+                    destination.fill(0xEE);
+                    Ok(())
+                };
+                let result = if removal {
+                    remove_prf_slot(&mut table, handle, failing)
+                } else {
+                    add_prf_slot(&mut table, handle, &PRF_SECRET, &PRF_SALT, failing)
+                };
+                assert_eq!(
+                    result,
+                    Err(SYSTEM_ERROR),
+                    "{failing_request} 回目の乱数の失敗の報告に失敗 (削除: {removal})。"
+                );
+                assert_eq!(
+                    vault_snapshot(&mut table, handle)?,
+                    before,
+                    "{failing_request} 回目の乱数の失敗の後の Vault の不変の確認に失敗 (削除: {removal})。"
+                );
+                // 失敗は再認証を消費せず、スロットの健全性も変えない。
+                let retry = if removal {
+                    remove_prf_slot(&mut table, handle, counting_source(&mut Vec::new()))
+                } else {
+                    add_prf_slot(
+                        &mut table,
+                        handle,
+                        &PRF_SECRET,
+                        &PRF_SALT,
+                        counting_source(&mut Vec::new()),
+                    )
+                };
+                assert_eq!(
+                    retry,
+                    Ok(()),
+                    "{failing_request} 回目の乱数の失敗の後の再試行に失敗 (削除: {removal})。"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_prf_slot_removal_without_slot1_changes_nothing() -> TestResult {
+        let bytes = serialize(&vault_with_entry()?).map_err(|error| format!("{error}"))?;
+        let (mut table, handle) = reauthenticated(default_config()?, &bytes)?;
+        let before = vault_snapshot(&mut table, handle)?;
+        let mut lengths = Vec::new();
+        assert_eq!(
+            remove_prf_slot(&mut table, handle, counting_source(&mut lengths)),
+            Ok(()),
+            "Slot 1 が無い Vault での削除の成功に失敗。"
+        );
+        assert!(lengths.is_empty(), "Slot 1 が無い Vault で乱数を読んだ。");
+        assert_eq!(
+            vault_snapshot(&mut table, handle)?,
+            before,
+            "Slot 1 が無い Vault が変わらないことの確認に失敗。"
+        );
+        Ok(())
+    }
+
+    /// 追加と削除は、結果にバックアップのスロットが無くなる場合に拒否する。
+    ///
+    /// 通常は、再認証に使うスロット (Slot 0 または Slot 2) が健全なため到達しない。
+    /// Slot 1 だけの既存のファイルを PRF で解錠し、再認証の窓だけを開いて確かめる。
+    #[test]
+    fn test_prf_slot_changes_reject_when_no_backup_slot_remains() -> TestResult {
+        let source = sample_vault()?;
+        let mut engine = VaultEngine::from_slot_entries(&source.slots);
+        engine
+            .unlock_vault_with_credential(&source, SlotCredential::password(PASSWORD))
+            .map_err(|error| format!("{error}"))?;
+        let dek = engine.dek().map_err(|error| format!("{error}"))?;
+        let slot1 = new_prf_slot(
+            dek,
+            &source.header,
+            &PRF_SECRET,
+            &PRF_SALT,
+            &mut counting_source(&mut Vec::new()),
+        )
+        .map_err(|error| format!("{error}"))?;
+        let legacy = Vault::new(source.header, vec![slot1], Vec::new());
+
+        let mut table = SessionTable::new();
+        table
+            .set_config(default_config()?)
+            .map_err(|code| format!("{code:?}"))?;
+        let handle = table
+            .open(VaultEngine::from_slot_entries(&legacy.slots), legacy)
+            .map_err(|code| format!("{code:?}"))?;
+        table
+            .unlock(handle, |engine, vault| {
+                engine.unlock_vault_with_credential(vault, SlotCredential::prf(&PRF_SECRET))
+            })
+            .map_err(|code| format!("{code:?}"))?;
+        // Slot 1 だけの構成には、再認証の手段が無い。窓だけを開く。
+        table
+            .reauth(handle, |_, _| Ok(()))
+            .map_err(|code| format!("{code:?}"))?;
+
+        let mut lengths = Vec::new();
+        assert_eq!(
+            add_prf_slot(
+                &mut table,
+                handle,
+                &OTHER_PRF_SECRET,
+                &OTHER_PRF_SALT,
+                counting_source(&mut lengths),
+            ),
+            Err(INVALID_STATE),
+            "バックアップが無い構成での置き換えの拒否に失敗。"
+        );
+        assert_eq!(
+            remove_prf_slot(&mut table, handle, counting_source(&mut lengths)),
+            Err(INVALID_STATE),
+            "バックアップが無い構成での削除の拒否に失敗。"
+        );
+        assert!(lengths.is_empty(), "拒否で乱数を読んだ。");
+        assert_eq!(
+            slot_ids(&mut table, handle)?,
+            [1],
+            "拒否の後のスロットの不変の確認に失敗。"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_prf_unlock_failures_are_uniform_and_return_to_locked() -> TestResult {
+        let with_prf = saved_vault_with_prf()?;
+        let without_prf = serialize(&vault_with_entry()?).map_err(|error| format!("{error}"))?;
+        let long_wrong = [0x11u8; 64];
+        let cases: [(&str, &[u8], &[u8]); 6] = [
+            ("31 バイト", &with_prf, &PRF_SECRET[..31]),
+            ("空", &with_prf, &[]),
+            ("誤った 32 バイト", &with_prf, &OTHER_PRF_SECRET),
+            ("誤った 64 バイト", &with_prf, &long_wrong),
+            ("Slot 1 が無い Vault", &without_prf, &PRF_SECRET),
+            (
+                "Slot 1 が無い Vault と短い入力",
+                &without_prf,
+                &PRF_SECRET[..5],
+            ),
+        ];
+        for (label, bytes, input) in cases {
+            let (mut table, handle) = fresh_session(bytes)?;
+            assert_eq!(
+                unlock_with_prf(&mut table, handle, input),
+                Err(AUTH_FAILED),
+                "{label}の失敗の一様化に失敗。"
+            );
+            assert_eq!(
+                table.state(handle).ok(),
+                Some(VaultState::Locked),
+                "{label}の失敗の後の施錠状態の確認に失敗。"
+            );
+        }
+        // 失敗の後に、正しい入力で解錠できる。
+        let (mut table, handle) = fresh_session(&with_prf)?;
+        assert_eq!(
+            unlock_with_prf(&mut table, handle, &OTHER_PRF_SECRET),
+            Err(AUTH_FAILED)
+        );
+        assert_eq!(
+            unlock_with_prf(&mut table, handle, &PRF_SECRET),
+            Ok(()),
+            "失敗の後の解錠に失敗。"
+        );
+        assert_eq!(
+            unlock_with_prf(&mut table, handle, &PRF_SECRET),
+            Err(INVALID_STATE),
+            "解錠状態での解錠の拒否に失敗。"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_prf_unlock_rejects_tampered_slot1() -> TestResult {
+        let saved = saved_vault_with_prf()?;
+        let vault = load_vault(&saved).map_err(|error| format!("{error}"))?;
+        let Some(slot1) = vault.slots.iter().find(|slot| slot.slot_id() == 1).cloned() else {
+            return Err(String::from("Slot 1 の取得に失敗。"));
+        };
+        let short = KekSlotEntry::new(1, slot1.kdf_kind(), vec![0u8; 10])
+            .map_err(|error| format!("{error}"))?;
+        let mut flipped_payload = slot1.wrapped_dek().to_vec();
+        if let Some(last) = flipped_payload.last_mut() {
+            *last ^= 0x01;
+        }
+        let flipped = KekSlotEntry::new(1, slot1.kdf_kind(), flipped_payload)
+            .map_err(|error| format!("{error}"))?;
+        for (label, replacement) in [("長さが不正", short), ("タグの改ざん", flipped)] {
+            let mut tampered = vault.clone();
+            replace_slot(&mut tampered.slots, replacement);
+            let bytes = serialize(&tampered).map_err(|error| format!("{error}"))?;
+            assert_eq!(
+                unlock_saved_with_prf(&bytes, &PRF_SECRET)?,
+                Err(AUTH_FAILED),
+                "{label}の Slot 1 での解錠の拒否に失敗。"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_prf_salt_is_readable_only_while_locked_with_usable_slot1() -> TestResult {
+        let saved = saved_vault_with_prf()?;
+        let (mut table, handle) = fresh_session(&saved)?;
+        assert_eq!(
+            prf_salt(&table, handle),
+            Ok(PRF_SALT),
+            "施錠状態での salt の取得に失敗。"
+        );
+        let idle_before = table.timing(handle);
+        assert_eq!(prf_salt(&table, handle), Ok(PRF_SALT));
+        assert_eq!(
+            table.timing(handle),
+            idle_before,
+            "salt の取得が時刻の状態を変えないことの確認に失敗。"
+        );
+
+        unlock_with_prf(&mut table, handle, &PRF_SECRET).map_err(|code| format!("{code:?}"))?;
+        assert_eq!(
+            prf_salt(&table, handle),
+            Err(INVALID_STATE),
+            "解錠状態での salt の取得の拒否に失敗。"
+        );
+        table.destroy(handle).map_err(|code| format!("{code:?}"))?;
+        assert_eq!(
+            prf_salt(&table, handle),
+            Err(INVALID_STATE),
+            "破棄したハンドルでの salt の取得の拒否に失敗。"
+        );
+
+        let without_prf = serialize(&vault_with_entry()?).map_err(|error| format!("{error}"))?;
+        assert_eq!(
+            saved_prf_salt(&without_prf)?,
+            Err(INVALID_STATE),
+            "Slot 1 が無い Vault での salt の取得の拒否に失敗。"
+        );
+
+        let vault = load_vault(&saved).map_err(|error| format!("{error}"))?;
+        let Some(slot1) = vault.slots.iter().find(|slot| slot.slot_id() == 1).cloned() else {
+            return Err(String::from("Slot 1 の取得に失敗。"));
+        };
+        let short = KekSlotEntry::new(1, slot1.kdf_kind(), vec![0u8; 10])
+            .map_err(|error| format!("{error}"))?;
+        let mut broken = vault.clone();
+        replace_slot(&mut broken.slots, short);
+        let mut duplicated = vault.clone();
+        duplicated.slots.push(slot1);
+        for (label, tampered) in [("形式が不正", broken), ("重複", duplicated)] {
+            let bytes = serialize(&tampered).map_err(|error| format!("{error}"))?;
+            assert_eq!(
+                saved_prf_salt(&bytes)?,
+                Err(INVALID_STATE),
+                "Slot 1 が{label}の Vault での salt の取得の拒否に失敗。"
+            );
+        }
         Ok(())
     }
 }

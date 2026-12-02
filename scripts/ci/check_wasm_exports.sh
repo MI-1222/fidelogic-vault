@@ -32,6 +32,7 @@ func fidelogic_wasm_alloc
 func fidelogic_wasm_dealloc
 func fidelogic_wasm_header_parse
 func fidelogic_wasm_status
+func fidelogic_wasm_vault_add_prf_slot
 func fidelogic_wasm_vault_change_password
 func fidelogic_wasm_vault_create
 func fidelogic_wasm_vault_delete_entry
@@ -44,11 +45,14 @@ func fidelogic_wasm_vault_list_entries
 func fidelogic_wasm_vault_lock
 func fidelogic_wasm_vault_lock_all
 func fidelogic_wasm_vault_open
+func fidelogic_wasm_vault_prf_salt
 func fidelogic_wasm_vault_reauth_password
 func fidelogic_wasm_vault_reauth_recovery_code
+func fidelogic_wasm_vault_remove_prf_slot
 func fidelogic_wasm_vault_seal
 func fidelogic_wasm_vault_set_timing
 func fidelogic_wasm_vault_unlock_password
+func fidelogic_wasm_vault_unlock_prf
 func fidelogic_wasm_vault_unlock_recovery_code
 func fidelogic_wasm_vault_upsert_entry
 memory memory
