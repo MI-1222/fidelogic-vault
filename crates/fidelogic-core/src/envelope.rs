@@ -1,8 +1,9 @@
 //! # マルチスロット型エンベロープ暗号化状態機械 (FSM) モジュール。
 //!
-//! 形式検証モデル (`proofs/Theories/EnvelopeFsm.v`) で証明された、
-//! 4状態 (`Locked`, `Unlocking`, `Unlocked`, `Zeroized`) と安全述語 `SafeState` を具現化する、
+//! 形式検証モデル (`proofs/Theories/EnvelopeFsm.v`) に対応する、
+//! 4状態 (`Locked`, `Unlocking`, `Unlocked`, `Zeroized`) と安全述語 `SafeState` を持つ、
 //! DEK (Data Encryption Key) ライフサイクル状態機械 [`VaultEngine`] を提供する。
+//! 定理の対象は手書きのモデルで、本モジュールとの対応は単体テストで確かめる。
 //!
 //! ## 形式検証モデルとの対応関係
 //! - [`VaultState`] ⇄ `EnvelopeFsm.VaultState`
@@ -314,12 +315,12 @@ pub enum VaultEvent {
 ///
 /// ## 不変条件 (`SafeState`)
 /// - `state` が [`VaultState::Locked`], [`VaultState::Unlocking`], [`VaultState::Zeroized`] の間、
-///   内部の平文DEKバッファ (`dek`) は未初期化とみなされ、物理メモリ上はすべてゼロ消去状態に保たれる。
+///   内部の平文DEKバッファ (`dek`) は未初期化とみなされ、バッファの内容はゼロに保たれる。
 /// - `state` が [`VaultState::Unlocked`] の間のみ、有効な [`SecretBytes<DEK_LEN>`] を保持する。
 /// - [`ManuallyDrop`] による透明なバッファ管理を採用し、ゼロコストで安全なインプレース消去を実現する。
 /// - 施錠、ゼロ消去、失敗時の破棄、インスタンス破棄 (`Drop`) の各処理では、
 ///   `volatile_zeroize` によるインプレース揮発性ゼロ書き込みとコンパイラフェンスを実行し、
-///   Dead Store Elimination (DSE) による消去命令の除去を防止する。
+///   Dead Store Elimination (DSE) による消去命令の除去を抑える。
 #[cfg_attr(doc, aquamarine::aquamarine)]
 pub struct VaultEngine {
     state: VaultState,
@@ -424,8 +425,8 @@ impl VaultEngine {
     ///
     /// `EnvelopeFsm.v` の `safe_stateb` に対応し、
     /// `self.state == VaultState::Unlocked` のときのみ初期化済みとみなし、
-    /// 非解錠状態 (`Locked`, `Unlocking`, `Zeroized`) では平文DEKバッファが
-    /// 物理メモリ上で完全にゼロ消去されていることを確認する。
+    /// 非解錠状態 (`Locked`, `Unlocking`, `Zeroized`) では、
+    /// 平文DEKバッファの全バイトがゼロであることを確認する。
     #[inline]
     #[must_use]
     pub fn is_safe_state(&self) -> bool {
@@ -603,8 +604,8 @@ impl VaultEngine {
 
     /// ゼロ消去隔離状態から再初期化を実行し、`Zeroized` から `Locked` へ復帰する (`StepReset`)。
     ///
-    /// `EnvelopeFsm.v` の `steps_zeroized_to_unlocked_requires_reset` が保証するとおり、
-    /// `Zeroized` 状態から再度解錠するには必ず本メソッドによる再初期化を経由する必要がある。
+    /// `Zeroized` 状態から再度解錠するには、本メソッドによる再初期化を経由する必要がある。
+    /// 手書きのモデルでは、`EnvelopeFsm.v` の `steps_zeroized_to_unlocked_requires_reset` が同じ性質を示す。
     ///
     /// # Errors
     ///

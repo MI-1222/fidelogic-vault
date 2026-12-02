@@ -371,7 +371,7 @@ impl Argon2Params {
         Self::hash_into_buffer(&argon2, password, salt, out)
     }
 
-    /// 32バイト固定長の鍵を導出し、メモリゼロ消去が保証された [`SecretBytes<32>`] で返す。
+    /// 32バイト固定長の鍵を導出し、破棄時にゼロ消去される [`SecretBytes<32>`] で返す。
     ///
     /// 本メソッドは `output_len == 32` のパラメータ設定を要求する。
     ///
@@ -401,7 +401,7 @@ impl Argon2Params {
         Ok(key_bytes)
     }
 
-    /// 任意の出力長の鍵を導出し、メモリゼロ消去が保証された [`SecretVec`] で返す。
+    /// 任意の出力長の鍵を導出し、破棄時にゼロ消去される [`SecretVec`] で返す。
     #[cfg(feature = "alloc")]
     pub fn derive_key_vec(&self, password: &[u8], salt: &[u8]) -> Result<SecretVec, CryptoError> {
         self.derive_key_vec_with_secret(password, salt, &[])
@@ -410,7 +410,8 @@ impl Argon2Params {
     /// ペッパーを併用して任意の出力長の鍵を導出し、[`SecretVec`] で返す。
     ///
     /// バッファは最初から [`SecretVec::zeroed`] として確保するため、
-    /// 鍵導出途中でエラーやパニックが発生した場合でも RAII により確実にゼロ消去される。
+    /// 鍵導出がエラーを返した場合は、破棄の際にゼロ消去される。
+    /// `panic = "abort"` のビルドでは、パニック時に `Drop` が実行されず、消去されない。
     #[cfg(feature = "alloc")]
     pub fn derive_key_vec_with_secret(
         &self,

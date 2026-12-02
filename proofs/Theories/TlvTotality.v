@@ -1,4 +1,12 @@
 (** * TLVパーサーモデルの全域性(Totality)検証モジュール。 *)
+(** [SPEC]
+    Aeneas で抽出した部品を組み合わせた手書きの解析モデル tlv_deserialize が、
+    任意のバイト列に結果を返すことを扱う。
+    最上位定理 tlv_deserialize_totality は、
+    部品の解析とスライスの操作がモデル上で失敗しないという前提 (tlv_deserializer_non_failure_env) を条件とする。
+    この前提を満たす値は構成していない。
+    名前が _totality で終わる部品ごとの補題は、Ok か Fail_ のどちらかを返すという主張で、
+    失敗しないことは示さない。 *)
 
 From Stdlib Require Import Lia.
 From Stdlib Require Import List.
@@ -351,7 +359,7 @@ Qed.
 (** [MODEL]
     Vault 全体の純粋関数型デシリアライザーモデル。 *)
 (** Rust 側実装 (fidelogic_core::tlv::deserialize) の saturating_mul による境界検査と、
-    構造帰納によるループ解体に対応した仕様モデル。 *)
+    構造帰納によるループ解体に対応した手書きの仕様モデル。Rust の実装との一致は証明していない。 *)
 Definition tlv_deserialize (bytes : slice u8) :
   result (core_result_Result_t (tlv_Vault_t * slice u8) tlv_VaultError_t) :=
   hdr_res <- tlv_deserialize_header bytes;
@@ -474,7 +482,7 @@ Record tlv_deserializer_non_failure_env : Type := {
 (** [SPEC]
     定理: デシリアライザー環境の非失敗性のもとで、任意長バイト列に対し tlv_deserialize は、
     Aeneas エラーモナドレベルで失敗せず、必ず Ok res (成功または VaultError) を返す
-    (構造帰納法による停止性および合成パーサーの非失敗性最上位保証)。 *)
+    (構造帰納法による停止性と、前提の下での合成パーサーの非失敗性)。この前提は証明していない。 *)
 Theorem tlv_deserialize_totality :
   forall (env : tlv_deserializer_non_failure_env) (bytes : slice u8),
     exists (res : core_result_Result_t (tlv_Vault_t * slice u8) tlv_VaultError_t),

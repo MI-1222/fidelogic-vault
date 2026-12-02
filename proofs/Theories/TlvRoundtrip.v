@@ -1,6 +1,10 @@
 (** * TLVデシリアライザーの復元性および前方互換性検証モジュール。
     シリアライズ関数の実装モデルではなく、シリアライズ結果バイト列の振る舞い契約 (関係モデル) を前提とし、
-    デシリアライザーによる データ復元の正当性, 未知タグレコードに対する構造保存性 を形式検証する。 *)
+    デシリアライザーによる データ復元の正当性, 未知タグレコードに対する構造保存性 を形式検証する。
+    シリアライザーの出力がこの関係を満たすことを示すのは、
+    ヘッダー (tlv_serialize_header_is_serialized) だけである。
+    スロット、レコード、Vault 全体の Rust のシリアライザーは抽出していない。
+    本モジュールの直列化モデル (tlv_serialize_vault_bytes など) の出力が関係を満たすことも、示していない。 *)
 
 From Stdlib Require Import Lia.
 From Stdlib Require Import List.
@@ -1340,7 +1344,8 @@ Definition u8_of_Z (x : Z) : u8 :=
 
 (** [MODEL]
     スロット単体の純粋関数型直列化バイト列生成仕様。
-    Rust 実装 serialize_slot_entry_into に厳密に対応する純粋関数モデル。 *)
+    Rust 実装 serialize_slot_entry_into に対応する手書きの純粋関数モデル。
+    Rust の実装との一致は証明していない。 *)
 Definition tlv_serialize_slot_bytes (slot : tlv_KekSlotEntry_t) : list u8 :=
   let b2 := u8_of_Z (Z.shiftr (to_Z (tlv_KekSlotEntry_wrapped_dek_len slot)) 8) in
   let b3 := u8_of_Z (to_Z (tlv_KekSlotEntry_wrapped_dek_len slot)) in
@@ -1401,7 +1406,7 @@ Definition tlv_serialize_header_bytes (h : tlv_VaultHeader_t) : list u8 :=
 
 (** [MODEL]
     Vault 全体の純粋関数型直列化バイト列生成仕様。
-    Rust 実装 serialize に厳密に対応する純粋関数モデル。 *)
+    Rust 実装 serialize に対応する手書きの純粋関数モデル。Rust の実装との一致は証明していない。 *)
 Definition tlv_serialize_vault_bytes (v : tlv_Vault_t) : list u8 :=
   let slot_count := u8_of_Z (Z.of_nat (length v.(tlv_Vault_slots))) in
   let rec_count := length v.(tlv_Vault_records) in
@@ -1494,7 +1499,7 @@ Qed.
     最上位完全定理: 単一 KekSlotEntry に対するラウンドトリップ健全性定理。
     シリアライズ仕様関係を満たすバイト列 bytes に対し、tlv_deserialize_slot_entry を実行すると、
     元の KekSlotEntry slot と残余スライス rest が完全に復元される。
-    (シリアライズ仕様モデルとデシリアライズ関数の往復健全性を直接検証する)。 *)
+    シリアライズ仕様関係を前提とした、デシリアライザーの復元性である。 *)
 Theorem tlv_slot_roundtrip_sound :
   forall (slot : tlv_KekSlotEntry_t) (bytes rest : slice u8),
     tlv_is_serialized_slot slot bytes rest ->
@@ -1537,7 +1542,8 @@ Qed.
     最上位完全定理: Vault 構造全体に対する完全ラウンドトリップ健全性定理。
     シリアライズ仕様関係を満たすバイト列 bytes に対し、tlv_deserialize を実行すると、
     元の Vault 構造体 v と空の残余スライスが完全に復元される。
-    (Vault 全体のシリアライズ仕様モデルとデシリアライズ関数の往復健全性を直接検証する)。 *)
+    シリアライズ仕様関係を前提とした、デシリアライザーの復元性である。
+    この関係を満たすバイト列の存在は示していない (示すのはヘッダーの関係だけ)。 *)
 Theorem tlv_vault_roundtrip_sound :
   forall (v : tlv_Vault_t) (bytes : slice u8),
     tlv_is_serialized_vault v bytes ->

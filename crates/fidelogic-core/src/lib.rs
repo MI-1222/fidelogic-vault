@@ -13,7 +13,7 @@
 //!   PRECIS フレームワーク (ユーザー名・パスワード正準化) および Curve25519 スカラー乗算のみを含み、
 //!   メモリ・ストレージ制約の極めて厳しい実行環境に最適化される。
 //! - **profile-vault**: 完全な暗号化ストレージ (Vault) 運用および多重暗号スイートを提供するプロファイル。
-//!   ゼロコピー TLV パース、Argon2id / HKDF 鍵導出、XChaCha20-Poly1305 / AES-256-GCM-SIV AEAD、
+//!   TLV パース、Argon2id / HKDF 鍵導出、XChaCha20-Poly1305 / AES-256-GCM-SIV AEAD、
 //!   ならびに多重スロット (パスワード、WebAuthn PRF、リカバリーコード) によるエンベロープ復号を統括する。
 //!
 //! ## Security

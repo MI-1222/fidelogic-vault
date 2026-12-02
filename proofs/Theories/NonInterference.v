@@ -4,7 +4,10 @@
     情報流制御 (Information Flow Control: IFC) に基づく2レベルセキュリティ格子 (Low / High)、
     高位機密 (平文データ・マスター鍵・存在フラグ) と低位観測値 (エラー型・メッセージ長・公開ヘッダー) の型付け、
     低位観測射影関数、および低位等価関係 (Low-Equivalence: ≈_L) を形式定義し、
-    その代数的健全性 (同値関係・束構造・決定可能性) を純粋直観主義論理の枠組みで証明する。 *)
+    その代数的健全性 (同値関係・束構造・決定可能性) を純粋直観主義論理の枠組みで証明する。
+    定理の対象は本モジュールの手書きのモデルで、Rust の実装との一致は定理では示さない。
+    モデルのバケットパディング (pad_to_bucket) は Rust の実装に無く、長さの隠蔽は保証しない。
+    実行時間などの副次的な経路は、モデルの対象外である。 *)
 
 From Stdlib Require Import Bool.
 From Stdlib Require Import List.
@@ -711,7 +714,7 @@ Qed.
 
 (** [MODEL]
     固定長パディング (Bucket Padding) の計算モデル。
-    メッセージ長を bucket_size の倍数境界に切り上げる。 *)
+    メッセージ長を bucket_size の倍数境界に切り上げる。Rust の実装に対応する処理は無い。 *)
 Definition pad_to_bucket (bucket_size : nat) (len : nat) : nat :=
   match bucket_size with
   | O => len
@@ -996,9 +999,9 @@ Definition default_dummy_len : nat := 32%nat.
 (** [MODEL]
     防護的評価におけるシステム既定のバケットパディングサイズ (バイト数)。
     低位観測者 (攻撃者) が公開入力 pub_req_length に 0 などを指定して
-    pad_to_bucket 0 len = len とすることでバケットパディングを無効化し、
-    平文長や実鍵長を直接観測・漏洩させる情報漏洩攻撃を防止するため、
-    バケットサイズは外部公開入力に委ねず、システム既定の安全定数 (32バイト) を強制する。 *)
+    pad_to_bucket 0 len = len とすることでバケットパディングを無効化できないように、
+    バケットサイズは外部公開入力に委ねず、モデルの既定の定数 (32バイト) とする。
+    観測される長さは 32 の倍数への切り上げ値で、元の長さが 32 の倍数の場合は変わらない。 *)
 Definition default_bucket_size : nat := 32%nat.
 Arguments default_bucket_size : simpl never.
 
@@ -1041,7 +1044,9 @@ Qed.
     実際の鍵長 (length k) を採用し、ユーザーが存在しない場合やマスター鍵が未登録の場合は、
     固定ダミー長 (dummy_len) を採用する。
     防護的マスキングにより低位エラーを発生させず (None)、
-    システム既定バケットサイズに強制パディングしたレスポンスを出力することでユーザー列挙オラクルを排除する。 *)
+    システム既定バケットサイズに強制パディングしたレスポンスを出力する。
+    公開の入力と状態が同じで、パディング後の長さが一致する入力どうしでは、
+    ユーザーの有無がモデルの観測値に現れない。 *)
 Definition eval_auth_lookup (inp : VaultSecurityInput) (dummy_len : nat) : LowObservation :=
   match input_fsm inp with
   | Zeroized =>
