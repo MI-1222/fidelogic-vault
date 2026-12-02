@@ -56,7 +56,7 @@ CI は [check_reproducible_build.sh](../scripts/ci/check_reproducible_build.sh) 
 
 パッケージについては、`npm test` が同じ環境で 2 回組み立てた `dist/` の一致を確かめる。tarball の一致は CI では確かめていない。
 
-通常の CI は `Dockerfile.dist` のコンテナではビルドしない。逆アセンブル検査の対象は検査用のビルドで、配布するビルドとは別のバイナリである ([保証の範囲](assurance-scope.md))。
+通常の CI は `Dockerfile.dist` のコンテナではビルドしない。逆アセンブル検査は、検査用の関数を加えたビルドと、配布するビルドの両方に掛ける。2 つは別のバイナリである ([保証の範囲](assurance-scope.md))。
 
 ## GitHub Release での配布
 
