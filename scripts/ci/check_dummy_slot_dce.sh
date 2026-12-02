@@ -199,6 +199,7 @@ aead_tag = ("AEAD のダミーのタグ", bytes([0xC3]) * 16)
 unlock_markers = {
     "fidelogic_wasm_vault_unlock_password": [slot0_password, aead_tag],
     "fidelogic_wasm_vault_unlock_recovery_code": [hkdf_salt, hkdf_ikm, aead_tag],
+    "fidelogic_wasm_vault_unlock_prf": [hkdf_salt, hkdf_ikm, aead_tag],
     "fidelogic_wasm_vault_reauth_password": [slot0_password, aead_tag],
     "fidelogic_wasm_vault_reauth_recovery_code": [hkdf_salt, hkdf_ikm, aead_tag],
 }
@@ -361,6 +362,7 @@ aead_tag = ("AEAD のダミーのタグ", bytes([0xC3]) * 16)
 unlock_markers = {
     "fidelogic_wasm_vault_unlock_password": [slot0_password, aead_tag],
     "fidelogic_wasm_vault_unlock_recovery_code": [hkdf_salt, hkdf_ikm, aead_tag],
+    "fidelogic_wasm_vault_unlock_prf": [hkdf_salt, hkdf_ikm, aead_tag],
     "fidelogic_wasm_vault_reauth_password": [slot0_password, aead_tag],
     "fidelogic_wasm_vault_reauth_recovery_code": [hkdf_salt, hkdf_ikm, aead_tag],
 }
@@ -420,11 +422,12 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` | Argon2id, HKDF-SHA256, XChaCha20-Poly1305 | Preserved | **PASS** |"
     echo "| \`profile-vault\` | \`vault_unlock_password\` | Dummy constants (Slot 0 password, AEAD tag) referenced | - | **PASS** |"
     echo "| \`profile-vault\` | \`vault_unlock_recovery_code\` | Dummy constants (HKDF, AEAD tag) referenced | - | **PASS** |"
+    echo "| \`profile-vault\` | \`vault_unlock_prf\` | Dummy constants (HKDF, AEAD tag) referenced | - | **PASS** |"
     echo "| \`profile-vault\` | \`vault_reauth_password\` | Dummy constants (Slot 0 password, AEAD tag) referenced | - | **PASS** |"
     echo "| \`profile-vault\` | \`vault_reauth_recovery_code\` | Dummy constants (HKDF, AEAD tag) referenced | - | **PASS** |"
-    echo "| \`profile-vault\` (production) | \`vault_unlock_password\`, \`vault_unlock_recovery_code\`, \`vault_reauth_password\`, \`vault_reauth_recovery_code\` | HKDF-SHA256, Argon2id, XChaCha20 / Poly1305 constants reachable; dummy constants referenced | Reachable | **PASS** |"
+    echo "| \`profile-vault\` (production) | \`vault_unlock_password\`, \`vault_unlock_recovery_code\`, \`vault_unlock_prf\`, \`vault_reauth_password\`, \`vault_reauth_recovery_code\` | HKDF-SHA256, Argon2id, XChaCha20 / Poly1305 constants reachable; dummy constants referenced | Reachable | **PASS** |"
     echo ""
-    echo "WebAssembly逆アセンブル解析により、本番ビルド (\`profile-vault\`) の解錠の 2 エクスポートから暗号の演算とダミー演算の定数への到達を確認しました。以下は検査用ビルドの確認です。ダミー暗号演算パイプライン (Argon2id, HKDF-SHA256, AEAD復号) および鍵メモリ消去処理がコンパイラ最適化 (DCE) で除去されず残存していることを確認しました。検査は定数の参照と関数への到達の確認で、所要時間は確かめません。"
+    echo "WebAssembly逆アセンブル解析により、本番ビルド (\`profile-vault\`) の解錠・再認証のエクスポートから暗号の演算とダミー演算の定数への到達を確認しました。以下は検査用ビルドの確認です。ダミー暗号演算パイプライン (Argon2id, HKDF-SHA256, AEAD復号) および鍵メモリ消去処理がコンパイラ最適化 (DCE) で除去されず残存していることを確認しました。検査は定数の参照と関数への到達の確認で、所要時間は確かめません。"
   } >> "${GITHUB_STEP_SUMMARY}"
 fi
 

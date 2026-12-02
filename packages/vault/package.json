@@ -18,6 +18,10 @@
       "types": "./dist/node.d.ts",
       "default": "./dist/node.js"
     },
+    "./webauthn": {
+      "types": "./dist/webauthn.d.ts",
+      "default": "./dist/webauthn.js"
+    },
     "./worker.js": "./dist/worker.js",
     "./vault.wasm": "./dist/vault.wasm",
     "./integrity.json": "./dist/integrity.json",

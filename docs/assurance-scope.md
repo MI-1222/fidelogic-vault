@@ -55,6 +55,7 @@ TLV のモジュール (`TlvSoundness`、`TlvTotality`、`TlvRoundtrip`) は、`
 
 - `EnvelopeFsm.v` は、状態遷移の手書きのモデルである。`locked_no_auth_dek_confidentiality` は、施錠状態から有効な認証イベントを経ない遷移では DEK が観測できないことを示す。`slot_multiplexing_soundness` は、有効なスロットが 1 つあれば解錠状態へ到達できることを示す
 - モデルは、メモリの内容と C ABI を扱わない。`envelope.rs` との対応は、単体テストで確かめる
+- バックアップ不変条件 (「PRF スロットが設定されているならば、健全な Slot 0 か Slot 2 が少なくとも 1 つある」) は、`EnvelopeFsm.v` の `backup_ok` で定義する。`slots_reachable_backup_ok` は、作成した構成から構成の変更を何回行っても、この条件が保たれることを示す。`prf_only_rejected`、`argon2id_removal_rejected`、`recovery_removal_rejected` は、PRF スロットだけの構成と最後のバックアップの削除が、状態によらず拒否されることを示す。`backup_ok_prf_loss_unlockable` は、条件を満たし、いずれかのスロットが健全な構成で、PRF スロットが未設定や破損になっても、モデルの制御状態が `Locked` から `Unlocked` へ到達できることを示す。Rust の `VaultEngine::set_slots` と `set_slot_status` は、条件を満たさない構成を拒否し、`seal_vault` は、満たさないスロットの一覧の保存を拒否する。モデルが扱うのは構成の変更だけで、保存の入口の検査と、TLV のスロットの一覧から構成を作る検査は扱わない。読み込みと解錠は条件を検査せず、`VaultEngine::new` と `from_slot_entries` も任意の構成を受け取る。そのため、Slot 1 だけの既存のファイルを読み込んだ構成や、`VaultEngine::new` に直接渡した構成は、定理の対象外である。対応は、`envelope.rs` の単体テストと `tests/slot_layout.rs` で確かめる
 
 ### ハンドル表
 
@@ -133,11 +134,12 @@ CI は、固定した版のツール (`rust-toolchain.toml`、`scripts/ci/instal
 | `vault_decrypt` | 含まない | バリアに到達し、バリアを直接呼ぶ照合の処理の分岐が、下の形に収まる |
 | `vault_unlock_password` | 含む | 同上 |
 | `vault_unlock_recovery_code` | 含む | 同上 |
+| `vault_unlock_prf` | 含む | 同上 |
 | `vault_reauth_password`、`vault_reauth_recovery_code` | 含む | 同上。加えて、再認証だけが到達する関数に、バリアを直接呼び、分岐を持たない関数 (DEK の比較) がある |
 
 `profile-lite` の検査用ビルドでは、上の 2 つを調べる。
 
-本番ビルドでは、`vault_unlock_password`、`vault_unlock_recovery_code`、`vault_reauth_password`、`vault_reauth_recovery_code` の照合の処理を同じ形で調べる。加えて、AEAD の復号 (Poly1305 の定数を持つ関数を直接呼ぶ関数) が、バリアを通すスライスの比較を直接呼ぶことを確かめる。`vault_decrypt` が本番に無いため、タグの照合の位置は、この呼び出しの関係で特定する。浮動小数点の確認は、本番の全エクスポートに掛ける。`profile-lite` の本番は、`status`、`header_parse`、`abi_version` の全エクスポートを調べる。インポート `env.fidelogic_host_random` は本体が無いが、`check_wasm_exports.sh` の許可リストにあるため、呼び出し先として許す。
+本番ビルドでは、`vault_unlock_password`、`vault_unlock_recovery_code`、`vault_unlock_prf`、`vault_reauth_password`、`vault_reauth_recovery_code` の照合の処理を同じ形で調べる。加えて、AEAD の復号 (Poly1305 の定数を持つ関数を直接呼ぶ関数) が、バリアを通すスライスの比較を直接呼ぶことを確かめる。`vault_decrypt` が本番に無いため、タグの照合の位置は、この呼び出しの関係で特定する。浮動小数点の確認は、本番の全エクスポートに掛ける。`profile-lite` の本番は、`status`、`header_parse`、`abi_version` の全エクスポートを調べる。インポート `env.fidelogic_host_random` は本体が無いが、`check_wasm_exports.sh` の許可リストにあるため、呼び出し先として許す。
 
 照合の処理は、分岐の命令の数と形で判定する。
 
@@ -145,7 +147,7 @@ CI は、固定した版のツール (`rust-toolchain.toml`、`scripts/ci/instal
 - ループの中にバリアの呼び出しが無い場合は、関数全体の分岐が `br_if` 1 つ以下であること
 - 許した 1 つの分岐が、反復の継続のためか、秘密に依存する早期の終了かは区別しない
 
-検査用ビルドの 5 つの起点はどれも、呼び出し先を含む全体に、浮動小数点の命令と型 (`f32`、`f64`) が無いことも確かめる。間接呼び出しのように呼び出し先をたどれない命令がある場合は、検査を失敗にする。
+検査用ビルドの 6 つの起点 (`vault_decrypt`、`vault_unlock_password`、`vault_unlock_recovery_code`、`vault_unlock_prf`、`vault_reauth_password`、`vault_reauth_recovery_code`) はどれも、呼び出し先を含む全体に、浮動小数点の命令と型 (`f32`、`f64`) が無いことも確かめる。間接呼び出しのように呼び出し先をたどれない命令がある場合は、検査を失敗にする。
 
 確かめないこと
 
@@ -158,16 +160,17 @@ CI は、固定した版のツール (`rust-toolchain.toml`、`scripts/ci/instal
 
 次の確認は、検査用ビルドと、本番ビルドの `profile-vault` の両方で行う。
 
-- 本番のエクスポートのうち、`dealloc`、`vault_create`、`vault_unlock_password`、`vault_unlock_recovery_code`、`vault_reauth_password`、`vault_reauth_recovery_code`、`vault_change_password`、`vault_upsert_entry` は、消去する長さを指定した消去の呼び出しが本体にあることを確かめる。対象は、解放する領域と、ホストから受け取った入力である。リカバリーコードの解錠と再認証では、読み取りに失敗した場合のコードの消去も含む
+- 本番のエクスポートのうち、`dealloc`、`vault_create`、`vault_unlock_password`、`vault_unlock_recovery_code`、`vault_unlock_prf`、`vault_reauth_password`、`vault_reauth_recovery_code`、`vault_change_password`、`vault_add_prf_slot`、`vault_upsert_entry` は、消去する長さを指定した消去の呼び出しが本体にあることを確かめる。対象は、解放する領域と、ホストから受け取った入力である。リカバリーコードの解錠と再認証では、読み取りに失敗した場合のコードの消去も含む
 - `vault_lock`、`vault_destroy`、`vault_seal` は、消去の関数に到達することを確かめる。複数ある消去の一部が欠けても、検出しない
 - 次の消去は個別に確かめない: 鍵導出の作業メモリ、解錠に成功した場合の読み取ったリカバリーコード、復号した平文の破棄、一覧、秘密の取得、削除のエクスポートが扱う秘密。このうち、下の「線形メモリの走査」の操作の列が通るものは、走査の時点に残っていないことを確かめる (作業メモリは、KEK を再計算できる末尾のブロックだけ)
 - 依存クレートの内部やコンパイラが作る複製 (線形メモリの中のスタックにあるものを含む) は、静的検査の対象外である。Wasm エンジンがレジスタやエンジンのスタックに置く値は、どの検査でも確かめない
 
 ### ダミー演算
 
-- 解錠と再認証の 4 つのエクスポートから、その資格情報で実行するダミー演算の定数を参照する命令に到達することを確かめる。検査用ビルドと本番ビルドの両方で行う。同じダミー演算の呼び出しの一部だけが欠けても、検出しない
+- 解錠と再認証の 5 つのエクスポート (PRF の解錠を含む) から、その資格情報で実行するダミー演算の定数を参照する命令に到達することを確かめる。検査用ビルドと本番ビルドの両方で行う。同じダミー演算の呼び出しの一部だけが欠けても、検出しない
 - 検査用ビルドでは、検査用の関数から、Argon2id、HKDF-SHA256、AEAD、ゼロ消去の処理に到達することを確かめる
-- 本番ビルドでは、解錠の 2 つのエクスポートから、HKDF-SHA256 (SHA-256 の定数)、Argon2id (Blake2b の初期値)、XChaCha20 (定数の参照)、Poly1305 (定数)、消去の関数に到達することを確かめる。本物の解錠も同じ演算を使うため、これらの到達だけでは、ダミー演算の残存を区別できない。区別するのは、上の定数の参照である
+- 本番ビルドでは、解錠と再認証のエクスポートから、HKDF-SHA256 (SHA-256 の定数)、Argon2id (Blake2b の初期値)、XChaCha20 (定数の参照)、Poly1305 (定数)、消去の関数に到達することを確かめる。本物の解錠も同じ演算を使うため、これらの到達だけでは、ダミー演算の残存を区別できない。区別するのは、上の定数の参照である
+- PRF の解錠のダミー演算は、リカバリーコードの解錠と同じ HKDF 用の関数と定数を使う。そのため、PRF の解錠だけが実行する Slot 1 のダミー演算の呼び出しが欠けても、この検査は検出しない。呼び出しごとの実行は、コアの `SlotEvalTrace` のテストが確かめる
 - 解錠の所要時間が一定であることは、保証しない。形式が誤った入力は、鍵導出をせずに失敗する
 - Slot 0 が無い、重複している、またはパラメータを読めない Vault では、パスワードの解錠のダミー演算が、実行環境の既定の鍵導出パラメータを使う。Wasm の既定値は 47,104 KiB (46 MiB) / t=1 / p=1 である。元の Slot 0 のパラメータが既定値と違う場合 (たとえば、ネイティブの CLI の既定値 65,536 KiB / t=3 / p=4) は、所要時間が変わる
 - どのスロットがあるかはファイルに平文で書かれていて、ファイルを読める者と書き換えられる者には分かる。そのため、上の所要時間の差はなくさない

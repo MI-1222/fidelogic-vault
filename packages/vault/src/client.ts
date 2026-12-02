@@ -80,7 +80,7 @@ export type LockReason = "expired" | "hidden" | "pagehide";
 export interface OpenVaultOptions {
   /** 無操作で施錠するまでの時間。1 以上 `Number.MAX_SAFE_INTEGER` 以下の整数。既定は 300,000 (5 分)。 */
   readonly idleLimitMs?: number;
-  /** 再認証から特権操作 (パスワードの変更) を許可する時間。範囲は同じで、既定は 60,000。 */
+  /** 再認証から特権操作 (パスワードの変更と Slot 1 の追加・削除) を許可する時間。範囲は同じで、既定は 60,000。 */
   readonly reauthWindowMs?: number;
   /** 再認証の連続失敗がこの回数に達すると施錠する。1 以上 4,294,967,295 以下の整数。既定は 5。 */
   readonly maxReauthFailures?: number;
@@ -102,6 +102,8 @@ interface SessionSettings {
   readonly onLocked: ((reason: LockReason) => void) | undefined;
 }
 
+/** Slot 1 の salt の長さ (バイト)。 */
+const PRF_SALT_LEN = 32;
 const DEFAULT_IDLE_LIMIT_MS = 300_000;
 const DEFAULT_REAUTH_WINDOW_MS = 60_000;
 const DEFAULT_MAX_REAUTH_FAILURES = 5;
@@ -173,6 +175,18 @@ function readSettings(options: unknown): SessionSettings {
     lockOnHidden: readFlag(given.lockOnHidden),
     onLocked,
   };
+}
+
+/**
+ * Slot 1 (WebAuthn PRF) に使う salt を、乱数で作る。32 バイトで、秘密ではない。
+ *
+ * 登録時の `prf.eval.first` と {@link VaultSession.addPrfSlot} に、同じ値を渡す。
+ * 保存した Vault から取り出す場合は {@link VaultSession.prfSalt} を使う。
+ *
+ * @throws {TypeError} 実行環境に `crypto.getRandomValues` が無い場合。
+ */
+export function generatePrfSalt(): Uint8Array<ArrayBuffer> {
+  return globalThis.crypto.getRandomValues(new Uint8Array(PRF_SALT_LEN));
 }
 
 /** 作成した Vault。 */
@@ -383,7 +397,8 @@ let createSession: (
  * 解錠した後は、無操作の期限とページの出来事を見張る ({@link OpenVaultOptions})。
  * 期限か再認証の連続失敗で施錠すると、Worker を停止する。以後の操作は `closed` で失敗し、
  * {@link OpenVaultOptions.onLocked} が呼ばれる。続けて使う場合は、Vault を開き直す。
- * マスターパスワードの変更は、{@link VaultSession.reauthWithPassword} などで再認証した後の、一定の時間だけ許可する。
+ * マスターパスワードの変更と、Slot 1 (WebAuthn PRF) の追加・削除は、
+ * {@link VaultSession.reauthWithPassword} などで再認証した後の、一定の時間だけ許可する。
  */
 export class VaultSession {
   declare readonly [Symbol.asyncDispose]: () => Promise<void>;
@@ -479,6 +494,43 @@ export class VaultSession {
   }
 
   /**
+   * WebAuthn PRF の出力で解錠する。出力は、{@link VaultSession.prfSalt} の salt を `eval.first` に渡して得た値である。
+   *
+   * 出力は正準化せずに使う。32 バイト未満の出力と、別のパスキーの出力は、認証の失敗として区別しない。
+   * 認証器と OS、ブラウザの内部にある出力の複製は、この SDK では消せない。
+   *
+   * @param prfOutput PRF の出力。結果によらず、呼び出しの中でゼロで上書きする。
+   * @throws {TypeError} `prfOutput` が `Uint8Array` でない場合。
+   * @throws {VaultError} `authenticationFailed`: 認証の失敗 (出力の長さの不正と、Slot 1 の不在や破損を含む)。
+   *   `invalidState`: 施錠状態でない。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async unlockWithPrf(prfOutput: Uint8Array): Promise<void> {
+    assertBytes(prfOutput);
+    assertSuccess(await this.#worker.unlockPrf(prfOutput));
+    this.#watch();
+  }
+
+  /**
+   * 施錠中のセッションの、Slot 1 の salt を取得する。WebAuthn の `prf.eval.first` に渡して、PRF の出力を得る。
+   *
+   * salt は Vault のファイルに平文で入っており、秘密ではない。
+   *
+   * @returns salt (32 バイト)。
+   * @throws {VaultError} `invalidState`: 施錠状態でないか、Slot 1 が無いか使えない。
+   *   `internalError`: salt の長さが取り決めと合わない。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async prfSalt(): Promise<Uint8Array<ArrayBuffer>> {
+    const { status, salt } = await this.#worker.prfSalt();
+    assertSuccess(status);
+    if (salt?.length !== PRF_SALT_LEN) {
+      throw internalError();
+    }
+    return salt;
+  }
+
+  /**
    * 解錠したセッションを、マスターパスワードで再認証する。成功すると、再認証の有効期間が始まる。
    *
    * 連続して失敗した回数が上限 ({@link OpenVaultOptions.maxReauthFailures}) に達すると、セッションを施錠する。
@@ -522,6 +574,47 @@ export class VaultSession {
   async changePassword(newPassword: Uint8Array): Promise<void> {
     assertBytes(newPassword);
     assertSuccess(await this.#worker.changePassword(newPassword));
+  }
+
+  /**
+   * Slot 1 (WebAuthn PRF) を追加する。既にある場合は置き換える。直前の再認証から {@link OpenVaultOptions.reauthWindowMs} の間だけ実行できる。
+   *
+   * DEK は変えず、Slot 1 だけを作り直す。Slot 0 と Slot 2 は変わらない。
+   * 変更はセッションの中にだけ反映するため、{@link VaultSession.seal} で取り出して保管する。
+   * `salt` は {@link generatePrfSalt} で作り、登録時の `prf.eval.first` に渡した値と同じものにする。
+   * 登録の直後に、保管した Vault を {@link VaultSession.unlockWithPrf} で解錠できることを確かめるとよい。
+   *
+   * @param prfOutput 登録時の PRF の出力 (32 バイト以上)。結果によらず、呼び出しの中でゼロで上書きする。
+   * @param salt PRF の評価に使った salt (32 バイト)。複製して渡し、配列は変更しない。
+   * @throws {TypeError} `prfOutput` か `salt` が `Uint8Array` でない場合。要求は送らない。
+   * @throws {VaultError} `invalidState`: 再認証が無いか、有効期間の外、解錠していない。要求の中身は処理しない。
+   *   `invalidParameter`: 出力か salt の長さの不正。他に `executionFailed`, `systemError`。失敗した場合は、Vault も再認証も変わらない。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async addPrfSlot(prfOutput: Uint8Array, salt: Uint8Array): Promise<void> {
+    assertBytes(prfOutput);
+    try {
+      assertBytes(salt);
+    } catch (error) {
+      prfOutput.fill(0);
+      throw error;
+    }
+    assertSuccess(await this.#worker.addPrfSlot(prfOutput, salt));
+  }
+
+  /**
+   * Slot 1 (WebAuthn PRF) を取り除く。直前の再認証から {@link OpenVaultOptions.reauthWindowMs} の間だけ実行できる。
+   *
+   * Slot 1 が無い場合は、Vault を変えずに成功する。
+   * 変更はセッションの中にだけ反映するため、{@link VaultSession.seal} で取り出して保管する。
+   *
+   * @throws {VaultError} `invalidState`: 再認証が無いか、有効期間の外、解錠していない。
+   *   取り除くと、健全な Slot 0 と Slot 2 がどちらも残らない場合も同じである。他に `executionFailed`, `systemError`。
+   *   失敗した場合は、Vault も再認証も変わらない。
+   * @throws {SessionWorkerError} `closed`, `crashed`, `allocationFailed`。
+   */
+  async removePrfSlot(): Promise<void> {
+    assertSuccess(await this.#worker.removePrfSlot());
   }
 
   /**

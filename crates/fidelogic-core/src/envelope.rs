@@ -12,6 +12,8 @@
 //! - [`VaultEngine`] ⇄ `EnvelopeFsm.VaultMachineState` + `step` / `machine_step`
 //! - [`VaultEngine::is_safe_state`] ⇄ `EnvelopeFsm.SafeState` / `safe_stateb`
 //! - [`VaultEngine::observe_dek`] ⇄ `EnvelopeFsm.observe_dek`
+//! - [`KekSlots::satisfies_backup_invariant`] ⇄ `EnvelopeFsm.backup_okb` / `backup_ok`
+//! - [`VaultEngine::set_slots`] / [`VaultEngine::set_slot_status`] ⇄ `EnvelopeFsm.set_slots_model` / `set_slot_status_model` (`guarded_update`)
 
 use core::mem::ManuallyDrop;
 
@@ -270,6 +272,24 @@ impl KekSlots {
         self.argon2id.is_valid() || self.prf.is_valid() || self.recovery.is_valid()
     }
 
+    /// バックアップ不変条件を満たすかを判定する。
+    ///
+    /// Slot 1 (WebAuthn PRF) が設定されている ([`SlotStatus::Unset`] ではない) 構成では、
+    /// Slot 0 (マスターパスワード) と Slot 2 (リカバリーコード) の少なくとも 1 つが健全でなければならない。
+    /// Slot 1 を失っても、別の経路で解錠できるようにするための条件である。
+    /// Slot 1 が未設定の構成には、制約を課さない。
+    ///
+    /// 破損している ([`SlotStatus::Invalid`]) Slot 0 と Slot 2 は、バックアップに数えない。
+    /// `EnvelopeFsm.v` の `backup_okb` に対応する。
+    /// 読み込みと解錠はこの条件を検査しない。構成を変える操作 ([`VaultEngine::set_slots`] など) だけが拒否に使う。
+    #[inline]
+    #[must_use]
+    pub const fn satisfies_backup_invariant(self) -> bool {
+        matches!(self.prf, SlotStatus::Unset)
+            || self.argon2id.is_valid()
+            || self.recovery.is_valid()
+    }
+
     /// 指定された [`SlotKind`] の健全性状態を更新する。
     #[inline]
     pub fn set_status(&mut self, kind: SlotKind, status: SlotStatus) {
@@ -395,11 +415,16 @@ impl VaultEngine {
     ///
     /// # Errors
     ///
-    /// 現在の状態が [`VaultState::Unlocking`] である場合は、
-    /// 解錠遷移中の不変条件保護のため [`VaultError::InvalidState`] を返す。
+    /// - 現在の状態が [`VaultState::Unlocking`] である場合は、
+    ///   解錠遷移中の不変条件保護のため [`VaultError::InvalidState`] を返す。
+    /// - 新しい構成が [`KekSlots::satisfies_backup_invariant`] を満たさない場合は、
+    ///   [`VaultError::InvalidState`] を返す。たとえば、Slot 1 だけの構成と、
+    ///   Slot 1 が残る状態での最後の Slot 0 / Slot 2 の削除である。
+    ///
+    /// どちらの場合も、構成は変えない。
     #[inline]
     pub fn set_slots(&mut self, slots: KekSlots) -> Result<(), VaultError> {
-        if self.state == VaultState::Unlocking {
+        if self.state == VaultState::Unlocking || !slots.satisfies_backup_invariant() {
             return Err(VaultError::InvalidState);
         }
         self.slots = slots;
@@ -410,18 +435,24 @@ impl VaultEngine {
     ///
     /// # Errors
     ///
-    /// 現在の状態が [`VaultState::Unlocking`] である場合は、
-    /// 解錠遷移中の不変条件保護のため [`VaultError::InvalidState`] を返す。
+    /// - 現在の状態が [`VaultState::Unlocking`] である場合は、
+    ///   解錠遷移中の不変条件保護のため [`VaultError::InvalidState`] を返す。
+    /// - 更新後の構成が [`KekSlots::satisfies_backup_invariant`] を満たさない場合は、
+    ///   [`VaultError::InvalidState`] を返す。最後のバックアップを破損と記録する更新も含む。
+    ///
+    /// どちらの場合も、構成は変えない。
     #[inline]
     pub fn set_slot_status(
         &mut self,
         kind: SlotKind,
         status: SlotStatus,
     ) -> Result<(), VaultError> {
-        if self.state == VaultState::Unlocking {
+        let mut updated = self.slots;
+        updated.set_status(kind, status);
+        if self.state == VaultState::Unlocking || !updated.satisfies_backup_invariant() {
             return Err(VaultError::InvalidState);
         }
-        self.slots.set_status(kind, status);
+        self.slots = updated;
         Ok(())
     }
 
@@ -884,7 +915,7 @@ mod tests {
         let mut engine = VaultEngine::new(all_valid_slots());
 
         // Locked状態: スロット更新および個別ステータス変更が可能。
-        let new_slots = KekSlots::new(SlotStatus::Invalid, SlotStatus::Valid, SlotStatus::Unset);
+        let new_slots = KekSlots::new(SlotStatus::Invalid, SlotStatus::Valid, SlotStatus::Valid);
         assert_eq!(engine.set_slots(new_slots), Ok(()));
         assert_eq!(*engine.slots(), new_slots);
         assert_eq!(
@@ -939,6 +970,256 @@ mod tests {
             "Zeroized状態でのset_slots更新に成功。"
         );
         assert_eq!(*engine.slots(), all_valid_slots());
+    }
+
+    /// 指定した構成の、状態ごとのエンジンを作る。
+    ///
+    /// すべて健全な構成で状態まで進めてから、構成を差し替える。`slots` は不変条件を満たす必要がある。
+    fn engine_in_state(slots: KekSlots, state: VaultState) -> VaultEngine {
+        let mut engine = VaultEngine::new(all_valid_slots());
+        if state != VaultState::Locked {
+            assert_eq!(engine.start_unlock(SlotKind::Argon2id), Ok(()));
+            assert_eq!(
+                engine.complete_unlock(SlotKind::Argon2id, &mut sample_dek(0x31)),
+                Ok(())
+            );
+        }
+        if state == VaultState::Zeroized {
+            assert_eq!(engine.zeroize_key(), Ok(()));
+        }
+        assert_eq!(engine.set_slots(slots), Ok(()));
+        assert_eq!(engine.state(), state);
+        engine
+    }
+
+    const STATUS_CELLS: [SlotStatus; 3] =
+        [SlotStatus::Valid, SlotStatus::Invalid, SlotStatus::Unset];
+
+    /// 27 通りの構成のうち、バックアップ不変条件を満たさないのは、
+    /// Slot 1 が設定済みで、Slot 0 と Slot 2 がどちらも健全ではない 8 通りだけである。
+    #[test]
+    fn test_backup_invariant_table_over_all_configurations() {
+        let violating: [(SlotStatus, SlotStatus, SlotStatus); 8] = {
+            use SlotStatus::{Invalid, Unset, Valid};
+            [
+                (Invalid, Valid, Invalid),
+                (Invalid, Valid, Unset),
+                (Unset, Valid, Invalid),
+                (Unset, Valid, Unset),
+                (Invalid, Invalid, Invalid),
+                (Invalid, Invalid, Unset),
+                (Unset, Invalid, Invalid),
+                (Unset, Invalid, Unset),
+            ]
+        };
+        let mut checked = 0;
+        for argon2id in STATUS_CELLS {
+            for prf in STATUS_CELLS {
+                for recovery in STATUS_CELLS {
+                    let slots = KekSlots::new(argon2id, prf, recovery);
+                    let expected = !violating.contains(&(argon2id, prf, recovery));
+                    assert_eq!(
+                        slots.satisfies_backup_invariant(),
+                        expected,
+                        "構成 ({argon2id:?}, {prf:?}, {recovery:?}) の不変条件の判定に失敗。"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 27, "構成の網羅に失敗。");
+    }
+
+    /// `set_slots` の許可と拒否の表。どの状態でも同じ結果になり、拒否した場合は構成を変えない。
+    #[test]
+    fn test_set_slots_enforces_backup_invariant_in_every_state() {
+        use SlotStatus::{Invalid, Unset, Valid};
+        // 組の並びは、変更前、変更後、許可するか、内容の順である。
+        let cells = [
+            (
+                KekSlots::new(Valid, Valid, Valid),
+                KekSlots::new(Valid, Unset, Valid),
+                true,
+                "Slot 1 の削除",
+            ),
+            (
+                KekSlots::new(Valid, Valid, Valid),
+                KekSlots::new(Unset, Valid, Valid),
+                true,
+                "Slot 0 の削除 (Slot 2 が残る)",
+            ),
+            (
+                KekSlots::new(Valid, Valid, Valid),
+                KekSlots::new(Valid, Valid, Unset),
+                true,
+                "Slot 2 の削除 (Slot 0 が残る)",
+            ),
+            (
+                KekSlots::new(Valid, Valid, Unset),
+                KekSlots::new(Unset, Valid, Unset),
+                false,
+                "Slot 1 が残る状態での最後の Slot 0 の削除",
+            ),
+            (
+                KekSlots::new(Unset, Valid, Valid),
+                KekSlots::new(Unset, Valid, Unset),
+                false,
+                "Slot 1 が残る状態での最後の Slot 2 の削除",
+            ),
+            (
+                KekSlots::new(Valid, Valid, Valid),
+                KekSlots::new(Unset, Valid, Unset),
+                false,
+                "Slot 0 と Slot 2 の同時の削除",
+            ),
+            (
+                KekSlots::unset_all(),
+                KekSlots::new(Unset, Valid, Unset),
+                false,
+                "Slot 1 だけの構成の設定",
+            ),
+            (
+                KekSlots::new(Valid, Unset, Valid),
+                KekSlots::new(Invalid, Valid, Invalid),
+                false,
+                "バックアップが破損した構成の設定",
+            ),
+            (
+                KekSlots::new(Valid, Unset, Valid),
+                KekSlots::new(Valid, Valid, Valid),
+                true,
+                "Slot 1 の追加",
+            ),
+            (
+                KekSlots::new(Valid, Valid, Valid),
+                KekSlots::unset_all(),
+                true,
+                "Slot 1 が無い構成には制約を課さない",
+            ),
+        ];
+        for state in [
+            VaultState::Locked,
+            VaultState::Unlocked,
+            VaultState::Zeroized,
+        ] {
+            for (before, after, allowed, label) in cells {
+                let mut engine = engine_in_state(before, state);
+                let result = engine.set_slots(after);
+                if allowed {
+                    assert_eq!(result, Ok(()), "{state:?} での {label} の許可に失敗。");
+                    assert_eq!(
+                        *engine.slots(),
+                        after,
+                        "{state:?} での {label} の反映に失敗。"
+                    );
+                } else {
+                    assert_eq!(
+                        result,
+                        Err(VaultError::InvalidState),
+                        "{state:?} での {label} の拒否に失敗。"
+                    );
+                    assert_eq!(
+                        *engine.slots(),
+                        before,
+                        "{state:?} での {label} の拒否後の構成の保持に失敗。"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `set_slot_status` の許可と拒否の表。拒否した場合は構成を変えない。
+    #[test]
+    fn test_set_slot_status_enforces_backup_invariant() {
+        use SlotStatus::{Invalid, Unset, Valid};
+        // 組の並びは、変更前、種別、新しい状態、許可するか、内容の順である。
+        let cells = [
+            (
+                KekSlots::new(Valid, Valid, Unset),
+                SlotKind::Argon2id,
+                Invalid,
+                false,
+                "最後のバックアップを破損にする更新",
+            ),
+            (
+                KekSlots::new(Valid, Valid, Unset),
+                SlotKind::Argon2id,
+                Unset,
+                false,
+                "最後のバックアップを未設定にする更新",
+            ),
+            (
+                KekSlots::new(Valid, Valid, Unset),
+                SlotKind::Prf,
+                Unset,
+                true,
+                "Slot 1 の未設定への更新",
+            ),
+            (
+                KekSlots::new(Valid, Valid, Unset),
+                SlotKind::Prf,
+                Invalid,
+                true,
+                "バックアップが残る状態での Slot 1 の破損の記録",
+            ),
+            (
+                KekSlots::new(Valid, Valid, Valid),
+                SlotKind::Argon2id,
+                Invalid,
+                true,
+                "片方のバックアップが残る状態での破損の記録",
+            ),
+            (
+                KekSlots::new(Unset, Valid, Valid),
+                SlotKind::Recovery,
+                Invalid,
+                false,
+                "Slot 1 が残る状態での最後の Slot 2 の破損の記録",
+            ),
+            (
+                KekSlots::new(Unset, Valid, Valid),
+                SlotKind::Argon2id,
+                Valid,
+                true,
+                "Slot 0 の追加",
+            ),
+            (
+                KekSlots::new(Valid, Unset, Unset),
+                SlotKind::Argon2id,
+                Invalid,
+                true,
+                "Slot 1 が無い構成には制約を課さない",
+            ),
+        ];
+        for state in [
+            VaultState::Locked,
+            VaultState::Unlocked,
+            VaultState::Zeroized,
+        ] {
+            for (before, kind, status, allowed, label) in cells {
+                let mut engine = engine_in_state(before, state);
+                let result = engine.set_slot_status(kind, status);
+                if allowed {
+                    assert_eq!(result, Ok(()), "{state:?} での {label} の許可に失敗。");
+                    assert_eq!(
+                        engine.slots().status_of(kind),
+                        status,
+                        "{state:?} での {label} の反映に失敗。"
+                    );
+                } else {
+                    assert_eq!(
+                        result,
+                        Err(VaultError::InvalidState),
+                        "{state:?} での {label} の拒否に失敗。"
+                    );
+                    assert_eq!(
+                        *engine.slots(),
+                        before,
+                        "{state:?} での {label} の拒否後の構成の保持に失敗。"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1163,6 +1444,7 @@ mod tests {
             let prev_slots = *engine.slots();
 
             let res_slots = engine.set_slots(new_slots);
+            let slots_after_set = *engine.slots();
             let res_status = engine.set_slot_status(kind, new_status);
 
             if state == VaultState::Unlocking {
@@ -1170,9 +1452,24 @@ mod tests {
                 prop_assert_eq!(res_status, Err(VaultError::InvalidState), "Unlocking状態でのset_slot_status拒絶検証に成功。");
                 prop_assert_eq!(*engine.slots(), prev_slots, "拒絶時のスロット構成不変性の検証に成功。");
             } else {
-                prop_assert_eq!(res_slots, Ok(()), "非Unlocking状態でのset_slots成功検証に成功。");
-                prop_assert_eq!(res_status, Ok(()), "非Unlocking状態でのset_slot_status成功検証に成功。");
-                prop_assert_eq!(engine.slots().status_of(kind), new_status, "スロット更新反映の検証に成功。");
+                // `set_slots` は、新しい構成が不変条件を満たす場合に限り反映する。拒否した場合は構成を変えない。
+                if new_slots.satisfies_backup_invariant() {
+                    prop_assert_eq!(res_slots, Ok(()), "不変条件を満たす構成でのset_slots成功検証に成功。");
+                    prop_assert_eq!(slots_after_set, new_slots, "set_slots反映の検証に成功。");
+                } else {
+                    prop_assert_eq!(res_slots, Err(VaultError::InvalidState), "不変条件を満たさない構成でのset_slots拒絶検証に成功。");
+                    prop_assert_eq!(slots_after_set, prev_slots, "set_slots拒絶時の構成不変性の検証に成功。");
+                }
+                // `set_slot_status` も、更新後の構成が不変条件を満たす場合に限り反映する。
+                let mut updated = slots_after_set;
+                updated.set_status(kind, new_status);
+                if updated.satisfies_backup_invariant() {
+                    prop_assert_eq!(res_status, Ok(()), "不変条件を満たす更新でのset_slot_status成功検証に成功。");
+                    prop_assert_eq!(*engine.slots(), updated, "スロット更新反映の検証に成功。");
+                } else {
+                    prop_assert_eq!(res_status, Err(VaultError::InvalidState), "不変条件を満たさない更新でのset_slot_status拒絶検証に成功。");
+                    prop_assert_eq!(*engine.slots(), slots_after_set, "set_slot_status拒絶時の構成不変性の検証に成功。");
+                }
             }
         }
     }

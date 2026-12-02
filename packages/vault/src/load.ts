@@ -101,6 +101,10 @@ const REQUIRED_EXPORTS: Record<keyof SessionExports, WebAssembly.ImportExportKin
   fidelogic_wasm_vault_reauth_recovery_code: "function",
   fidelogic_wasm_vault_change_password: "function",
   fidelogic_wasm_vault_is_unlocked: "function",
+  fidelogic_wasm_vault_unlock_prf: "function",
+  fidelogic_wasm_vault_prf_salt: "function",
+  fidelogic_wasm_vault_add_prf_slot: "function",
+  fidelogic_wasm_vault_remove_prf_slot: "function",
 };
 
 /** モジュールのインポートとエクスポートが、セッションの要件を満たすかを調べる。 */

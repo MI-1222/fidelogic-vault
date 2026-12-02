@@ -74,6 +74,7 @@ use sha2::{Digest, Sha256};
 use crate::cipher::{CipherSuiteId, TAG_LEN, VaultCipher};
 use crate::constant_time::ct_eq_32;
 use crate::error::{CryptoError, SystemError, TlvParseError, VaultError};
+use crate::slots::entries_satisfy_backup_invariant;
 use crate::tlv::{
     EntryPayload, KekSlotEntry, TlvRecord, Vault, VaultHeader, serialize_record_into,
     serialize_slot_entry_into,
@@ -200,6 +201,9 @@ pub const fn chunk_data_capacity(suite_id: CipherSuiteId) -> usize {
 /// - `header.suite_id` が `cipher` の暗号スイートと一致しない場合、
 ///   予約 `entry_id` の使用、`entry_id` の重複、チャンク数が `u16` を超える大きさのエントリの場合は
 ///   [`CryptoError::InvalidParameter`] を [`VaultError::Crypto`] に包んで返す。
+/// - `slots` がバックアップ不変条件を満たさない場合も、同じく [`CryptoError::InvalidParameter`]。
+///   Slot 1 のエントリがあり、Slot 0 と Slot 2 のどちらも、形式の検査に通らない (または無い) 構成である。
+///   詳しくは [`crate::slots::entries_satisfy_backup_invariant`] を参照。
 /// - スロットが 255 個を、引き継ぐ未知のレコードが 65,535 件を超える場合と、
 ///   未知のレコードを直列化できない場合は [`VaultError::Parse`]。
 /// - 乱数源が失敗した場合は [`VaultError::System`]。
@@ -215,7 +219,7 @@ pub fn seal_vault<R>(
 where
     R: FnMut(&mut [u8]) -> Result<(), SystemError>,
 {
-    if header.suite_id != cipher.suite_id().as_u8() {
+    if header.suite_id != cipher.suite_id().as_u8() || !entries_satisfy_backup_invariant(&slots) {
         return Err(invalid_parameter());
     }
     let capacity = chunk_data_capacity(cipher.suite_id());

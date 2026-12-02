@@ -86,6 +86,7 @@ if profile == "profile-vault":
         "fidelogic_wasm_vault_decrypt",
         "fidelogic_wasm_vault_unlock_password",
         "fidelogic_wasm_vault_unlock_recovery_code",
+        "fidelogic_wasm_vault_unlock_prf",
         "fidelogic_wasm_vault_reauth_password",
         "fidelogic_wasm_vault_reauth_recovery_code",
     ]:
@@ -546,6 +547,7 @@ if mode == "with-secrets":
     for sym in [
         "fidelogic_wasm_vault_unlock_password",
         "fidelogic_wasm_vault_unlock_recovery_code",
+        "fidelogic_wasm_vault_unlock_prf",
         "fidelogic_wasm_vault_reauth_password",
         "fidelogic_wasm_vault_reauth_recovery_code",
     ]:
@@ -630,11 +632,11 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| Profile | Checked Targets | Result |"
     echo "| :--- | :--- | :--- |"
     echo "| \`profile-lite\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\` | **PASS** |"
-    echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\`, \`fidelogic_wasm_vault_reauth_password\`, \`fidelogic_wasm_vault_reauth_recovery_code\` (tag ct_eq) | **PASS** |"
+    echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\`, \`fidelogic_wasm_vault_unlock_prf\`, \`fidelogic_wasm_vault_reauth_password\`, \`fidelogic_wasm_vault_reauth_recovery_code\` (tag ct_eq) | **PASS** |"
     echo "| \`profile-lite\` (production) | all exports (floating-point and untraceable calls) | **PASS** |"
-    echo "| \`profile-vault\` (production) | \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\`, \`fidelogic_wasm_vault_reauth_password\`, \`fidelogic_wasm_vault_reauth_recovery_code\` (tag ct_eq; reauth also DEK compare), all exports (floating-point and untraceable calls) | **PASS** |"
+    echo "| \`profile-vault\` (production) | \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\`, \`fidelogic_wasm_vault_unlock_prf\`, \`fidelogic_wasm_vault_reauth_password\`, \`fidelogic_wasm_vault_reauth_recovery_code\` (tag ct_eq; reauth also DEK compare), all exports (floating-point and untraceable calls) | **PASS** |"
     echo ""
-    echo "本番ビルドは、解錠の 2 エクスポートのタグの照合の処理の分岐の形と、全エクスポートの浮動小数点の命令と型の有無を確認しました。"
+    echo "本番ビルドは、解錠と再認証のエクスポートのタグの照合の処理の分岐の形と、全エクスポートの浮動小数点の命令と型の有無を確認しました。"
     echo "WebAssembly逆アセンブル解析により、検査用ビルドで、\`constant_time_eq_32\` の呼び出し先の無分岐性と、復号、解錠、鍵共有からの比較関数またはバリアへの到達、タグの照合の処理の分岐の形を確認しました。"
     echo "上の表の対象は、コールグラフ全体に浮動小数点の命令と型 (f32 / f64) が無いことも確認しました。"
   } >> "${GITHUB_STEP_SUMMARY}"

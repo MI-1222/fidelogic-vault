@@ -5,25 +5,9 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ObservedEntry } from "./page/harness.ts";
-import { describeEachEngine, nativeFixture } from "./support/engines.ts";
+import { describeEachEngine, expectedEntry, nativeFixture } from "./support/engines.ts";
 
 const WORKER_PATH = "/strict/sdk/worker.js";
-
-/** CLI の export の 1 件を、ページが観測する形にする。 */
-function expectedEntry(entry: Record<string, unknown>): ObservedEntry {
-  const expected: Record<string, string> = { id: entry["id"] as string };
-  for (const name of ["title", "username", "url", "password", "totp", "notes"]) {
-    const value = entry[name];
-    if (value !== undefined) {
-      expected[name] = value as string;
-    }
-  }
-  if (entry["updated_at"] !== undefined) {
-    expected["updatedAt"] = String(entry["updated_at"]);
-  }
-  return expected as unknown as ObservedEntry;
-}
 
 describeEachEngine("厳しい CSP の下の読み込みと操作", (open) => {
   test("SRI を指定した読み込みは、compileStreaming の経路で成功", async (context) => {

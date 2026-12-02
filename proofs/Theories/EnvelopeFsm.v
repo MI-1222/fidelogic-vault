@@ -1584,3 +1584,408 @@ Proof.
   intros slots trace Hsteps.
   apply (steps_to_unlocked_requires_auth slots Zeroized trace vault_state_zeroized_not_unlocked Hsteps).
 Qed.
+
+(** ** バックアップ不変条件 *)
+
+(** [SPEC]
+    本節は、KEKスロットの構成の変更に課すバックアップ不変条件を、手書きのモデルとして定義する。
+    不変条件は、「WebAuthn PRFスロットが設定されているならば、
+    Argon2idスロットかリカバリーコードスロットの少なくとも一方が健全である」である。
+    PRFスロットを失っても、別の経路で解錠できるようにするための条件である。
+    Rust の KekSlots::satisfies_backup_invariant、VaultEngine::set_slots、VaultEngine::set_slot_status に対応する。
+    Rust 側の拒否は、構成の変更 (set_slots と set_slot_status) と、保存の入口 (seal_vault) に置かれている。
+    モデルが扱うのは、構成の変更だけである。保存の入口の検査 (slots::entries_satisfy_backup_invariant) と、
+    TLV のスロット一覧から KekSlots を作る検査 (inspect_kek_slots) は扱わない。
+    読み込みと解錠は、この条件を検査しない。VaultEngine::new と VaultEngine::from_slot_entries も、任意の構成を受け取り、条件を検査しない。
+    このため、モデルが扱う構成は、作成直後の構成から始まるものに限る。
+    Slot 1 だけの既存のファイルを読み込んだ構成と、VaultEngine::new に直接渡した構成は、定理の対象外である。 *)
+
+(** [MODEL]
+    バックアップ不変条件を判定するブール関数。
+    PRFスロットが未設定ならば常に真である。設定済みならば、Argon2idスロットかリカバリーコードスロットが健全であることを要する。
+    破損 (SlotInvalid) したスロットは、バックアップに数えない。 *)
+Definition backup_okb (slots : KekSlots) : bool :=
+  match slots.(slot_prf_status) with
+  | SlotUnset => true
+  | _ => slot_validb slots slot_argon2id || slot_validb slots slot_recovery
+  end.
+
+(** [SPEC]
+    バックアップ不変条件を表す述語。
+    PRFスロットが設定済みならば、Argon2idスロットかリカバリーコードスロットが健全である。 *)
+Definition backup_ok (slots : KekSlots) : Prop :=
+  slots.(slot_prf_status) <> SlotUnset ->
+  slot_valid slots slot_argon2id \/ slot_valid slots slot_recovery.
+
+(** [SPEC]
+    backup_okb と backup_ok の同値性補題。 *)
+Lemma backup_okb_eq : forall (slots : KekSlots),
+  backup_okb slots = true <-> backup_ok slots.
+Proof.
+  intros slots.
+  unfold backup_okb, backup_ok.
+  destruct (slot_prf_status slots) eqn:Hprf.
+  - rewrite orb_true_iff, !slot_validb_eq.
+    split.
+    + intros H _. exact H.
+    + intro H. apply H. discriminate.
+  - rewrite orb_true_iff, !slot_validb_eq.
+    split.
+    + intros H _. exact H.
+    + intro H. apply H. discriminate.
+  - split.
+    + intros _ Hne. exfalso. apply Hne. reflexivity.
+    + intros _. reflexivity.
+Qed.
+
+(** [MODEL]
+    指定した種別のスロットの健全性状態だけを差し替えた構成を返す関数。
+    Rust の KekSlots::set_status に対応する。 *)
+Definition set_kind_status (slots : KekSlots) (k : SlotKind) (st : SlotStatus) : KekSlots :=
+  match k with
+  | SlotArgon2id => mkKekSlots st (slot_prf_status slots) (slot_recovery_status slots)
+  | SlotPrf => mkKekSlots (slot_argon2id_status slots) st (slot_recovery_status slots)
+  | SlotRecovery => mkKekSlots (slot_argon2id_status slots) (slot_prf_status slots) st
+  end.
+
+(** [MODEL]
+    新しく作った Vault の構成。Argon2idスロットとリカバリーコードスロットが健全で、PRFスロットは未設定である。
+    Rust の create_vault が作るスロットの構成に対応する。 *)
+Definition create_slots : KekSlots :=
+  mkKekSlots SlotValid SlotUnset SlotValid.
+
+(** [MODEL]
+    構成の変更を受け付けるかを決め、受け付けた場合に限り新しい構成を返す関数。
+    状態が Unlocking である場合と、新しい構成が backup_okb を満たさない場合は、元の構成を返す (拒否)。
+    Rust の VaultEngine::set_slots (拒否の場合は Err を返し、構成を変えない) に対応する。 *)
+Definition guarded_update (s : VaultState) (old new : KekSlots) : KekSlots :=
+  if vault_state_eqb s Unlocking || negb (backup_okb new) then old else new.
+
+(** [MODEL]
+    構成全体を差し替える変更。Rust の VaultEngine::set_slots に対応する。 *)
+Definition set_slots_model (s : VaultState) (old new : KekSlots) : KekSlots :=
+  guarded_update s old new.
+
+(** [MODEL]
+    1 つのスロットの健全性状態だけを差し替える変更。Rust の VaultEngine::set_slot_status に対応する。 *)
+Definition set_slot_status_model (s : VaultState) (old : KekSlots) (k : SlotKind) (st : SlotStatus) : KekSlots :=
+  guarded_update s old (set_kind_status old k st).
+
+(** [SPEC]
+    新しく作った Vault の構成は、バックアップ不変条件を満たす。 *)
+Lemma create_slots_backup_ok : backup_ok create_slots.
+Proof.
+  unfold backup_ok.
+  intros _.
+  left.
+  reflexivity.
+Qed.
+
+(** [SPEC]
+    Unlocking 以外の状態で、新しい構成がバックアップ不変条件を満たすならば、変更は受け付けられる。 *)
+Lemma guarded_update_accepts : forall (s : VaultState) (old new : KekSlots),
+  s <> Unlocking ->
+  backup_ok new ->
+  guarded_update s old new = new.
+Proof.
+  intros s old new Hs Hok.
+  unfold guarded_update.
+  apply backup_okb_eq in Hok.
+  rewrite Hok.
+  destruct s; cbn; try reflexivity.
+  exfalso. apply Hs. reflexivity.
+Qed.
+
+(** [SPEC]
+    状態が Unlocking ならば、変更は拒否され、構成は変わらない。 *)
+Lemma guarded_update_rejects_unlocking : forall (old new : KekSlots),
+  guarded_update Unlocking old new = old.
+Proof.
+  intros old new.
+  reflexivity.
+Qed.
+
+(** [SPEC]
+    新しい構成がバックアップ不変条件を満たさないならば、状態によらず変更は拒否され、構成は変わらない。 *)
+Lemma guarded_update_rejects_violation : forall (s : VaultState) (old new : KekSlots),
+  ~ backup_ok new ->
+  guarded_update s old new = old.
+Proof.
+  intros s old new Hviol.
+  unfold guarded_update.
+  destruct (backup_okb new) eqn:Hb.
+  - exfalso. apply Hviol. apply backup_okb_eq. exact Hb.
+  - cbn. rewrite orb_true_r. reflexivity.
+Qed.
+
+(** [SPEC]
+    バックアップ不変条件を満たす構成に、任意の変更の要求を適用しても、不変条件は保たれる。
+    要求が受け付けられた場合は新しい構成が不変条件を満たし、拒否された場合は元の構成のままである。 *)
+Lemma guarded_update_preserves_backup_ok : forall (s : VaultState) (old new : KekSlots),
+  backup_ok old ->
+  backup_ok (guarded_update s old new).
+Proof.
+  intros s old new Hold.
+  unfold guarded_update.
+  destruct (vault_state_eqb s Unlocking || negb (backup_okb new)) eqn:Hguard.
+  - exact Hold.
+  - apply orb_false_iff in Hguard.
+    destruct Hguard as [_ Hnew].
+    apply negb_false_iff in Hnew.
+    apply backup_okb_eq.
+    exact Hnew.
+Qed.
+
+(** [MODEL]
+    作成した構成から、構成全体の差し替え (set_slots_model) と、
+    1 つのスロットの差し替え (set_slot_status_model) を、任意の回数だけ適用して得られる構成の集合を表す帰納述語。 *)
+Inductive slots_reachable : KekSlots -> Prop :=
+  | SlotsCreated : slots_reachable create_slots
+  | SlotsSet : forall (s : VaultState) (old new : KekSlots),
+      slots_reachable old ->
+      slots_reachable (set_slots_model s old new)
+  | SlotsStatus : forall (s : VaultState) (old : KekSlots) (k : SlotKind) (st : SlotStatus),
+      slots_reachable old ->
+      slots_reachable (set_slot_status_model s old k st).
+
+(** [SPEC]
+    バックアップ不変条件の保存性定理 (Backup Invariant Preservation)。
+    作成した構成から、構成の変更を任意の回数だけ適用して得られる構成は、常にバックアップ不変条件を満たす。
+    すなわち、PRFスロットだけの構成や、
+    PRFスロットが残る状態での最後の Argon2id スロットとリカバリーコードスロットの削除には、
+    作成した構成から変更の列では到達できない。 *)
+Theorem slots_reachable_backup_ok : forall (slots : KekSlots),
+  slots_reachable slots ->
+  backup_ok slots.
+Proof.
+  intros slots Hreach.
+  induction Hreach as [| s old new Hold IH | s old k st Hold IH].
+  - exact create_slots_backup_ok.
+  - unfold set_slots_model.
+    apply guarded_update_preserves_backup_ok.
+    exact IH.
+  - unfold set_slot_status_model.
+    apply guarded_update_preserves_backup_ok.
+    exact IH.
+Qed.
+
+(** [SPEC]
+    PRFスロットだけの構成 (Argon2idスロットとリカバリーコードスロットが未設定) は、
+    PRFスロットが未設定でなければ、バックアップ不変条件を満たさない。 *)
+Lemma prf_only_violates : forall (st : SlotStatus),
+  st <> SlotUnset ->
+  ~ backup_ok (mkKekSlots SlotUnset st SlotUnset).
+Proof.
+  intros st Hst Hok.
+  specialize (Hok Hst).
+  unfold slot_valid, get_slot_status, slot_argon2id, slot_recovery in Hok.
+  cbn in Hok.
+  destruct Hok as [H | H]; discriminate H.
+Qed.
+
+(** [SPEC]
+    PRFスロットが設定済みで、リカバリーコードスロットが健全でない構成から、Argon2idスロットを未設定にすると、
+    バックアップ不変条件を満たさなくなる。最後の Argon2id スロットの削除に当たる。 *)
+Lemma argon2id_removal_violates : forall (slots : KekSlots),
+  slot_prf_status slots <> SlotUnset ->
+  ~ slot_valid slots slot_recovery ->
+  ~ backup_ok (set_kind_status slots SlotArgon2id SlotUnset).
+Proof.
+  intros slots Hprf Hrec Hok.
+  destruct slots as [a p r].
+  unfold set_kind_status, slot_valid, get_slot_status, slot_argon2id, slot_recovery in *.
+  cbn in *.
+  destruct (Hok Hprf) as [H | H].
+  - discriminate H.
+  - apply Hrec. exact H.
+Qed.
+
+(** [SPEC]
+    PRFスロットが設定済みで、Argon2idスロットが健全でない構成から、リカバリーコードスロットを未設定にすると、
+    バックアップ不変条件を満たさなくなる。最後のリカバリーコードスロットの削除に当たる。 *)
+Lemma recovery_removal_violates : forall (slots : KekSlots),
+  slot_prf_status slots <> SlotUnset ->
+  ~ slot_valid slots slot_argon2id ->
+  ~ backup_ok (set_kind_status slots SlotRecovery SlotUnset).
+Proof.
+  intros slots Hprf Harg Hok.
+  destruct slots as [a p r].
+  unfold set_kind_status, slot_valid, get_slot_status, slot_argon2id, slot_recovery in *.
+  cbn in *.
+  destruct (Hok Hprf) as [H | H].
+  - apply Harg. exact H.
+  - discriminate H.
+Qed.
+
+(** [SPEC]
+    PRFスロットを未設定にする変更は、元の構成によらず、バックアップ不変条件を満たす。 *)
+Lemma prf_removal_allowed : forall (slots : KekSlots),
+  backup_ok (set_kind_status slots SlotPrf SlotUnset).
+Proof.
+  intros slots.
+  unfold backup_ok, set_kind_status.
+  cbn.
+  intros Hne.
+  exfalso.
+  apply Hne.
+  reflexivity.
+Qed.
+
+(** [SPEC]
+    リカバリーコードスロットが健全ならば、Argon2idスロットを未設定にしても、
+    バックアップ不変条件を満たす。片方のバックアップだけを削除する変更が許されることを示す。 *)
+Lemma argon2id_removal_allowed : forall (slots : KekSlots),
+  slot_valid slots slot_recovery ->
+  backup_ok (set_kind_status slots SlotArgon2id SlotUnset).
+Proof.
+  intros slots Hrec _.
+  destruct slots as [a p r].
+  unfold set_kind_status, slot_valid, get_slot_status, slot_recovery in *.
+  cbn in *.
+  right.
+  exact Hrec.
+Qed.
+
+(** [SPEC]
+    Argon2idスロットが健全ならば、リカバリーコードスロットを未設定にしても、
+    バックアップ不変条件を満たす。片方のバックアップだけを削除する変更が許されることを示す。 *)
+Lemma recovery_removal_allowed : forall (slots : KekSlots),
+  slot_valid slots slot_argon2id ->
+  backup_ok (set_kind_status slots SlotRecovery SlotUnset).
+Proof.
+  intros slots Harg _.
+  destruct slots as [a p r].
+  unfold set_kind_status, slot_valid, get_slot_status, slot_argon2id in *.
+  cbn in *.
+  left.
+  exact Harg.
+Qed.
+
+(** [SPEC]
+    PRFスロット喪失後の解錠可能性定理 (Unlockability After PRF Loss)。
+    バックアップ不変条件を満たし、いずれかのスロットが健全な構成で、PRFスロットの状態が
+    任意の状態 (未設定、破損を含む) に変わっても、モデルの制御状態は Locked から Unlocked へ到達できる。
+    実行時マシン (machine_steps) と DEK は扱わない。 *)
+Theorem backup_ok_prf_loss_unlockable : forall (slots : KekSlots) (st : SlotStatus),
+  backup_ok slots ->
+  any_slot_valid slots ->
+  can_reach (set_kind_status slots SlotPrf st) Locked Unlocked.
+Proof.
+  intros slots st Hbackup Hany.
+  apply slot_multiplexing_can_reach.
+  destruct slots as [a p r].
+  unfold backup_ok, any_slot_valid, set_kind_status, slot_valid, get_slot_status,
+    slot_argon2id, slot_prf, slot_recovery in *.
+  cbn in *.
+  destruct Hany as [H | [H | H]].
+  - left. exact H.
+  - assert (Hne : p <> SlotUnset).
+    { rewrite H. discriminate. }
+    destruct (Hbackup Hne) as [H0 | H2].
+    + left. exact H0.
+    + right. right. exact H2.
+  - right. right. exact H.
+Qed.
+
+(** [SPEC]
+    作成した構成から構成の変更を任意の回数だけ適用して得られ、PRFスロットが健全な構成は、
+    PRFスロットの状態が任意の状態 (未設定、破損を含む) に変わっても、Locked から Unlocked へ到達できる。 *)
+Theorem slots_reachable_prf_loss_unlockable : forall (slots : KekSlots) (st : SlotStatus),
+  slots_reachable slots ->
+  slot_valid slots slot_prf ->
+  can_reach (set_kind_status slots SlotPrf st) Locked Unlocked.
+Proof.
+  intros slots st Hreach Hprf.
+  apply backup_ok_prf_loss_unlockable.
+  - apply slots_reachable_backup_ok. exact Hreach.
+  - right. left. exact Hprf.
+Qed.
+
+(** [SPEC]
+    モデルの操作 set_slot_status_model による PRFスロットの削除は、Unlocking 以外の状態で受け付けられ、
+    削除の後も、Locked から Unlocked へ到達できる。
+    作成した構成から変更して得られ、PRFスロットが健全な構成を対象とする。 *)
+Theorem slots_reachable_prf_removal_unlockable : forall (s : VaultState) (old : KekSlots),
+  s <> Unlocking ->
+  slots_reachable old ->
+  slot_valid old slot_prf ->
+  can_reach (set_slot_status_model s old SlotPrf SlotUnset) Locked Unlocked.
+Proof.
+  intros s old Hs Hreach Hprf.
+  unfold set_slot_status_model.
+  rewrite (guarded_update_accepts s old _ Hs (prf_removal_allowed old)).
+  exact (slots_reachable_prf_loss_unlockable old SlotUnset Hreach Hprf).
+Qed.
+
+(** [SPEC]
+    PRFスロットだけの構成への差し替え (set_slots_model) は、状態によらず拒否され、構成は変わらない。 *)
+Theorem prf_only_rejected : forall (s : VaultState) (old : KekSlots) (st : SlotStatus),
+  st <> SlotUnset ->
+  set_slots_model s old (mkKekSlots SlotUnset st SlotUnset) = old.
+Proof.
+  intros s old st Hst.
+  unfold set_slots_model.
+  apply guarded_update_rejects_violation.
+  apply prf_only_violates.
+  exact Hst.
+Qed.
+
+(** [SPEC]
+    PRFスロットが設定済みで、リカバリーコードスロットが健全でない構成からの、
+    最後の Argon2id スロットの削除 (set_slot_status_model) は、状態によらず拒否され、構成は変わらない。 *)
+Theorem argon2id_removal_rejected : forall (s : VaultState) (old : KekSlots),
+  slot_prf_status old <> SlotUnset ->
+  ~ slot_valid old slot_recovery ->
+  set_slot_status_model s old SlotArgon2id SlotUnset = old.
+Proof.
+  intros s old Hprf Hrec.
+  unfold set_slot_status_model.
+  apply guarded_update_rejects_violation.
+  apply argon2id_removal_violates; assumption.
+Qed.
+
+(** [SPEC]
+    PRFスロットが設定済みで、Argon2idスロットが健全でない構成からの、
+    最後のリカバリーコードスロットの削除 (set_slot_status_model) は、状態によらず拒否され、構成は変わらない。 *)
+Theorem recovery_removal_rejected : forall (s : VaultState) (old : KekSlots),
+  slot_prf_status old <> SlotUnset ->
+  ~ slot_valid old slot_argon2id ->
+  set_slot_status_model s old SlotRecovery SlotUnset = old.
+Proof.
+  intros s old Hprf Harg.
+  unfold set_slot_status_model.
+  apply guarded_update_rejects_violation.
+  apply recovery_removal_violates; assumption.
+Qed.
+
+(** [MODEL]
+    健全性状態の 3 値を、Rust のテストと同じ順 (健全、破損、未設定) で並べたリスト。 *)
+Definition all_slot_statuses : list SlotStatus :=
+  [SlotValid; SlotInvalid; SlotUnset].
+
+(** [MODEL]
+    3 つのスロットの健全性状態の全 27 通りの組を、Argon2id、PRF、リカバリーコードの順に並べたリスト。 *)
+Definition all_slot_configs : list (SlotStatus * SlotStatus * SlotStatus) :=
+  list_prod (list_prod all_slot_statuses all_slot_statuses) all_slot_statuses.
+
+(** [SPEC]
+    全構成のリストの長さは 27 である。 *)
+Lemma all_slot_configs_length : length all_slot_configs = 27%nat.
+Proof.
+  reflexivity.
+Qed.
+
+(** [SPEC]
+    27 通りの構成のうち、バックアップ不変条件を満たさないのは、PRFスロットが設定済みで、
+    Argon2idスロットとリカバリーコードスロットがどちらも健全でない 8 通りだけである。
+    Rust の envelope.rs の単体テスト test_backup_invariant_table_over_all_configurations の表と同じ集合である。 *)
+Lemma backup_okb_violations_table :
+  filter (fun c => match c with (a, p, r) => negb (backup_okb (mkKekSlots a p r)) end)
+    all_slot_configs
+  = [ (SlotInvalid, SlotValid, SlotInvalid); (SlotInvalid, SlotValid, SlotUnset);
+      (SlotInvalid, SlotInvalid, SlotInvalid); (SlotInvalid, SlotInvalid, SlotUnset);
+      (SlotUnset, SlotValid, SlotInvalid); (SlotUnset, SlotValid, SlotUnset);
+      (SlotUnset, SlotInvalid, SlotInvalid); (SlotUnset, SlotInvalid, SlotUnset) ].
+Proof.
+  reflexivity.
+Qed.

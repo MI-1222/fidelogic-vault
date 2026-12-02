@@ -27,6 +27,7 @@ import { buildPackage, copyLicense, DEFAULT_WASM_PATH } from "../scripts/build.t
 import { BROWSER_TARGETS, esbuildTargets, NODE_MINIMUM_VERSION } from "../scripts/targets.ts";
 import * as source from "../src/index.ts";
 import * as nodeSource from "../src/node.ts";
+import * as webauthnSource from "../src/webauthn.ts";
 
 const PACKAGE_DIR = fileURLToPath(new URL("..", import.meta.url));
 const TSC = join(PACKAGE_DIR, "node_modules/typescript/bin/tsc");
@@ -289,11 +290,13 @@ describe("公開の指定", () => {
     const script = `
       const sdk = await import("@fidelogic/vault");
       const node = await import("@fidelogic/vault/node");
+      const webauthn = await import("@fidelogic/vault/webauthn");
       const paths = ["worker.js", "vault.wasm", "integrity.json"].map((name) =>
         import.meta.resolve("@fidelogic/vault/" + name));
       console.log(JSON.stringify({
         names: Object.keys(sdk).sort(),
         nodeNames: Object.keys(node).sort(),
+        webauthnNames: Object.keys(webauthn).sort(),
         paths,
       }));
     `;
@@ -301,10 +304,21 @@ describe("公開の指定", () => {
     const { stdout } = await run(process.execPath, ["--input-type=module", "-e", script], {
       cwd: consumerDir,
     });
-    const result = JSON.parse(stdout) as { names: string[]; nodeNames: string[]; paths: string[] };
+    const result = JSON.parse(stdout) as {
+      names: string[];
+      nodeNames: string[];
+      webauthnNames: string[];
+      paths: string[];
+    };
 
     assert.deepEqual(result.names, Object.keys(source).sort());
     assert.deepEqual(result.nodeNames, Object.keys(nodeSource).sort());
+    assert.deepEqual(result.webauthnNames, Object.keys(webauthnSource).sort());
+    // 補助の名前は、コアの入口に含めない。
+    assert.deepEqual(
+      result.webauthnNames.filter((name) => result.names.includes(name)),
+      [],
+    );
     assert.deepEqual(
       result.paths.map((path) => path.split("/").slice(-2).join("/")),
       ["dist/worker.js", "dist/vault.wasm", "dist/integrity.json"],
@@ -326,11 +340,25 @@ describe("公開の指定", () => {
     ["NodeNext と WebWorker", "nodenext", "nodenext", ["ES2022", "WebWorker"]],
   ] as const) {
     test(`利用側の型検査は、${name} の指定で通る`, async () => {
+      // DOM の型を読み込む指定では、WebAuthn の型にも渡せることを確かめる。
+      const domCode = (lib as readonly string[]).includes("DOM")
+        ? `export function register(options: PublicKeyCredentialCreationOptions, salt: Uint8Array): PublicKeyCredentialCreationOptions {
+  return prfCreateOptions(options, salt);
+}
+export function request(options: PublicKeyCredentialRequestOptions, salt: Uint8Array): PublicKeyCredentialRequestOptions {
+  return prfGetOptions(options, salt);
+}
+export function prfOutputOf(credential: PublicKeyCredential): Uint8Array | undefined {
+  return readPrfOutput(credential);
+}
+`
+        : "";
       // 型が `any` に落ちると、`@ts-expect-error` の行に誤りが無くなり、型検査が失敗する。
       await writeFile(
         join(consumerDir, "main.ts"),
         `import { readVaultMetadata, VaultClient, type VaultSession, type WorkerPort } from "@fidelogic/vault";
 import { createNodeWorker } from "@fidelogic/vault/node";
+import { prfCreateOptions, prfGetOptions, readPrfOutput } from "@fidelogic/vault/webauthn";
 import integrity from "@fidelogic/vault/integrity.json" with { type: "json" };
 
 // Node.js 向けの入口の型は、Node.js の型を読み込まない指定でも解決できる。
@@ -347,8 +375,28 @@ export async function open(bytes: Uint8Array, createWorker: () => WorkerPort): P
   return session;
 }
 
+// 補助は、渡した指定の型を保つ。DOM の型を読み込まない指定でも解決できる。
+export const created = prfCreateOptions({ challenge: new Uint8Array(32) }, new Uint8Array(32));
+export const challenge: Uint8Array = created.challenge;
+export const output: Uint8Array | undefined = readPrfOutput({ getClientExtensionResults: () => ({}) });
+
+// 既に \`userVerification\` を別の値で指定していても、戻り値の型は \`never\` に潰れず、他の項目を保つ。
+const salt = new Uint8Array(32);
+const requested = prfGetOptions({ challenge: salt, userVerification: "preferred" as const }, salt);
+export const requestedChallenge: Uint8Array = requested.challenge;
+export const requestedVerification: "required" = requested.userVerification;
+const registered = prfCreateOptions(
+  { authenticatorSelection: { residentKey: "required" as const, userVerification: "preferred" as const } },
+  salt,
+);
+export const registeredResidentKey: "required" = registered.authenticatorSelection.residentKey;
+export const registeredVerification: "required" = registered.authenticatorSelection.userVerification;
+${domCode}
 // @ts-expect-error 引数の型の誤りを検出する。
 readVaultMetadata("text");
+
+// @ts-expect-error salt の型の誤りを検出する。
+prfCreateOptions({}, "text");
 `,
       );
       const compilerOptions = {

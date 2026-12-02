@@ -43,6 +43,10 @@ export const SESSION_EXPORTS: ReadonlyArray<{ readonly name: string; readonly ki
     { name: "fidelogic_wasm_vault_reauth_recovery_code", kind: "function" },
     { name: "fidelogic_wasm_vault_change_password", kind: "function" },
     { name: "fidelogic_wasm_vault_is_unlocked", kind: "function" },
+    { name: "fidelogic_wasm_vault_unlock_prf", kind: "function" },
+    { name: "fidelogic_wasm_vault_prf_salt", kind: "function" },
+    { name: "fidelogic_wasm_vault_add_prf_slot", kind: "function" },
+    { name: "fidelogic_wasm_vault_remove_prf_slot", kind: "function" },
   ];
 
 /** `profile-vault` のインポート。 */

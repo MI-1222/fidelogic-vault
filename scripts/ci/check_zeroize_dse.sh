@@ -223,6 +223,8 @@ if profile == "profile-vault":
         "fidelogic_wasm_vault_reauth_password": ["local.get 2"],  # 入力のパスワード.
         "fidelogic_wasm_vault_reauth_recovery_code": ["local.get 2", "i32.const 30"],  # 入力と、読み取りに失敗した場合のコード.
         "fidelogic_wasm_vault_change_password": ["local.get 2"],  # 入力の新しいパスワード.
+        "fidelogic_wasm_vault_unlock_prf": ["local.get 2"],  # 入力の PRF の出力.
+        "fidelogic_wasm_vault_add_prf_slot": ["local.get 2"],  # 入力の PRF の出力.
         "fidelogic_wasm_vault_upsert_entry": ["local.get 4"],  # 入力のフィールド列.
     })
     reach_targets = [
@@ -379,6 +381,8 @@ direct_targets = {
     "fidelogic_wasm_vault_reauth_password": ["local.get 2"],  # 入力のパスワード.
     "fidelogic_wasm_vault_reauth_recovery_code": ["local.get 2", "i32.const 30"],  # 入力と、読み取りに失敗した場合のコード.
     "fidelogic_wasm_vault_change_password": ["local.get 2"],  # 入力の新しいパスワード.
+    "fidelogic_wasm_vault_unlock_prf": ["local.get 2"],  # 入力の PRF の出力.
+    "fidelogic_wasm_vault_add_prf_slot": ["local.get 2"],  # 入力の PRF の出力.
     "fidelogic_wasm_vault_upsert_entry": ["local.get 4"],  # 入力のフィールド列.
 }
 reach_targets = [
@@ -433,9 +437,9 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| \`profile-lite\` | \`${TARGET_SYMBOL}\`, \`fidelogic_wasm_x25519_dh\` | Preserved | **PASS** |"
     echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\`, \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_encrypt\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_kdf_derive_key\` | Preserved | **PASS** |"
     echo "| \`profile-lite\`, \`profile-vault\` | \`fidelogic_wasm_x25519_dh\` | Direct zeroize call with length | **PASS** |"
-    echo "| \`profile-vault\` | \`dealloc\`, \`vault_create\`, \`vault_unlock_password\`, \`vault_unlock_recovery_code\`, \`vault_reauth_password\`, \`vault_reauth_recovery_code\`, \`vault_change_password\`, \`vault_upsert_entry\` | Direct zeroize call with length | **PASS** |"
+    echo "| \`profile-vault\` | \`dealloc\`, \`vault_create\`, \`vault_unlock_password\`, \`vault_unlock_recovery_code\`, \`vault_reauth_password\`, \`vault_reauth_recovery_code\`, \`vault_change_password\`, \`vault_unlock_prf\`, \`vault_add_prf_slot\`, \`vault_upsert_entry\` | Direct zeroize call with length | **PASS** |"
     echo "| \`profile-vault\` | \`vault_lock\`, \`vault_destroy\`, \`vault_seal\` | Zeroize reachable | **PASS** |"
-    echo "| \`profile-vault\` (production) | \`dealloc\`, \`vault_create\`, \`vault_unlock_password\`, \`vault_unlock_recovery_code\`, \`vault_reauth_password\`, \`vault_reauth_recovery_code\`, \`vault_change_password\`, \`vault_upsert_entry\` | Direct zeroize call with length | **PASS** |"
+    echo "| \`profile-vault\` (production) | \`dealloc\`, \`vault_create\`, \`vault_unlock_password\`, \`vault_unlock_recovery_code\`, \`vault_reauth_password\`, \`vault_reauth_recovery_code\`, \`vault_change_password\`, \`vault_unlock_prf\`, \`vault_add_prf_slot\`, \`vault_upsert_entry\` | Direct zeroize call with length | **PASS** |"
     echo "| \`profile-vault\` (production) | \`vault_lock\`, \`vault_destroy\`, \`vault_seal\` | Zeroize reachable | **PASS** |"
     echo ""
     echo "WebAssembly逆アセンブル解析により、検証用スタブおよび検査用ビルドの暗号・鍵導出エクスポート関数からのゼロ消去処理への到達(DSE抑止)と、本番ビルド (\`profile-vault\`) の秘密を扱うエクスポートからの消去の呼び出しを確認しました。"

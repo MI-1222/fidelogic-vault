@@ -1,7 +1,7 @@
 /** 公開の入口 (`index.ts`) が公開する名前のテスト。 */
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { VaultClient, VaultSession } from "../src/client.ts";
+import { generatePrfSalt, VaultClient, VaultSession } from "../src/client.ts";
 import { readVaultMetadata } from "../src/codec.ts";
 import { VaultError } from "../src/errors.ts";
 import * as entry from "../src/index.ts";
@@ -47,7 +47,7 @@ export type PublicTypes = [
 ];
 
 describe("公開の入口", () => {
-  test("公開する値は、クライアント、セッション、ヘッダーの読み取り、3 種類の例外に限る", () => {
+  test("公開する値は、クライアント、セッション、ヘッダーの読み取り、salt の生成、3 種類の例外に限る", () => {
     assert.deepEqual(
       { ...entry },
       {
@@ -56,6 +56,7 @@ describe("公開の入口", () => {
         VaultError,
         VaultLoadError,
         VaultSession,
+        generatePrfSalt,
         readVaultMetadata,
       },
     );

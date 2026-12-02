@@ -17,12 +17,13 @@ import { promisify } from "node:util";
 import {
   type Browser,
   type BrowserType,
+  type CDPSession,
   type Clock,
   chromium,
   firefox,
   webkit,
 } from "playwright-core";
-import type { Harness } from "../page/harness.ts";
+import type { Harness, ObservedEntry } from "../page/harness.ts";
 import { type ScenarioName, type Site, startSite } from "./site.ts";
 
 export const ENGINES = { chromium, firefox, webkit } satisfies Record<string, BrowserType>;
@@ -62,10 +63,50 @@ export function nativeFixture(): Fixture {
   };
 }
 
+/** Slot 1 (WebAuthn PRF) を持つ相互運用フィクスチャのうち、テストが使う項目。 */
+export interface PrfFixture {
+  /** Slot 1 の鍵導出に使う PRF の出力 (16 進数)。固定の値で、秘密ではない。 */
+  readonly prfSecretHex: string;
+  /** `fidelogic-cli export` が出力したエントリ。 */
+  readonly entries: readonly Record<string, unknown>[];
+}
+
+/** `v1-prf` のフィクスチャを読む。 */
+export function prfFixture(): PrfFixture {
+  const read = (name: string): unknown =>
+    JSON.parse(readFileSync(new URL(name, FIXTURE_DIR), "utf8"));
+  const { fixtures } = read("fixtures.json") as {
+    fixtures: { name: string; prf_secret_hex: string | null }[];
+  };
+  const found = fixtures.find((item) => item.name === "v1-prf");
+  assert.ok(found?.prf_secret_hex, "フィクスチャの検索に失敗。");
+  const { entries } = read("v1-prf.export.json") as {
+    entries: Record<string, unknown>[];
+  };
+  return { prfSecretHex: found.prf_secret_hex, entries };
+}
+
+/** CLI の export の 1 件を、ページが観測する形 ({@link ObservedEntry}) にする。 */
+export function expectedEntry(entry: Record<string, unknown>): ObservedEntry {
+  const expected: Record<string, string> = { id: entry["id"] as string };
+  for (const name of ["title", "username", "url", "password", "totp", "notes"]) {
+    const value = entry[name];
+    if (value !== undefined) {
+      expected[name] = value as string;
+    }
+  }
+  if (entry["updated_at"] !== undefined) {
+    expected["updatedAt"] = String(entry["updated_at"]);
+  }
+  return expected as unknown as ObservedEntry;
+}
+
 /** 開いたテストのページ。 */
 export interface TestPage {
   /** 配信する `vault.wasm` の SRI のハッシュ。 */
   readonly integrity: string;
+  /** ページの CDP のセッションを開く。Chromium だけで使える。 */
+  newCdpSession(): Promise<CDPSession>;
   /** ページの操作を呼び出す。 */
   call<K extends keyof Harness>(
     name: K,
@@ -82,6 +123,12 @@ export interface TestPage {
    * 時計は `install` の後も実時間で進む。進みを止めると、ページの操作の開始 (`setTimeout`) が止まる。
    */
   readonly clock: Clock;
+}
+
+/** ページを開く条件。 */
+export interface OpenOptions {
+  /** ページのホスト。WebAuthn を使うテストは、IP アドレスを RP ID にできないため `localhost` を指定する。 */
+  readonly host?: "127.0.0.1" | "localhost";
 }
 
 /** Worker の終了の通知を待つ上限 (ミリ秒)。 */
@@ -128,7 +175,11 @@ export async function removeHome(home: string): Promise<void> {
 export function describeEachEngine(
   title: string,
   body: (
-    open: (context: TestContext, scenario: ScenarioName) => Promise<TestPage>,
+    open: (
+      context: TestContext,
+      scenario: ScenarioName,
+      options?: OpenOptions,
+    ) => Promise<TestPage>,
     engine: EngineName,
   ) => void,
 ): void {
@@ -155,7 +206,7 @@ export function describeEachEngine(
         }
       });
 
-      body(async (context, scenario) => {
+      body(async (context, scenario, options) => {
         assert.ok(site && browser, "ブラウザの準備に失敗。");
         const browserContext = await browser.newContext();
         context.after(() => browserContext.close());
@@ -170,9 +221,10 @@ export function describeEachEngine(
           });
         });
         page.on("pageerror", (error) => pageErrors.push(error.message));
-        await page.goto(site.pageUrl(scenario));
+        await page.goto(site.pageUrl(scenario, options?.host));
         return {
           integrity: site.integrity,
+          newCdpSession: () => browserContext.newCDPSession(page),
           call: (name, ...args) =>
             page.evaluate(
               ([operation, values]) => {

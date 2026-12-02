@@ -128,31 +128,31 @@ pub const SLOT2_MIN_CODE_LEN: usize = 24;
 /// 整形済みリカバリーコード入力の許容最大バイト長 (512バイト)。
 const MAX_RECOVERY_CODE_INPUT_LEN: usize = 512;
 
-/// タイミング平滑化用ダミー演算で使用する固定ダミーパスワード (Slot 0)。
+/// 所要時間の差を小さくするためのダミー演算で使用する固定ダミーパスワード (Slot 0)。
 const DUMMY_SLOT0_PASSWORD: &[u8; 27] = b"fidelogic-dummy-password-v1";
 
-/// タイミング平滑化用ダミー演算で使用する固定ダミーソルト (Slot 0)。
+/// 所要時間の差を小さくするためのダミー演算で使用する固定ダミーソルト (Slot 0)。
 const DUMMY_SLOT0_SALT: [u8; SLOT0_SALT_LEN] = [0xA5; SLOT0_SALT_LEN];
 
-/// タイミング平滑化用ダミー演算で使用する固定ダミーソルト (Slot 1 / Slot 2)。
+/// 所要時間の差を小さくするためのダミー演算で使用する固定ダミーソルト (Slot 1 / Slot 2)。
 const DUMMY_HKDF_SALT: [u8; SLOT1_SALT_LEN] = [0x55; SLOT1_SALT_LEN];
 
-/// タイミング平滑化用ダミー演算で使用する固定ダミー入力鍵素材 (Slot 1 / Slot 2)。
+/// 所要時間の差を小さくするためのダミー演算で使用する固定ダミー入力鍵素材 (Slot 1 / Slot 2)。
 const DUMMY_HKDF_IKM: [u8; SLOT1_MIN_PRF_LEN] = [0x66; SLOT1_MIN_PRF_LEN];
 
-/// タイミング平滑化用ダミー演算で使用する固定ダミーリカバリーコード (Slot 2)。
+/// 所要時間の差を小さくするためのダミー演算で使用する固定ダミーリカバリーコード (Slot 2)。
 const DUMMY_RECOVERY_CODE: &[u8; 34] = b"DUMM-YREC-OVER-YCOD-E000-0000-0000";
 
-/// タイミング平滑化用ダミー AEAD 復号で使用する固定ダミーノンス。
+/// 所要時間の差を小さくするためのダミー AEAD 復号で使用する固定ダミーノンス。
 const DUMMY_NONCE: [u8; XCHACHA20_POLY1305_NONCE_LEN] = [0x5A; XCHACHA20_POLY1305_NONCE_LEN];
 
-/// タイミング平滑化用ダミー AEAD 復号で使用する固定ダミー暗号文。
+/// 所要時間の差を小さくするためのダミー AEAD 復号で使用する固定ダミー暗号文。
 const DUMMY_CIPHERTEXT: [u8; DEK_LEN] = [0x3C; DEK_LEN];
 
-/// タイミング平滑化用ダミー AEAD 復号で使用する固定ダミー認証タグ。
+/// 所要時間の差を小さくするためのダミー AEAD 復号で使用する固定ダミー認証タグ。
 const DUMMY_TAG: [u8; TAG_LEN] = [0xC3; TAG_LEN];
 
-/// タイミング平滑化用ダミー AEAD 復号フォールバックで使用するダミー KEK シード。
+/// 所要時間の差を小さくするためのダミー AEAD 復号フォールバックで使用するダミー KEK シード。
 const DUMMY_KEK_SEED: [u8; DEK_LEN] = [0x7E; DEK_LEN];
 
 /// Slot 1 の AEAD 関連データ (AAD) に付与するドメイン分離プレフィックス。
@@ -1393,6 +1393,17 @@ pub fn inspect_kek_slots(entries: &[KekSlotEntry]) -> KekSlots {
     slots
 }
 
+/// TLV の [`KekSlotEntry`] スライスの構成が、バックアップ不変条件を満たすかを判定する。
+///
+/// [`inspect_kek_slots`] の結果に [`KekSlots::satisfies_backup_invariant`] を適用する。
+/// Slot 1 (WebAuthn PRF) のエントリがある (破損や重複を含む) 構成では、
+/// 形式の検査に通る Slot 0 または Slot 2 が必要である。Slot 1 が無い構成は、常に満たす。
+/// Vault の保存の前に使う。読み込みと解錠では使わない。
+#[must_use]
+pub fn entries_satisfy_backup_invariant(entries: &[KekSlotEntry]) -> bool {
+    inspect_kek_slots(entries).satisfies_backup_invariant()
+}
+
 /// Vault 解錠試行時に呼び出し元が提示する各 KEK スロット向けの認証資格情報。
 ///
 /// 3種のスロット (Argon2id, WebAuthn PRF, リカバリーコード) のうちいずれかを指定して解錠を試みる。
@@ -1872,7 +1883,7 @@ impl VaultEngine {
 
     /// 指定スロットの FSM 遷移 (`Locked -> Unlocking -> Unlocked` / `Locked`) と復号を共通実行する内部ヘルパー。
     ///
-    /// 外部公開API境界におけるオラクル排除のため、内部詳細エラーは [`VaultError::mask_auth_error`] により
+    /// 外部公開API境界では、失敗の原因をエラーの種類から区別させないため、内部詳細エラーは [`VaultError::mask_auth_error`] により
     /// 単一の [`VaultError::AuthenticationFailed`] へ一様マスキングする。
     fn unlock_with_slot_fn<F>(&mut self, kind: SlotKind, unwrap_fn: F) -> Result<(), VaultError>
     where
@@ -1903,13 +1914,13 @@ impl VaultEngine {
     ///
     /// `Locked -> Unlocking -> Unlocked` の状態遷移を厳密に制御し、
     /// スロット無効時やフォーマット不正時も含めて資格情報に応じたダミー暗号演算を実行した上で、
-    /// オラクル排除のため単一の [`VaultError::AuthenticationFailed`] へ一様マスキングする。
+    /// 失敗の原因をエラーの種類から区別させないため、単一の [`VaultError::AuthenticationFailed`] へ一様マスキングする。
     ///
     /// # Errors
     ///
     /// - 現在の状態が `Locked` でない場合は [`VaultError::InvalidState`] を返す。
     /// - スロット無効, フォーマット不正, パラメータ不正, MAC 不一致などの認証失敗時は、
-    ///   オラクル排除のため単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
+    ///   失敗の原因をエラーの種類から区別させないため、単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
     pub fn unlock_with_entry(
         &mut self,
         entry: &KekSlotEntry,
@@ -1955,7 +1966,7 @@ impl VaultEngine {
     ///
     /// - 現在の状態が `Locked` でない場合は [`VaultError::InvalidState`] を返す。
     /// - スロット無効, フォーマット不正, KDF パラメータ不正, MAC 不一致などの認証失敗時は、
-    ///   オラクル排除のため単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
+    ///   失敗の原因をエラーの種類から区別させないため、単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
     pub fn unlock_with_slot0(
         &mut self,
         entry: &KekSlotEntry,
@@ -2011,7 +2022,7 @@ impl VaultEngine {
     ///
     /// - 現在の状態が `Locked` でない場合は [`VaultError::InvalidState`] を返す。
     /// - スロット無効, フォーマット不正, PRF 長不足, MAC 不一致などの認証失敗時は、
-    ///   オラクル排除のため単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
+    ///   失敗の原因をエラーの種類から区別させないため、単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
     pub fn unlock_with_slot1(
         &mut self,
         entry: &KekSlotEntry,
@@ -2040,7 +2051,7 @@ impl VaultEngine {
     ///
     /// - 現在の状態が `Locked` でない場合は [`VaultError::InvalidState`] を返す。
     /// - スロット無効, フォーマット不正, シークレット長不足, MAC 不一致などの認証失敗時は、
-    ///   オラクル排除のため単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
+    ///   失敗の原因をエラーの種類から区別させないため、単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
     pub fn unlock_with_slot2(
         &mut self,
         entry: &KekSlotEntry,
@@ -2110,7 +2121,7 @@ impl VaultEngine {
     ///
     /// - 状態が `Locked` でない場合は [`VaultError::InvalidState`] を返す。
     /// - スロット不在, 重複, フォーマット不正, MAC 不一致を含むすべての認証失敗は、
-    ///   オラクル排除のため [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
+    ///   失敗の原因をエラーの種類から区別させないため、[`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
     pub fn unlock_vault_with_password(
         &mut self,
         vault: &Vault,
@@ -2125,7 +2136,7 @@ impl VaultEngine {
     ///
     /// - 状態が `Locked` でない場合は [`VaultError::InvalidState`] を返す。
     /// - スロット不在, 重複, フォーマット不正, PRF 長不足, MAC 不一致を含むすべての認証失敗は、
-    ///   オラクル排除のため [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
+    ///   失敗の原因をエラーの種類から区別させないため、[`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
     pub fn unlock_vault_with_prf(
         &mut self,
         vault: &Vault,
@@ -2141,7 +2152,7 @@ impl VaultEngine {
     ///
     /// - 状態が `Locked` でない場合は [`VaultError::InvalidState`] を返す。
     /// - スロット不在, 重複, フォーマット不正, シークレット長不足, MAC 不一致を含むすべての認証失敗は、
-    ///   オラクル排除のため [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
+    ///   失敗の原因をエラーの種類から区別させないため、[`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
     pub fn unlock_vault_with_recovery(
         &mut self,
         vault: &Vault,
@@ -2247,7 +2258,7 @@ impl VaultEngine {
     ///
     /// - 状態が `Locked` でない場合は [`VaultError::InvalidState`] を返す。
     /// - スロット不在, 重複, フォーマット不正, 入力長/形式不正, MAC 不一致を含むすべての認証失敗は、
-    ///   オラクル排除のため単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
+    ///   失敗の原因をエラーの種類から区別させないため、単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
     pub fn unlock_vault_with_credential(
         &mut self,
         vault: &Vault,
@@ -2327,7 +2338,7 @@ impl VaultEngine {
             }
         }
 
-        // 全スロット平滑化モードでは、未提示のスロット種別にもダミー暗号演算を補完する。
+        // `include_missing_slot_kinds` が真の場合は、未提示のスロット種別にもダミー暗号演算を補完する。
         if include_missing_slot_kinds {
             for kind in [SlotKind::Argon2id, SlotKind::Prf, SlotKind::Recovery] {
                 if !seen_kinds[kind.as_slot_id() as usize] {
@@ -2369,7 +2380,7 @@ impl VaultEngine {
     ///
     /// - 状態が `Locked` でない場合は [`VaultError::InvalidState`] を返す。
     /// - `credentials` が空の場合や、すべての資格情報で解錠に失敗した場合は、
-    ///   オラクル排除のため単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
+    ///   失敗の原因をエラーの種類から区別させないため、単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
     pub fn unlock_vault_with_any(
         &mut self,
         vault: &Vault,
@@ -2392,7 +2403,7 @@ impl VaultEngine {
     ///
     /// - 状態が `Locked` でない場合は [`VaultError::InvalidState`] を返す。
     /// - `credentials` が空の場合や、すべての資格情報で解錠に失敗した場合は、
-    ///   オラクル排除のため単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
+    ///   失敗の原因をエラーの種類から区別させないため、単一の [`VaultError::AuthenticationFailed`] へ一様マスキングして返す。
     pub fn unlock_vault_with_all_slots(
         &mut self,
         vault: &Vault,
@@ -2961,7 +2972,7 @@ mod tests {
         assert_eq!(engine.slots().status(SLOT_ID_RECOVERY), SlotStatus::Unset);
 
         // 誤パスワードでの失敗時は Unlocking -> Locked に復帰し SafeState を維持しつつ、
-        // 外部境界オラクル排除のため単一の AuthenticationFailed を返す。
+        // 外部境界では、失敗の原因をエラーの種類から区別させないため、単一の AuthenticationFailed を返す。
         assert_eq!(
             engine.unlock_vault_with_password(&parsed_vault, b"wrong-pass"),
             Err(VaultError::AuthenticationFailed)

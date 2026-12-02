@@ -67,11 +67,12 @@ npm install https://github.com/<owner>/<repo>/releases/download/v<版>/fidelogic
 | :-- | :-- |
 | `index.js` と、ここに挙げていない JS | ページが読み込む SDK のモジュール。型定義 (`.d.ts`) が付く |
 | `worker.js` | セッションの Worker の入口。同じディレクトリのモジュールを読み込むため、単独では動かない |
+| `webauthn.js` | WebAuthn PRF の補助。`index.js` は読み込まない。使う場合だけ `@fidelogic/vault/webauthn` を読み込む。使わずに、アプリが `navigator.credentials` を直接呼んでもよい |
 | `node.js`、`node-port.js`、`node-worker.js` | Node.js 向けの入口と、`worker_threads` の Worker の入口。ブラウザ向けの入口からは読み込まない |
 | `vault.wasm` | `profile-vault` の本番ビルド |
 | `integrity.json` | `vault.wasm` の SHA-256 (16 進) と、SRI の書式の SHA-384 |
 
-パッケージ名では、入口の `@fidelogic/vault` のほかに、`@fidelogic/vault/node`、`@fidelogic/vault/worker.js`、`@fidelogic/vault/vault.wasm`、`@fidelogic/vault/integrity.json` を参照できる。
+パッケージ名では、入口の `@fidelogic/vault` のほかに、`@fidelogic/vault/node`、`@fidelogic/vault/webauthn`、`@fidelogic/vault/worker.js`、`@fidelogic/vault/vault.wasm`、`@fidelogic/vault/integrity.json` を参照できる。
 
 `vault.wasm` は、C ABI の版を `fidelogic_wasm_abi_version` で返す。セッションの Worker は、インスタンス化の直後に SDK が想定する版と照らし、一致しなければ起動の失敗 (`SessionWorkerError` の `startFailed`) にする。このため、`worker.js` と `vault.wasm` は同じ版のパッケージのものを組み合わせる。起動の失敗の原因が版の不一致であることは、コードから分からない。
 
@@ -214,7 +215,7 @@ SDK が消去するのは、SDK が受け取る秘密の `Uint8Array` と、コ�
 | 項目 | 既定値 | 内容 |
 | :-- | :-- | :-- |
 | `idleLimitMs` | 300000 (5 分) | 無操作の上限 (ミリ秒)。エントリの操作を行うたびに、経過は 0 に戻る |
-| `reauthWindowMs` | 60000 (1 分) | 再認証の有効期間 (ミリ秒)。特権操作 (`changePassword`) は、再認証からこの間だけ行える |
+| `reauthWindowMs` | 60000 (1 分) | 再認証の有効期間 (ミリ秒)。特権操作 (`changePassword`、`addPrfSlot`、`removePrfSlot`) は、再認証からこの間だけ行える |
 | `maxReauthFailures` | 5 | 再認証の連続失敗の上限。上限に達すると施錠する |
 | `singleUseReauth` | `false` | `true` なら、1 回の再認証で特権操作を 1 回だけ許す |
 | `lockOnHidden` | `false` | タブが隠れたときに施錠するか |
@@ -233,7 +234,7 @@ await session.reauthWithPassword(currentPassword);
 await session.changePassword(newPassword);
 ```
 
-- 期限などで自動で施錠された後、そのセッションの操作は `SessionWorkerError` (`closed`) で失敗する。Vault は、保管先から読み直して `openVault` し直す。`seal` していない変更 (追加、更新、削除、`changePassword`) は、施錠で失われる。保存の頻度は、`idleLimitMs` に合わせて決める
+- 期限などで自動で施錠された後、そのセッションの操作は `SessionWorkerError` (`closed`) で失敗する。Vault は、保管先から読み直して `openVault` し直す。`seal` していない変更 (追加、更新、削除、`changePassword`、`addPrfSlot`、`removePrfSlot`) は、施錠で失われる。保存の頻度は、`idleLimitMs` に合わせて決める
 - `changePassword` は、マスターパスワードのスロットだけを新しいパスワードで包み直す。DEK は変わらない。結果を保管先へ書くには、これまでどおり `seal` を呼ぶ。保管先の古い Vault は、古いパスワードで開けるままになる。DEK が同じため、変更前の Vault の複製と古いパスワードを持つ者は、その複製から DEK を得て、変更後の Vault の内容も復号できる。古いパスワードの漏洩に備える場合は、パスワードの変更ではなく、DEK を入れ替える手段 (CLI の `rotate-key --full-dek`。既定の `--kek-only` は DEK を変えない。SDK には無い) を使う
 - 再認証の資格情報は、マスターパスワード (`reauthWithPassword`) かリカバリーコード (`reauthWithRecoveryCode`) である。再認証に失敗する原因は区別されない
 - Wasm が経過を知るのは、SDK が通知したときだけである。通知は 1 秒ごとのため、期限を過ぎてから施錠されるまで、最大で約 1 秒かかる。その間に行った操作は、期限の前の操作として扱われる。ブラウザがタイマーを抑制するバックグラウンドのタブでは、施錠はさらに遅れる。タブが表示に戻ったときは、すぐに通知する
@@ -243,6 +244,93 @@ await session.changePassword(newPassword);
 - この見張りの処理 (タイマーとページの出来事の購読) は、Rocq の証明と Wasm の逆アセンブル検査の対象外である。期限の判定そのもの (Wasm の側) は、証明のモデルに対応する。範囲は [保証の範囲](assurance-scope.md) にある
 - サンプルは、`pagehide` での施錠を自前でも行う。SDK の自動施錠と重複しても、施錠は 1 回だけ行われる
 - サンプルは `onLocked` を購読し、自動で施錠された場合に、ユーザーの施錠と同じ後始末 (施錠の画面、DOM の消去、ロックの解放) を行う。状態の表示には、理由と、保存していない変更が失われたことを出す。期限などの設定の画面は持たず、既定 (無操作 5 分) のままである
+
+## WebAuthn PRF (Slot 1)
+
+Vault の DEK を包むスロットのうち、Slot 1 は WebAuthn の PRF 拡張の出力を鍵素材にする。この SDK は `navigator.credentials` を呼ばない。WebAuthn の実行はアプリが行い、SDK は、PRF の評価に渡す salt と、得た出力の受け渡しだけを担う。
+
+| API | 内容 |
+| :-- | :-- |
+| `generatePrfSalt()` | 32 バイトの乱数を返す。PRF の評価と `addPrfSlot` へ、同じ値を渡す。秘密ではない |
+| `session.prfSalt()` | 施錠中のセッションの Slot 1 の salt を返す。解錠のための PRF の評価に使う。Vault のファイルに平文で入っている値で、秘密ではない |
+| `session.unlockWithPrf(prfOutput)` | PRF の出力で解錠する |
+| `session.addPrfSlot(prfOutput, salt)` | Slot 1 を追加する。既にある場合は置き換える。再認証が要る |
+| `session.removePrfSlot()` | Slot 1 を取り除く。再認証が要る。Slot 1 が無い場合は、何も変えずに成功する |
+
+```ts
+// 登録 (解錠した後)。PRF の評価と `addPrfSlot` に、同じ salt を渡す。
+const salt = generatePrfSalt();
+const prfOutput = await evaluatePrf(salt); // アプリが WebAuthn で行い、32 バイト以上の出力を Uint8Array で得る
+await session.reauthWithPassword(password);
+await session.addPrfSlot(prfOutput, salt); // prfOutput は、呼び出しの中でゼロで上書きされる
+const sealed = await session.seal(storedEpoch);
+
+// 解錠 (施錠中)。
+const locked = await client.openVault(storedBytes);
+const challengeSalt = await locked.prfSalt();
+await locked.unlockWithPrf(await evaluatePrf(challengeSalt));
+```
+
+- PRF の出力は 32 バイト以上、salt は 32 バイトである。外れた場合、`addPrfSlot` は `invalidParameter` で、Vault は変わらない
+- 解錠に失敗した原因は区別されない。32 バイト未満の出力、別のパスキーの出力、Slot 1 の無い Vault は、どれも `authenticationFailed` である。`prfSalt` は、Slot 1 が無い Vault と、解錠済みのセッションで `invalidState` になる。解錠の前に `prfSalt` で、PRF での解錠を試せるかを調べられる
+- 追加と削除は、パスワードの変更と同じ特権操作で、再認証の有効期間 (`reauthWindowMs`) の中だけ行える。再認証が無いか有効期間の外の場合は `invalidState` で、Vault は変わらない。追加と削除はセッションの中の Vault にだけ反映するため、結果を保管先へ書くには `seal` を呼ぶ
+- Slot 1 があるとき、健全な Slot 0 (マスターパスワード) か Slot 2 (リカバリーコード) の少なくとも一方が必要である。追加の結果がこれを満たさない場合は、`invalidState` で拒否する。パスキーを失っても、他のスロットで解錠できる
+- PRF の出力は、`unlockWithPrf` と `addPrfSlot` の呼び出しの中でゼロで上書きする。Worker へは複製を転送し、Worker は受け取った領域を消去する。認証器、OS、ブラウザの内部にある出力の複製は、この SDK では消せない
+- Slot 0 と Slot 2 が無く、Slot 1 だけがあるファイルでの動作は、実ファイルでは確かめていない。追加を拒否する条件は Wasm 側にあり、この SDK のテストは、Slot 0 を持つ Vault での追加と削除だけを対象にしている
+
+### WebAuthn の呼び出し
+
+アプリは、登録 (`create()`) と解錠 (`get()`) で `navigator.credentials` を呼ぶ。呼び出しで間違えやすい点を引き受ける補助が、サブパス `@fidelogic/vault/webauthn` にある。`@fidelogic/vault` の入口は、この補助を読み込まない。使わずに、アプリが直接呼んでもよい。
+
+| API | 内容 |
+| :-- | :-- |
+| `probePrfSupport()` | `PublicKeyCredential.getClientCapabilities()` の `extension:prf` を、`available`、`unavailable`、`unknown` で返す。助言であり、例外は投げない |
+| `prfCreateOptions(options, salt)` | `create()` の `publicKey` に、`extensions.prf.eval.first` と `authenticatorSelection.userVerification: "required"` を足した複製を返す |
+| `prfGetOptions(options, salt)` | `get()` の `publicKey` に、`extensions.prf.eval.first` と `userVerification: "required"` を足した複製を返す |
+| `readPrfOutput(credential)` | `create()` か `get()` の結果から、PRF の出力を `Uint8Array` で取り出す。無い場合は `undefined` |
+
+```ts
+import { generatePrfSalt } from "@fidelogic/vault";
+import { prfCreateOptions, prfGetOptions, readPrfOutput } from "@fidelogic/vault/webauthn";
+
+// 登録。`create()` の結果に出力があれば、それを使う。無い認証器では、同じ salt で `get()` を呼んで評価する。
+const salt = generatePrfSalt();
+const registration: PublicKeyCredentialCreationOptions = { challenge, rp, user, pubKeyCredParams };
+const created = (await navigator.credentials.create({
+  publicKey: prfCreateOptions(registration, salt),
+})) as PublicKeyCredential;
+const prfOutput = readPrfOutput(created) ?? (await evaluateWithGet(created.rawId, salt));
+await session.reauthWithPassword(password);
+await session.addPrfSlot(prfOutput, salt); // prfOutput は、呼び出しの中でゼロで上書きされる
+
+// 解錠。Slot 1 は資格情報の ID を持たないため、アプリが保管しておき、`allowCredentials` に渡す。
+async function evaluateWithGet(credentialId: BufferSource, challengeSalt: Uint8Array): Promise<Uint8Array> {
+  const request: PublicKeyCredentialRequestOptions = {
+    challenge: freshChallenge(),
+    allowCredentials: [{ type: "public-key", id: credentialId }],
+  };
+  const assertion = (await navigator.credentials.get({
+    publicKey: prfGetOptions(request, challengeSalt),
+  })) as PublicKeyCredential;
+  const output = readPrfOutput(assertion);
+  if (output === undefined) {
+    throw new Error("PRF の出力が得られませんでした。");
+  }
+  return output;
+}
+const locked = await client.openVault(storedBytes);
+await locked.unlockWithPrf(await evaluateWithGet(storedCredentialId, await locked.prfSalt()));
+```
+
+- `userVerification` は、`create()` と `get()` の両方で `required` にそろえる。補助は、渡された指定を `required` に置き換える。食い違うと、認証器が別の内部の秘密を使い、同じ salt でも別の出力になりうる (Chromium の課題 40140659)。この挙動は、仮想認証器が区別しないため、このリポジトリのテストでは確かめていない
+- 能力の判定は助言である。`getClientCapabilities()` は、対応する認証器を `false` と報告する提供元と、対応しないのに `true` と報告する提供元がある。Chromium 159 では、PRF に対応しない仮想認証器でも `true` と報告されることを測った。登録と解錠は、報告によらず試し、`readPrfOutput` が `undefined` を返した場合や、`unlockWithPrf` が失敗した場合の案内を用意する。登録時の `prf.enabled` も、登録後の評価の成功を保証しない
+- 補助は、`salt` が 32 バイトの `Uint8Array` でない場合に、`TypeError` か `RangeError` を投げる。DOM の型には依存せず、渡された指定の型を保つ。型を保つため、`PublicKeyCredentialCreationOptions` のように型を付けた変数で渡す。リテラルを直接渡すと、`"public-key"` が `string` に広がる場合がある
+- `readPrfOutput` は、出力を複製せず、ブラウザが返した領域を指す `Uint8Array` を返す。`addPrfSlot` と `unlockWithPrf` がゼロで上書きすると、ブラウザが返した領域も消える。同じ資格情報から 2 回取り出さない。Chromium では、`getClientExtensionResults()` が毎回同じ領域を返すため、消去の後の 2 回目はゼロだけの出力になる
+- 認証器、OS、ブラウザ、パスキーの提供元の内部にある出力の複製は、この SDK では消せない。補助も、`salt` を複製せず、渡された値のまま保つ
+- WebKit には、PRF に関する不具合の報告がある。外部のセキュリティキーでは、WebKit Bug 311099 により、復号されていない値が `results.first` に入ることがあった (Safari Technology Preview 241 で修正されたと報告されている。安定版への取り込みは確かめていない)。PIN の入力を省くキーで `get()` が `null` を返す WebKit Bug 314934 も報告されている (ソースは確かめていない)。PRF の出力と暗号文は、バイトから区別できないため、SDK は検知できない。解錠に失敗しても Slot 0 か Slot 2 で解錠できるように、パスワードかリカバリーコードを常に残す
+- `prfUsageDetails` は、W3C の Passkey Endpoints (Working Draft) で、RP が `.well-known` に置く、PRF の利用の説明ページの URL である。SDK の API ではなく、アプリが自分のサイトに置く情報である
+- パスキーを削除すると、PRF の内部の秘密も失われ、Slot 1 では解錠できなくなる。WebAuthn の Signal API をアプリが誤って呼ぶと、ブラウザやパスキーの提供元が、有効なパスキーを隠すか削除する場合がある。`signalUnknownCredential` で Slot 1 のパスキーを「不明」と通知しない。`signalAllAcceptedCredentials` に渡す資格情報の ID の一覧に、Slot 1 のパスキーの ID を入れ忘れない (一覧に無いパスキーは、無効と扱われうる)。この SDK は Signal API を呼ばない
+- 複数のパスキーの登録と、資格情報の ID の保管は、この SDK の範囲外である。Slot 1 に入る PRF の出力は 1 つで、`addPrfSlot` は既存の Slot 1 を置き換える
 
 ## Spectre 系への備え (COOP / COEP)
 
@@ -306,14 +394,17 @@ SDK とサンプルの挙動は `packages/vault/browser-test/` の実ブラウ�
 - `policy.test.ts`: CSP に `'wasm-unsafe-eval'` が無い場合の失敗、Worker の CSP の違い、Trusted Types の強制で既定の Worker の生成が失敗すること
 - `sample.test.ts`: 上の CSP、Trusted Types の強制、COOP / COEP の下でのサンプルの操作、`crossOriginIsolated`、タブ間の排他、`rollbackDetected`、書き込みの失敗からの保存し直し、無操作の期限での自動施錠 (施錠の画面、平文と入力の消去、ロックの解放、開き直し。時計は Playwright の `clock` で進める)
 - `sample-store.test.ts`: 保管先の世代の照合、OPFS の途中で切れたファイルの読み飛ばし、ロックの取得と解放、保存の手順
+- `prf.test.ts`: 実ブラウザで、`v1-prf.fvl` の PRF での解錠と、新しい Vault への Slot 1 の追加から保存、開き直し、PRF での解錠までに、渡した配列の消去と転送した領域の長さを確かめる。WebAuthn は使わない
+- `webauthn.test.ts`: Chromium の仮想認証器 (PRF 対応) で、補助を通した `navigator.credentials` の登録、Slot 1 の追加、保存、開き直し、`get()` の出力での解錠までに加え、別のパスキーでの解錠の拒否、`create()` が出力を返さない場合の `get()` での評価 (結果から出力を取り除いて模す)、補助が作った `userVerification: "required"` と salt が実際の呼び出しに渡ること、PRF に対応しない認証器での `undefined` を確かめる。CDP の仮想認証器を使うため、Chromium だけで実行する。本物のパスキーと外部のセキュリティキー、`userVerification` の食い違いで出力が変わる挙動は確かめていない (仮想認証器は区別しない)
 - `timing.test.ts`: 無操作の期限での施錠と Worker の停止、壁時計だけが進む場合 (スリープを模す) の施錠、再認証の前と有効期間の後のパスワードの変更の拒否、再認証の後の変更から保存、開き直し、新しいパスワードでの解錠、連続失敗での施錠、`lockOnHidden` と `pagehide`。時計は Playwright の `clock` で進める。ページの出来事は、`visibilityState` の差し替えと、`visibilitychange`、`pagehide` の発火で起こす (タブの切り替えそのものではない)
 
-モバイルのブラウザ、CDN からの配信、別のオリジンのリソースを使うページでは確かめていない。
+モバイルのブラウザ、CDN からの配信、別のオリジンのリソースを使うページ、本物のパスキーと外部のセキュリティキー、Firefox と WebKit の実際の WebAuthn では確かめていない。
 
 Node.js での挙動は、`packages/vault/test/` のテスト (Node.js 24) と、CI の Node.js 22.0.0 での確認で確かめている。
 
 - `session-integration.test.ts`、`client-integration.test.ts`: 配布する `worker_threads` の入口と送受信口で、本番ビルドの Wasm を使った一連の操作、故障 (トラップ、応答しない Worker、非同期の例外、処理されない拒否) の扱い
 - `client-integration.test.ts` (無操作の期限の節): 本番ビルドの Wasm で、期限の施錠、無操作の経過のリセット、再認証の窓の境界、連続失敗での施錠、パスワードの変更から保存と開き直しまで、1 回で使い切る再認証
 - `timing.test.ts`: 設定の検査、経過時間の通知 (2 つの時計、失敗した通知の取り戻し、重複の抑止)、ページの出来事 (表示、隠れる、`pagehide`)、Wasm の施錠の通知を受けた Worker の停止。時計とページの出来事は、テストで差し替えた偽の実装で確かめた。実ブラウザでのタイマーの抑制は確かめていない
+- `prf-integration.test.ts`: 本番ビルドの Wasm で、`v1-prf.fvl` の PRF での解錠 (31 バイトと誤った 32 バイトの失敗を含む)、新しい Vault への Slot 1 の追加から保存、開き直し、PRF での解錠まで、置き換えと削除、再認証の有効期間の境界、渡した配列の消去と転送した領域の長さ、線形メモリに PRF の出力が残らないこと。WebAuthn は使わず、出力は固定の値か乱数で与える
 - `node.test.ts`: 送受信口が、例外と Worker のスレッドの終了を内容を渡さない故障にすること
 - `package.test.ts`: 組み立てた配布物をパッケージ名で読み込み、`scripts/check-node.mjs` で一連の操作を行う

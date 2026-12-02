@@ -1430,6 +1430,78 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_unlock_recovery_code(
 }
 
 #[cfg(feature = "profile-vault")]
+/// 施錠状態のセッションを、WebAuthn PRF の出力で解錠する外部 C ABI エクスポート関数。
+///
+/// 入力は PRF の出力そのもので、正準化しない。Slot 1 で解錠してから、全エントリとマニフェストを認証する。
+/// 対象のスロットが無い場合と無効な場合は、同じ種類のダミーの演算を行う。
+/// PRF の出力の長さの不正 (32 バイト未満)、認証、解錠の失敗はすべて `4` にそろえ、
+/// セッションは DEK を消去して施錠状態へ戻す。ポインタの範囲の誤りだけが `1` である。
+///
+/// `prf_ptr` の領域は、結果によらず戻る前にゼロ消去する (ポインタの検証に失敗した場合を除く)。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `prf_ptr` は `prf_len` バイトの読み書き可能な領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `prf_ptr`, `prf_len`: WebAuthn PRF の出力。登録時と同じ salt ([`fidelogic_wasm_vault_prf_salt`]) で評価した値。
+///
+/// # Returns
+///
+/// [`fidelogic_wasm_vault_unlock_password`] と同じ。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_unlock_prf(
+    handle: u32,
+    prf_ptr: *mut u8,
+    prf_len: usize,
+) -> u32 {
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    unsafe { unlock_session(handle, prf_ptr, prf_len, session::unlock_with_prf) }
+}
+
+#[cfg(feature = "profile-vault")]
+/// 施錠状態のセッションの Slot 1 から、PRF の評価に使う salt を取り出す外部 C ABI エクスポート関数。
+///
+/// salt は Vault のファイルに平文で入っており、秘密ではない。ホストは、この値を WebAuthn の
+/// `prf.eval.first` に渡して PRF の出力を得て、[`fidelogic_wasm_vault_unlock_prf`] に渡す。
+/// 失敗した場合は、出力先を変えない。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `salt_out` は 32 バイトの書き込み可能な領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `salt_out`: salt (32 バイト) の出力先。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 取り出しに成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): 出力先の検証の失敗。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、施錠状態でない、表が使用中。
+///   Slot 1 が無い場合と、重複や破損で使えない場合も、この値になる。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_prf_salt(
+    handle: u32,
+    salt_out: *mut [u8; fidelogic_core::slots::SLOT1_SALT_LEN],
+) -> u32 {
+    let handle = handle_table::SessionHandle::from_raw(handle);
+    status_of(checked_out_param(salt_out).and_then(|out| {
+        with_sessions(|sessions| {
+            let salt = session::prf_salt(sessions, handle)?;
+            // SAFETY: 出力先は検証済みで、書き込める領域であることは呼び出し元が保証する。
+            unsafe { out.write(salt) };
+            Ok(())
+        })
+    }))
+}
+
+#[cfg(feature = "profile-vault")]
 /// 解錠状態のセッションのマスターパスワード (Slot 0) を変える外部 C ABI エクスポート関数。
 ///
 /// 特権操作で、直前の再認証 ([`fidelogic_wasm_vault_reauth_password`] または
@@ -1482,6 +1554,146 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_change_password(
             },
         )
     }
+}
+
+#[cfg(feature = "profile-vault")]
+/// 解錠状態のセッションに、WebAuthn PRF のスロット (Slot 1) を追加する外部 C ABI エクスポート関数。
+///
+/// 特権操作で、直前の再認証 ([`fidelogic_wasm_vault_reauth_password`] または
+/// [`fidelogic_wasm_vault_reauth_recovery_code`]) からの経過が窓 ([`fidelogic_wasm_vault_set_timing`]) 未満の場合だけ実行する。
+/// DEK は変えず、Slot 1 だけを、PRF の出力と salt から作り、セッションの Vault に置く。
+/// Slot 1 が既にある場合は置き換える。Slot 1 以外のスロットとヘッダーは変えない。
+/// ファイルへの書き出しは、次の [`fidelogic_wasm_vault_seal`] が行う。
+/// ノンスはホストの `env.fidelogic_host_random` から読む。
+///
+/// 追加の結果が、バックアップ不変条件 (Slot 1 があるとき、健全な Slot 0 か Slot 2 がある) を満たさない場合は拒否する。
+/// 失敗した場合は、セッションの Vault も、再認証の有効期間も変わらない。
+/// 成功すると無操作の経過を 0 に戻し、1 回で使い切る設定では再認証を失効させる。
+///
+/// `prf_ptr` の領域は、結果によらず戻る前にゼロ消去する (その領域のポインタの検証に失敗した場合を除く)。
+/// `salt_ptr` の領域は変えない。
+///
+/// # Safety
+///
+/// 呼び出し元は以下の事前条件を満たさなければならない。
+/// - `prf_ptr` は `prf_len` バイトの読み書き可能な領域を指していること。
+/// - `salt_ptr` は `salt_len` バイトの読み取り可能な領域を指していること。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+/// - `prf_ptr`, `prf_len`: WebAuthn PRF の出力。32 バイト以上。
+/// - `salt_ptr`, `salt_len`: PRF の評価に使った salt。32 バイト。ホストが生成して登録時に使った値である。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 追加に成功。
+/// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタの検証の失敗、2 つの領域の重なり。
+/// - `2` ([`WasmStatusCode::InvalidParameter`]): PRF の出力が 32 バイト未満、salt が 32 バイトでない。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): 鍵導出または暗号化の失敗。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、解錠状態でない、再認証が無いか窓の外、
+///   追加がバックアップ不変条件を満たさない、表が使用中。
+/// - `7` ([`WasmStatusCode::SystemError`]): 乱数の取得の失敗。ネイティブのビルドでは、ここまで進むと常にこの値になる。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fidelogic_wasm_vault_add_prf_slot(
+    handle: u32,
+    prf_ptr: *mut u8,
+    prf_len: usize,
+    salt_ptr: *const u8,
+    salt_len: usize,
+) -> u32 {
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    unsafe {
+        vault_add_prf_slot_with(
+            &SESSIONS,
+            handle,
+            (prf_ptr, prf_len),
+            (salt_ptr, salt_len),
+            fill_random,
+        )
+    }
+}
+
+/// [`fidelogic_wasm_vault_add_prf_slot`] の本体。表と乱数源を受け取る。
+///
+/// # Safety
+///
+/// - `prf` は、検証に通る場合は読み書き可能な領域を指していること。
+/// - `salt` は、検証に通る場合は読み取り可能な領域を指していること。
+#[cfg(feature = "profile-vault")]
+unsafe fn vault_add_prf_slot_with<R>(
+    table: &exclusive::TryLock<session::SessionTable>,
+    handle: u32,
+    prf: (*mut u8, usize),
+    salt: (*const u8, usize),
+    fill_random: R,
+) -> u32
+where
+    R: FnMut(&mut [u8]) -> Result<(), fidelogic_core::error::SystemError>,
+{
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    let prf = match unsafe { slice_from_raw_parts_mut_checked(prf.0, prf.1) } {
+        Ok(prf) => prf,
+        Err(code) => return code.as_u32(),
+    };
+    // SAFETY: 領域の条件は呼び出し元が保証する。
+    let result = match unsafe { slice_from_raw_parts_checked(salt.0, salt.1) } {
+        Ok(salt) if ranges_overlap(prf.as_ptr(), prf.len(), salt.as_ptr(), salt.len()) => {
+            Err(WasmStatusCode::InvalidPointer)
+        }
+        Ok(salt) => {
+            let handle = handle_table::SessionHandle::from_raw(handle);
+            with_table(table, |sessions| {
+                session::add_prf_slot(sessions, handle, prf, salt, fill_random)
+            })
+        }
+        Err(code) => Err(code),
+    };
+    fidelogic_core::zeroize::volatile_zeroize(prf);
+    status_of(result)
+}
+
+#[cfg(feature = "profile-vault")]
+/// 解錠状態のセッションから、WebAuthn PRF のスロット (Slot 1) を取り除く外部 C ABI エクスポート関数。
+///
+/// 特権操作で、再認証の条件は [`fidelogic_wasm_vault_add_prf_slot`] と同じである。
+/// Slot 1 以外のスロットとヘッダーは変えず、マニフェストを作り直す。
+/// Slot 1 が無い場合は、Vault を変えずに成功する。
+/// ファイルへの書き出しは、次の [`fidelogic_wasm_vault_seal`] が行う。
+///
+/// 取り除いた後に健全なスロットが 1 つも残らない場合は拒否する。
+/// 失敗した場合は、セッションの Vault も、再認証の有効期間も変わらない。
+///
+/// # Args
+///
+/// - `handle`: [`fidelogic_wasm_vault_open`] が返したハンドル。
+///
+/// # Returns
+///
+/// - `0` ([`WasmStatusCode::Success`]): 削除に成功 (Slot 1 が無かった場合を含む)。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): 暗号化の失敗。
+/// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、解錠状態でない、再認証が無いか窓の外、
+///   健全なスロットが残らない、表が使用中。
+/// - `7` ([`WasmStatusCode::SystemError`]): 乱数の取得の失敗。ネイティブのビルドでは、Slot 1 があると常にこの値になる。
+#[unsafe(no_mangle)]
+pub extern "C" fn fidelogic_wasm_vault_remove_prf_slot(handle: u32) -> u32 {
+    vault_remove_prf_slot_with(&SESSIONS, handle, fill_random)
+}
+
+/// [`fidelogic_wasm_vault_remove_prf_slot`] の本体。表と乱数源を受け取る。
+#[cfg(feature = "profile-vault")]
+fn vault_remove_prf_slot_with<R>(
+    table: &exclusive::TryLock<session::SessionTable>,
+    handle: u32,
+    fill_random: R,
+) -> u32
+where
+    R: FnMut(&mut [u8]) -> Result<(), fidelogic_core::error::SystemError>,
+{
+    let handle = handle_table::SessionHandle::from_raw(handle);
+    status_of(with_table(table, |sessions| {
+        session::remove_prf_slot(sessions, handle, fill_random)
+    }))
 }
 
 #[cfg(feature = "profile-vault")]
@@ -4066,5 +4278,203 @@ mod session_export_tests {
 
         drop(guard);
         assert_eq!(with_sessions(|_| Ok(1)), Ok(1), "解放後の表の取得に失敗。");
+    }
+}
+
+/// PRF のスロットの追加と削除のエクスポートの本体を、テスト専用の表と乱数源で確かめる単体テスト。
+///
+/// ネイティブのビルドには乱数源が無く、公開のエクスポートは成功まで進めない。
+/// ポインタの検証、引数の受け渡し、入力の消去は、この本体を通して確かめる。
+#[cfg(all(test, feature = "profile-vault"))]
+mod prf_export_tests {
+    use super::*;
+    use alloc::vec::Vec;
+    use fidelogic_core::Argon2Params;
+    use fidelogic_core::error::SystemError;
+
+    type Table = exclusive::TryLock<session::SessionTable>;
+
+    const PASSWORD: &[u8] = b"password";
+    /// 乱数が全ビット 0 のリカバリーコードの正準形。
+    const CODE: &[u8; 30] = b"FL0000000000000000000000000014";
+    const PRF_SECRET: [u8; 32] = [0xA5; 32];
+    const PRF_SALT: [u8; 32] = [0x3C; 32];
+
+    const SUCCESS: u32 = WasmStatusCode::Success as u32;
+    const INVALID_POINTER: u32 = WasmStatusCode::InvalidPointer as u32;
+    const INVALID_STATE: u32 = WasmStatusCode::InvalidState as u32;
+    const SYSTEM_ERROR: u32 = WasmStatusCode::SystemError as u32;
+
+    /// 呼び出しのたびに異なる値で埋める乱数源。
+    fn source() -> impl FnMut(&mut [u8]) -> Result<(), SystemError> {
+        let mut calls = 0u8;
+        move |destination| {
+            calls = calls.wrapping_add(1);
+            destination.fill(calls);
+            Ok(())
+        }
+    }
+
+    fn failing(_: &mut [u8]) -> Result<(), SystemError> {
+        Err(SystemError::EntropySourceFailed)
+    }
+
+    /// 開いて解錠し、パスワードで再認証した、テスト専用の表とハンドル。
+    fn reauthenticated_table() -> (Table, u32) {
+        let Ok(vault) =
+            fidelogic_core::create_vault(PASSWORD, CODE, &Argon2Params::fast_test(), source())
+        else {
+            panic!("Vault の作成に失敗。");
+        };
+        let table = Table::new(session::SessionTable::new());
+        let handle = with_table(&table, |sessions| {
+            let handle = session::open(sessions, &vault)?;
+            session::unlock_with_password(sessions, handle, PASSWORD)?;
+            session::reauth_with_password(sessions, handle, PASSWORD)?;
+            Ok(handle.as_raw())
+        });
+        match handle {
+            Ok(handle) => (table, handle),
+            Err(code) => panic!("準備に失敗: {code:?}"),
+        }
+    }
+
+    /// 追加を呼び、状態コードと、呼び出し後の PRF の入力を返す。
+    fn add(
+        table: &Table,
+        handle: u32,
+        prf: &[u8],
+        salt: &[u8],
+        fill: impl FnMut(&mut [u8]) -> Result<(), SystemError>,
+    ) -> (u32, Vec<u8>) {
+        let mut prf = prf.to_vec();
+        // SAFETY: `prf` は読み書き可能、`salt` は読み取り可能な領域で、重ならない。
+        let status = unsafe {
+            vault_add_prf_slot_with(
+                table,
+                handle,
+                (prf.as_mut_ptr(), prf.len()),
+                (salt.as_ptr(), salt.len()),
+                fill,
+            )
+        };
+        (status, prf)
+    }
+
+    /// 施錠して、施錠中の salt と PRF での解錠の結果を返す。
+    fn lock_and_probe(
+        table: &Table,
+        handle: u32,
+        prf: &[u8],
+    ) -> (Result<[u8; 32], WasmStatusCode>, Result<(), WasmStatusCode>) {
+        let handle = handle_table::SessionHandle::from_raw(handle);
+        let locked = with_table(table, |sessions| sessions.lock(handle));
+        assert_eq!(locked, Ok(()), "施錠に失敗。");
+        let salt = with_table(table, |sessions| session::prf_salt(sessions, handle));
+        let unlocked = with_table(table, |sessions| {
+            session::unlock_with_prf(sessions, handle, prf)
+        });
+        (salt, unlocked)
+    }
+
+    fn is_cleared(buffer: &[u8]) -> bool {
+        buffer.iter().all(|&byte| byte == 0)
+    }
+
+    #[test]
+    fn test_add_passes_prf_and_salt_to_the_right_slot_fields_and_clears_prf() {
+        let (table, handle) = reauthenticated_table();
+        let (status, prf_after) = add(&table, handle, &PRF_SECRET, &PRF_SALT, source());
+        assert_eq!(status, SUCCESS, "追加に失敗。");
+        assert!(is_cleared(&prf_after), "成功した PRF の入力の消去に失敗。");
+
+        // PRF の出力と salt の取り違えは、salt の不一致か、解錠の失敗になる。
+        let (salt, unlocked) = lock_and_probe(&table, handle, &PRF_SECRET);
+        assert_eq!(salt, Ok(PRF_SALT), "記録された salt の確認に失敗。");
+        assert_eq!(unlocked, Ok(()), "PRF の出力での解錠に失敗。");
+    }
+
+    #[test]
+    fn test_add_with_failing_randomness_clears_prf_and_keeps_vault() {
+        let (table, handle) = reauthenticated_table();
+        let (status, prf_after) = add(&table, handle, &PRF_SECRET, &PRF_SALT, failing);
+        assert_eq!(status, SYSTEM_ERROR, "乱数の失敗の報告に失敗。");
+        assert!(is_cleared(&prf_after), "失敗した PRF の入力の消去に失敗。");
+        let (salt, unlocked) = lock_and_probe(&table, handle, &PRF_SECRET);
+        assert_eq!(salt, Err(WasmStatusCode::InvalidState), "Slot 1 が増えた。");
+        assert_eq!(unlocked, Err(WasmStatusCode::AuthenticationFailed));
+    }
+
+    #[test]
+    fn test_add_clears_prf_for_invalid_handle_and_busy_table() {
+        let (table, handle) = reauthenticated_table();
+        let (status, prf_after) = add(&table, 0, &PRF_SECRET, &PRF_SALT, source());
+        assert_eq!(status, INVALID_STATE, "値 0 のハンドルの拒否に失敗。");
+        assert!(
+            is_cleared(&prf_after),
+            "拒否された PRF の入力の消去に失敗。"
+        );
+
+        // 表が使用中の場合も、PRF の入力を消去する。
+        let Some(guard) = table.try_lock() else {
+            panic!("表の取得に失敗。");
+        };
+        let (status, prf_after) = add(&table, handle, &PRF_SECRET, &PRF_SALT, source());
+        drop(guard);
+        assert_eq!(status, INVALID_STATE, "使用中の表の拒否に失敗。");
+        assert!(
+            is_cleared(&prf_after),
+            "使用中の表での PRF の入力の消去に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_add_rejects_overlapping_regions_without_changing_vault() {
+        let (table, handle) = reauthenticated_table();
+        let mut region = [0xA5u8; 64];
+        let base = region.as_mut_ptr();
+        // SAFETY: どちらの領域も `region` の中にある。重なりは検証で拒否される。
+        let status = unsafe {
+            vault_add_prf_slot_with(&table, handle, (base, 64), (base.add(32), 32), source())
+        };
+        assert_eq!(status, INVALID_POINTER, "重なる領域の拒否に失敗。");
+        assert!(is_cleared(&region), "拒否された領域の消去に失敗。");
+        let (salt, _) = lock_and_probe(&table, handle, &PRF_SECRET);
+        assert_eq!(salt, Err(WasmStatusCode::InvalidState), "Slot 1 が増えた。");
+    }
+
+    #[test]
+    fn test_remove_deletes_slot1_and_reports_failures() {
+        let (table, handle) = reauthenticated_table();
+        let (status, _) = add(&table, handle, &PRF_SECRET, &PRF_SALT, source());
+        assert_eq!(status, SUCCESS, "追加に失敗。");
+
+        // 乱数が失敗した場合は、Slot 1 を残す。
+        assert_eq!(
+            vault_remove_prf_slot_with(&table, handle, failing),
+            SYSTEM_ERROR,
+            "乱数の失敗の報告に失敗。"
+        );
+        assert_eq!(
+            vault_remove_prf_slot_with(&table, 0, source()),
+            INVALID_STATE,
+            "値 0 のハンドルの拒否に失敗。"
+        );
+        assert_eq!(
+            vault_remove_prf_slot_with(&table, handle, source()),
+            SUCCESS,
+            "削除に失敗。"
+        );
+        let (salt, unlocked) = lock_and_probe(&table, handle, &PRF_SECRET);
+        assert_eq!(
+            salt,
+            Err(WasmStatusCode::InvalidState),
+            "削除の確認に失敗。"
+        );
+        assert_eq!(
+            unlocked,
+            Err(WasmStatusCode::AuthenticationFailed),
+            "削除の後の PRF の出力の拒否に失敗。"
+        );
     }
 }

@@ -720,6 +720,132 @@
     "description": "マスター鍵消去状態から解錠状態到達における有効認証イベント必須性定理: Zeroized状態からUnlocked状態へ到達する任意の遷移トレースには健全なスロットに対する有効な解錠成功イベントが含まれていなければならないことを保証する定理"
   },
   {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "backup_okb_eq",
+    "allow_aeneas_axioms": false,
+    "description": "バックアップ不変条件のブール判定と述語は同値である"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "create_slots_backup_ok",
+    "allow_aeneas_axioms": false,
+    "description": "新しく作った Vault のスロット構成は、バックアップ不変条件を満たす"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "guarded_update_accepts",
+    "allow_aeneas_axioms": false,
+    "description": "Unlocking 以外の状態で新しい構成が不変条件を満たすならば、構成の変更は受け付けられる"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "guarded_update_rejects_unlocking",
+    "allow_aeneas_axioms": false,
+    "description": "状態が Unlocking ならば、構成の変更は拒否され、構成は変わらない"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "guarded_update_rejects_violation",
+    "allow_aeneas_axioms": false,
+    "description": "新しい構成が不変条件を満たさないならば、状態によらず構成の変更は拒否され、構成は変わらない"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "guarded_update_preserves_backup_ok",
+    "allow_aeneas_axioms": false,
+    "description": "不変条件を満たす構成に任意の変更の要求を適用しても、不変条件は保たれる"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "slots_reachable_backup_ok",
+    "allow_aeneas_axioms": false,
+    "description": "作成した構成から構成の変更を任意の回数だけ適用して得られる構成は、常にバックアップ不変条件を満たす"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "prf_only_violates",
+    "allow_aeneas_axioms": false,
+    "description": "PRFスロットだけの構成は、PRFスロットが設定済みならばバックアップ不変条件を満たさない"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "argon2id_removal_violates",
+    "allow_aeneas_axioms": false,
+    "description": "PRFスロットが設定済みでリカバリーコードスロットが健全でない構成からの Argon2id スロットの削除は、不変条件を満たさない"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "recovery_removal_violates",
+    "allow_aeneas_axioms": false,
+    "description": "PRFスロットが設定済みで Argon2id スロットが健全でない構成からのリカバリーコードスロットの削除は、不変条件を満たさない"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "prf_removal_allowed",
+    "allow_aeneas_axioms": false,
+    "description": "PRFスロットを未設定にする変更は、元の構成によらず不変条件を満たす"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "argon2id_removal_allowed",
+    "allow_aeneas_axioms": false,
+    "description": "リカバリーコードスロットが健全ならば、Argon2id スロットの削除は不変条件を満たす"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "recovery_removal_allowed",
+    "allow_aeneas_axioms": false,
+    "description": "Argon2id スロットが健全ならば、リカバリーコードスロットの削除は不変条件を満たす"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "backup_ok_prf_loss_unlockable",
+    "allow_aeneas_axioms": false,
+    "description": "不変条件を満たしいずれかのスロットが健全な構成で PRF スロットが任意の状態 (未設定、破損を含む) に変わっても、Locked から Unlocked へ到達可能である"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "slots_reachable_prf_loss_unlockable",
+    "allow_aeneas_axioms": false,
+    "description": "作成した構成から変更して得られ PRF スロットが健全な構成は、PRF スロットが任意の状態 (未設定、破損を含む) に変わっても Locked から Unlocked へ到達可能である"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "slots_reachable_prf_removal_unlockable",
+    "allow_aeneas_axioms": false,
+    "description": "モデルの操作による PRF スロットの削除は Unlocking 以外で受け付けられ、削除の後も Locked から Unlocked へ到達可能である"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "prf_only_rejected",
+    "allow_aeneas_axioms": false,
+    "description": "PRF スロットだけの構成への差し替えは、状態によらず拒否され、構成は変わらない"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "argon2id_removal_rejected",
+    "allow_aeneas_axioms": false,
+    "description": "PRF スロットが設定済みでリカバリーコードスロットが健全でない構成からの最後の Argon2id スロットの削除は、状態によらず拒否される"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "recovery_removal_rejected",
+    "allow_aeneas_axioms": false,
+    "description": "PRF スロットが設定済みで Argon2id スロットが健全でない構成からの最後のリカバリーコードスロットの削除は、状態によらず拒否される"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "all_slot_configs_length",
+    "allow_aeneas_axioms": false,
+    "description": "3 つのスロットの健全性状態の組は全 27 通りである"
+  },
+  {
+    "module": "Fidelogic.Theories.EnvelopeFsm",
+    "theorem": "backup_okb_violations_table",
+    "allow_aeneas_axioms": false,
+    "description": "27 通りの構成のうち不変条件を満たさないのは、PRF スロットが設定済みでバックアップが健全でない 8 通りだけである"
+  },
+  {
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "in_range_true",
     "allow_aeneas_axioms": false,
