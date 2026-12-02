@@ -1520,7 +1520,7 @@ impl SlotEvalTrace {
     }
 }
 
-/// コンパイラ最適化によるダミー暗号演算の除去 (DCE) を防ぎつつ、
+/// ダミー暗号演算の除去 (DCE) を抑止する意図で、
 /// KEK とダミー復号結果のメモリを即座に揮発性ゼロ消去する。
 fn consume_dummy_aead_unwrap(
     kek: &mut SecretBytes<DEK_LEN>,
@@ -1632,7 +1632,7 @@ pub struct DummySlotEvalSummary {
 
 /// 静的解析および検査向けに、Slot 0/1/2 のダミー暗号演算パイプラインを実行する。
 ///
-/// コンパイラ最適化によるダミー暗号演算呼び出しの除去 (DCE) を防ぐため、
+/// ダミー暗号演算呼び出しの除去 (DCE) を抑止する意図で、検査用ビルドの検査の起点にする。残存は CI の逆アセンブル検査 (一部の経路) で確かめる。
 /// ダミー Argon2id, HKDF-SHA256, AEAD 復号演算を明示的に呼び出し、
 /// その実行回数サマリを返す。
 #[cfg(any(test, feature = "test-hooks"))]
@@ -1947,8 +1947,9 @@ impl VaultEngine {
     ///
     /// # 前提条件
     ///
-    /// 現在の状態が [`crate::envelope::VaultState::Locked`] であり、
+    /// 解錠に成功するには、現在の状態が [`crate::envelope::VaultState::Locked`] であり、
     /// かつ本エンジン上で Slot 0 が [`SlotStatus::Valid`] として登録されている必要がある。
+    /// 満たさない場合はパニックせず、ダミー演算を実行して [`VaultError::AuthenticationFailed`] を返す。
     ///
     /// # Errors
     ///
@@ -2240,7 +2241,7 @@ impl VaultEngine {
     ///
     /// 対象スロットの不在, 重複, 破損, 入力長不正のいずれかで失敗する場合は、
     /// 当該スロット種別のダミー暗号演算を実行し、特定スロットの有無に伴う所要時間の差を小さくする。
-    /// Slot 0 のパラメータを読めない場合は、実行環境の既定のパラメータを使うため、所要時間は一致しない。
+    /// Slot 0 のパラメータを読めない場合は、エンジンに設定したダミー用のパラメータ (既定は実行環境の既定値) を使うため、所要時間は一致しない。
     ///
     /// # Errors
     ///
@@ -3196,7 +3197,7 @@ mod tests {
         let unwrapped = unwrap_dek_slot1(&entry, &prf, b"aad").unwrap();
         assert_eq!(unwrapped.as_bytes(), dek.as_bytes());
 
-        // 低エントロピー防止のため 32バイト未満の PRF 入力の拒絶を確認。
+        // 32バイト未満の PRF 入力の拒絶を確認。
         let short_prf = [0x11; SLOT1_MIN_PRF_LEN - 1];
         assert_eq!(
             wrap_dek_slot1(&dek, &short_prf, &salt, &nonce, b"aad"),
@@ -3718,7 +3719,7 @@ mod tests {
         assert_eq!(trace_rec.dummy_aead_ops, 1);
         assert_eq!(empty_engine.state(), VaultState::Locked);
 
-        // 重複スロットおよび短小入力, 破損フォーマットでもダミー演算がちょうど 1 回実行され、
+        // 重複スロットおよび短小入力でもダミー演算がちょうど 1 回実行され、
         // 外部境界では単一の AuthenticationFailed へ一様マスキングされる。
         let slot1 =
             wrap_dek_slot1_for_header(&dek, &prf, &test_salt32(), &test_nonce(), &header).unwrap();
@@ -3737,7 +3738,7 @@ mod tests {
         assert_eq!(trace_dup.dummy_hkdf_ops, 1);
         assert_eq!(trace_dup.dummy_aead_ops, 1);
 
-        // 単一スロットメソッドの Unset/Invalid/入力不正に対するダミー演算保証を確認。
+        // 単一スロットメソッドの Unset と入力不正で、ダミー演算が 1 回走ることを確認。
         let mut unset_engine = VaultEngine::locked().with_dummy_argon2_params(test_params());
         let valid_slot0 = wrap_dek_slot0_for_header(
             &dek,
@@ -4209,7 +4210,7 @@ mod tests {
             wrap_dek_slot1_for_header(&dek, &prf, &test_salt32(), &test_nonce(), &header).unwrap();
         let vault = Vault::new(header, vec![slot0.clone(), slot1], vec![]);
 
-        // 並列テスト実行時のOSスケジューリング揺らぎを排除するため、複数回計測の最小値で比較する。
+        // 並列テスト実行時のOSスケジューリング揺らぎの影響を減らすため、複数回計測の最小値で比較する。
         let mut baseline_argon2_ns = u128::MAX;
         for _ in 0..3 {
             let start_base = std::time::Instant::now();
@@ -4382,7 +4383,7 @@ mod tests {
         let fallback_params = test_params();
         let mut trace = SlotEvalTrace::default();
 
-        // is_slot_valid == false のとき、エントリの minimal_params ではなく fallback_params でダミー演算が実行される。
+        // is_slot_valid == false のとき、ダミー演算が 1 回、実演算が 0 回であることを確かめる (使ったパラメータは確かめない)。
         let res = eval_slot0_or_dummy(
             Some(&entry),
             false,
@@ -4511,7 +4512,7 @@ mod tests {
         .expect("Slot 0 ラップに成功。");
         let vault = Vault::new(header, vec![entry], vec![]);
 
-        // 1. スロット無効化状態のエンジンでも、Vault内のカスタムパラメータでダミー演算が実行される。
+        // 1. スロット無効化状態のエンジンでも、ダミー演算が 1 回、実演算が 0 回であることを確かめる (使ったパラメータは確かめない)。
         let invalid_engine = VaultEngine::locked();
         let mut trace = SlotEvalTrace::default();
         let header_aad = slot_header_binding(&vault.header);
@@ -4725,7 +4726,7 @@ mod tests {
         ) {
             // 任意の2つのスロット構成 A, B (不在, 有効, 破損, 重複の任意の組み合わせ) に対し、
             // 認証失敗時に外部公開API境界から観測されるエラー型は常に単一の AuthenticationFailed であり、
-            // スロットの有無や破損状態の差異が一切漏洩しないことを検証する。
+            // スロットの有無や破損状態の差が、エラー型には現れないことを検証する。
             let dek = test_dek();
             let header = test_header();
             let valid_entries = [

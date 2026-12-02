@@ -710,9 +710,9 @@ pub fn username_case_mapped(input: &str) -> Result<Zeroizing<String>, PrecisErro
 }
 
 /// UTF-8 文字列に対して `UsernameCaseMapped` プロファイル正準化 (RFC 8265 Section 3.3 の一部。幅の写像と Bidi 規則は対象外) を適用し、
-/// メモリ残留を防ぐセキュアバッファ [`SecretVec`] として正準化済み UTF-8 バイト列を返却する。
+/// 消去されるセキュアバッファ [`SecretVec`] として正準化済み UTF-8 バイト列を返却する。呼び出し元の入力は消去しない。
 ///
-/// 中間コードポイント列のアロケーションを行わず、直接セキュアバッファへ書き込むことでヒープ残留を防止する。
+/// 中間コードポイント列のアロケーションを行わず、直接セキュアバッファへ書き込む。
 ///
 /// # Errors
 ///
@@ -764,7 +764,7 @@ pub fn opaque_string(input: &str) -> Result<Zeroizing<String>, PrecisError> {
 }
 
 /// UTF-8 文字列に対して `OpaqueString` プロファイル正準化 (RFC 8265 Section 4.2) を適用し、
-/// メモリ残留を防ぐセキュアバッファ [`SecretVec`] として正準化済み UTF-8 バイト列を返却する。
+/// 消去されるセキュアバッファ [`SecretVec`] として正準化済み UTF-8 バイト列を返却する。呼び出し元の入力は消去しない。
 ///
 /// NFC の作業領域としてコードポイント列を 1 つ確保する。作業領域は破棄時に消去する。
 ///

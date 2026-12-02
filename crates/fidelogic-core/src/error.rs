@@ -18,7 +18,7 @@ pub enum TlvParseError {
     InvalidMagic,
     /// 未知または非対応のフォーマットバージョン。
     UnsupportedVersion,
-    /// 未知または非対応の暗号スイートID。
+    /// 未知または非対応の KDF 種別 (スロットの `kdf_kind`)。
     UnsupportedSuite,
     /// 宣言されたデータ長が不正またはスライス境界を超過している。
     InvalidLength,
@@ -98,7 +98,7 @@ pub enum VaultError {
     InvalidState,
     /// 解錠の失敗の原因を区別させないための、一様な認証失敗。
     AuthenticationFailed,
-    /// 世代カウンター (`epoch_id`) の巻き戻し・ロールバック攻撃を検知した例外。
+    /// 世代カウンター (`epoch_id`) が、呼び出し側が渡した世代以下である (巻き戻し) ことを示す。
     RollbackDetected,
 }
 

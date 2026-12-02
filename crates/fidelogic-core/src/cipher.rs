@@ -32,7 +32,7 @@ pub const TAG_LEN: usize = 16;
 /// かつ 32-bit (Wasm) アーキテクチャおよび AEAD アルゴリズム規格 (RFC 8439 / RFC 8452) の
 /// アドレス空間制約を満たす安全上限値。
 /// RFC 8452 (AES-GCM-SIV) の上限 (2^36 バイト) より小さい 2^36 - 31 バイトに制限する。
-/// 64-bit 環境では 68,719,476,705 バイトである。
+/// 64-bit 環境では 68,719,476,705 バイトである。32-bit 環境では `usize::MAX - TAG_LEN` で、実質の上限にならない。
 #[cfg(target_pointer_width = "64")]
 pub const MAX_PAYLOAD_LEN: usize = 68_719_476_705;
 #[cfg(not(target_pointer_width = "64"))]

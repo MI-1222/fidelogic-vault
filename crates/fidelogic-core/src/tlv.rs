@@ -6,7 +6,7 @@
 //! ## バイナリワイヤーフォーマット
 //! - **VaultHeader** (14バイト固定): `magic(4B) | version(1B) | suite_id(1B) | epoch_id(8B, BE)`
 //! - **KEK Slots**: `slot_count(1B) | [slot_id(1B) | kdf_kind(1B) | len(2B, BE) | wrapped_dek(len B)]*`
-//! - **TLV Records**: `[tag(1B) | len(1B) | payload(len B)]*`
+//! - **TLV Records**: `record_count(2B, BE) | [tag(1B) | len(1B) | payload(len B)]*`
 
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,7 +130,7 @@ impl VaultHeader {
     ///
     /// # Errors
     /// 本ヘッダーの `epoch_id` が `current_epoch` 以下である場合、
-    /// スナップショット巻き戻し攻撃と判定して [`VaultError::RollbackDetected`] を返す。
+    /// 巻き戻しと判定して [`VaultError::RollbackDetected`] を返す。確認済みの世代が無い初回の読み込みでは検知できない。
     pub fn verify_epoch_progression(&self, current_epoch: u64) -> Result<(), VaultError> {
         if self.epoch_id <= current_epoch {
             Err(VaultError::RollbackDetected)
@@ -431,9 +431,9 @@ pub type TlvPayload = EntryPayload;
 /// ```mermaid
 /// flowchart LR
 ///   Input["バイト列入力"] --> Check{"タグ判別"}
-///   Check -->|TAG_ENTRY （0x01）| EntryRec["Entry （平文暗号化 ＋ 16B認証タグ）"]
+///   Check -->|TAG_ENTRY （0x01）| EntryRec["Entry （暗号文 ＋ 16B認証タグ）"]
 ///   Check -->|TAG_ENTRY以外 （未知タグ）| UnknownRec["Unknown （生バイト列を無加工保持）"]
-///   UnknownRec -->|ラウンドトリップ| Output["元のバイナリを完全復元"]
+///   UnknownRec -->|ラウンドトリップ| Output["元のバイナリを復元"]
 /// ```
 ///
 /// 既知タグ ([`TAG_ENTRY`]) の混入によるラウンドトリップ破壊を防止するため、
@@ -1818,7 +1818,7 @@ mod tests {
         }
 
         proptest! {
-            /// 任意の有効な `Vault` 構造体をシリアライズ・デシリアライズすると完全に元に戻る性質(Round-trip)を検証。
+            /// 生成した有効な `Vault` 構造体をシリアライズ・デシリアライズすると元に戻る性質(Round-trip)を、標本で検証。
             #[test]
             fn prop_vault_roundtrip(vault in arb_vault()) {
                 let bytes = serialize(&vault).expect("Vaultシリアライズに成功。");
@@ -1827,7 +1827,7 @@ mod tests {
                 prop_assert!(rest.is_empty(), "デシリアライズ後の残余スライスが空であることを確認。");
             }
 
-            /// 任意のランダムなバイト列を `deserialize` に投入してもパニックを起こさず常に `Err` または `Ok` を返す性質を検証。
+            /// 生成したランダムなバイト列を `deserialize` に投入してもパニックを起こさず `Err` または `Ok` を返す性質を、標本で検証。
             #[test]
             fn prop_deserialize_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..=1024)) {
                 let res = deserialize(&bytes);

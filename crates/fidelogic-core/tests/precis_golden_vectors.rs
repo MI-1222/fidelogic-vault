@@ -937,7 +937,7 @@ fn test_rocq_precis_golden_suite_semantic_equivalence() {
             json_vec.id
         );
 
-        // 2. Rocq モデルの期待結果と Rust 実装の出力が完全に意味論一致することを検証する。
+        // 2. Rocq モデルの期待結果と Rust 実装の出力が、このゴールデンベクタの範囲で一致することを検証する。
         assert_eq!(
             precis_username_case_mapped(&rocq_case.input),
             rocq_case.expected_user,

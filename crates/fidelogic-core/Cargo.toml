@@ -26,9 +26,9 @@ profile-vault = [
 memlock = ["std", "dep:libc"]
 # parallel: ネイティブ環境向けの既定の鍵導出パラメータ(レーン並列度 4)を選択するフィーチャー。計算は単一のスレッドで行う。
 parallel = ["std"]
-# test-hooks: 統合テスト向けに内部暗号化・KDF欠陥注入フックを公開するテスト専用フィーチャー。
+# test-hooks: 統合テストと CI の検査向けに、欠陥注入フックとダミー演算の検査用フックを公開するフィーチャー。
 test-hooks = []
-# ci-inspection: CI検査用スタブ・フックを公開するフィーチャー。
+# ci-inspection: `fidelogic-wasm` の検査用ビルドが `test-hooks` を有効にするための別名。コア自身は、このフィーチャー固有のコードを持たない。
 ci-inspection = ["test-hooks"]
 
 [dependencies]

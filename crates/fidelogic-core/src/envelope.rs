@@ -502,9 +502,8 @@ impl VaultEngine {
 
     /// 内部の平文DEKバッファをインプレースで揮発性ゼロクリアする。
     ///
-    /// [`ManuallyDrop`] により `Option` の判別タグ領域やスタックコピーが存在せず、
-    /// `unsafe` なタグ破壊ゼロ書き込みを排除して、既存のバッファ領域そのものに対して
-    /// 安全に `volatile_zeroize` を適用する。
+    /// [`ManuallyDrop`] で包んだ DEK のバッファ (`Option` を使わない) そのものに、
+    /// `volatile_zeroize` を適用する。`VaultEngine` の移動で生じる複製は対象外である。
     #[inline]
     fn scrub_dek_in_place(&mut self) {
         volatile_zeroize(self.dek.as_mut_slice());
@@ -583,7 +582,8 @@ impl VaultEngine {
 
     /// 平文DEKを即時ゼロ消去し、`Unlocked` から `Zeroized` 隔離状態へ遷移する (`StepZeroize`)。
     ///
-    /// `EnvelopeFsm.v` の `StepZeroize` に厳密に準拠し、[`VaultState::Unlocked`] からのみ遷移を許可する。
+    /// `EnvelopeFsm.v` の `StepZeroize` のモデルに対応する (対応はテストで確かめる。定理の対象はモデルである)。
+    /// [`VaultState::Unlocked`] からのみ遷移を許可する。
     /// 任意の現在状態から無条件に破棄・隔離を行う場合は [`VaultEngine::emergency_zeroize`] を使用する。
     ///
     /// # Errors
@@ -1032,7 +1032,7 @@ mod tests {
         };
         assert!(observed_nonzero);
 
-        // `lock()` 実行時に `Option::Some(SecretBytes)` の内部配列が確実にゼロクリアされることを検証する。
+        // `lock()` 実行時に `Option::Some(SecretBytes)` のDEK のバッファの全バイトがゼロになることを検証する。
         // Drop前のインプレース消去を直接確認するため、`scrub_dek_in_place` と同一経路を通る `lock()` を呼ぶ。
         engine.lock().unwrap();
         assert_eq!(engine.state(), VaultState::Locked);
@@ -1041,7 +1041,7 @@ mod tests {
 
         // SAFETY: `engine` は生存しており、`dek_ptr` が指していたメモリ領域は
         // `scrub_dek_in_place()` により揮発性ゼロ書き込み (`volatile_zeroize`) されている。
-        // コンパイラ最適化による読み飛ばしを抑止して物理メモリ上のゼロ消去を直接検証するため、各バイトを揮発性読み出しで確認する。
+        // コンパイラ最適化による読み飛ばしを抑止して、エンジン内の DEK バッファのゼロ消去を直接確かめるため、各バイトを揮発性読み出しで確認する。
         let observed_zero = unsafe {
             (0..DEK_LEN).all(|offset| core::ptr::read_volatile(dek_ptr.add(offset)) == 0)
         };

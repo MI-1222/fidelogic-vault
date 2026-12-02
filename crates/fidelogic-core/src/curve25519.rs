@@ -4,7 +4,7 @@
 //! `precomputed-tables` フィーチャーを明示的に除外 (`default-features = false`) し、
 //! 約400KBの静的ルックアップテーブルをデータセクションから完全に排除した構成をとる。
 //! これにより、ベースポイント乗算は可変ベースポイント乗算アルゴリズムへ動的にフォールバックし、
-//! 極小のバイナリフットプリントを維持しつつ安全な楕円曲線演算を実現する。
+//! 極小のバイナリフットプリントを維持しつつ、楕円曲線演算を行う。
 
 pub use curve25519_dalek::constants::{ED25519_BASEPOINT_POINT, RISTRETTO_BASEPOINT_POINT};
 pub use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};

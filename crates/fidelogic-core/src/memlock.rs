@@ -43,7 +43,7 @@ enum BufferStorage<const N: usize> {
 /// OSレベルでページロック (スワップ防止) を試み、対応する OS ではダンプ抑止も試みる固定長セキュアバッファ。
 ///
 /// Unix環境では `libc::mmap` により他のバッファや通常ヒープとページを共有しない独立ページ上に配置され、
-/// 破棄時 (`Drop`) には内部メモリを即座にゼロ消去した上で `libc::munlock` および `libc::munmap` を実行する。
+/// 破棄時 (`Drop`) には内部メモリをゼロ消去した上で `libc::munlock` および `libc::munmap` を実行する (`panic = "abort"` では `Drop` が走らない)。
 /// そのため、あるインスタンスの破棄が他の [`LockedBuffer`] のメモリロックを早期解除することはない。
 ///
 /// ```mermaid
@@ -369,13 +369,13 @@ impl<const N: usize> LockedBuffer<N> {
                 return Err(Self::last_os_errno());
             }
 
-            // Linux/Android環境においてコアダンプへの書き出しを防止する。
+            // Linux/Android環境においてコアダンプへの書き出しの抑止を試みる (失敗は無視する)。
             #[cfg(any(target_os = "linux", target_os = "android"))]
             unsafe {
                 let _ = libc::madvise(void_ptr, len, libc::MADV_DONTDUMP);
             }
 
-            // FreeBSD環境においてコアダンプへの書き出しを防止する。
+            // FreeBSD環境においてコアダンプへの書き出しの抑止を試みる (失敗は無視する)。
             #[cfg(target_os = "freebsd")]
             unsafe {
                 let _ = libc::madvise(void_ptr, len, libc::MADV_NOCORE);
@@ -425,7 +425,7 @@ impl<const N: usize> LockedBuffer<N> {
 
 impl<const N: usize> Drop for LockedBuffer<N> {
     fn drop(&mut self) {
-        // ロック解除およびメモリ解放の前に、パディング領域を含む確保済みメモリ全体を確実にゼロ消去する。
+        // ロック解除およびメモリ解放の前に、パディング領域を含む確保済みメモリ全体をゼロ消去する。
         self.zeroize_backing_storage();
 
         #[cfg(unix)]

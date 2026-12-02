@@ -43,7 +43,7 @@ pub const DEFAULT_WASM_P_COST: u32 = 1;
 /// 高速テスト用の極小メモリコスト (KiB単位: 64 KiB)。
 pub const FAST_TEST_M_COST: u32 = 64;
 
-/// 高速テスト用の極小時問コスト。
+/// 高速テスト用の極小時間コスト。
 pub const FAST_TEST_T_COST: u32 = 1;
 
 /// 高速テスト用の極小並列度。
