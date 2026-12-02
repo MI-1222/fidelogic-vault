@@ -2,7 +2,7 @@
 # 最適化済みWasmバイナリが、許可した命令セットの範囲に収まることを判定するスクリプト。
 # `wasm-tools validate` で、MVPと許可した拡張だけを有効にして検証する。
 # 許可していない拡張 (`v128.*` などのSIMD、参照型、複数値など) の命令があれば失敗する。
-# 対象は検査用ビルド (`*_opt.wasm`) で、配布するビルドは調べない。
+# 対象は検査用ビルド (`*_opt.wasm`) と、`ci-inspection` を含まない本番ビルド (`*_prod_opt.wasm`) である。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,13 +12,15 @@ cd "${REPO_ROOT}"
 TARGET_DIR="${REPO_ROOT}/target/wasm-size"
 LITE_WASM="${TARGET_DIR}/fidelogic_lite_opt.wasm"
 VAULT_WASM="${TARGET_DIR}/fidelogic_vault_opt.wasm"
+LITE_PROD_WASM="${TARGET_DIR}/fidelogic_lite_prod_opt.wasm"
+VAULT_PROD_WASM="${TARGET_DIR}/fidelogic_vault_prod_opt.wasm"
 
 # 許可する命令セット。MVPに、現在のバイナリが必要とする拡張だけを加えたもの。
 # 拡張の追加は検査の緩和にあたる。追加の条件は、命令の出どころと、逆アセンブル検査への影響が確かめられていることである。
 ALLOWED_FEATURES="mvp,sign-extension,bulk-memory"
 
 # ビルド成果物が存在しない場合は先にサイズゲートスクリプトでビルドを実行。
-if [ ! -f "${LITE_WASM}" ] || [ ! -f "${VAULT_WASM}" ]; then
+if [ ! -f "${LITE_WASM}" ] || [ ! -f "${VAULT_WASM}" ] || [ ! -f "${LITE_PROD_WASM}" ] || [ ! -f "${VAULT_PROD_WASM}" ]; then
   echo "==> Building target Wasm binaries via check_wasm_size.sh..."
   "${SCRIPT_DIR}/check_wasm_size.sh"
 fi
@@ -51,10 +53,12 @@ validate_wasm() {
 
 validate_wasm "${LITE_WASM}" "profile-lite"
 validate_wasm "${VAULT_WASM}" "profile-vault"
+validate_wasm "${LITE_PROD_WASM}" "profile-lite (production)"
+validate_wasm "${VAULT_PROD_WASM}" "profile-vault (production)"
 
 if [ "${FAILED}" -ne 0 ]; then
   exit 1
 fi
 
 echo ""
-echo "==> [SUCCESS] All target Wasm binaries stay within the allowed Wasm features."
+echo "==> [SUCCESS] All target Wasm binaries (inspection and production builds) stay within the allowed Wasm features."
