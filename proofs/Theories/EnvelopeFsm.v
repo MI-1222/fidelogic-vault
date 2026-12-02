@@ -1,7 +1,9 @@
 (** * DEKライフサイクル状態機械 (FSM) モジュール。 *)
 (** [SPEC]
-    本モジュールはマルチスロット型エンベロープ暗号化における、
-    DEK (Data Encryption Key) のライフサイクル状態および基本決定論述語を形式定義する。 *)
+    本モジュールは、マルチスロット型エンベロープ暗号化における DEK (Data Encryption Key) のライフサイクルを、
+    手書きのモデルとして定義する。状態、遷移、到達性と非露出の性質を扱う。
+    メモリの内容と C ABI は扱わない。Rust の emergency_zeroize (どの状態からも Zeroized へ遷移する) は含まない。
+    envelope.rs との対応は単体テストで確かめる。 *)
 
 From Stdlib Require Import Bool.
 From Stdlib Require Import List.
@@ -14,7 +16,7 @@ Local Open Scope Z_scope.
 
 (** [MODEL]
     平文DEK (Data Encryption Key) バイト列の型定義。
-    256ビット (32バイト) の対称鍵を表す。 *)
+    256ビット (32バイト) の対称鍵を表すが、モデルは長さを制約しない。 *)
 Definition DekBytes : Type := list Z.
 
 (** [MODEL]
@@ -98,7 +100,7 @@ Qed.
 
 (** [MODEL]
     暗号化Vaultマシンの実行時状態を表すレコード型。
-    FSMコントロール状態 (VaultState) とメモリ内平文DEKバッファ (option DekBytes) を保持する。 *)
+    FSMコントロール状態 (VaultState) と平文DEKの欄 (option DekBytes) を保持する。 *)
 Record VaultMachineState : Type := mkVaultMachineState {
   vms_state : VaultState;
   vms_dek : option DekBytes;
@@ -444,7 +446,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    WebAuthn PRFスロットが無効または破損していても、Argon2idスロットが健全であれば全体の健全性が維持される補題。 *)
+    Argon2idスロットが健全であれば、WebAuthn PRFスロットの状態によらず全体の健全性が成り立つ補題。 *)
 Lemma any_slot_valid_argon2id_robust : forall (slots : KekSlots),
   slot_valid slots slot_argon2id ->
   any_slot_valid slots.
@@ -455,7 +457,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    WebAuthn PRFスロットが無効または破損していても、リカバリーコードスロットが健全であれば全体の健全性が維持される補題。 *)
+    リカバリーコードスロットが健全であれば、WebAuthn PRFスロットの状態によらず全体の健全性が成り立つ補題。 *)
 Lemma any_slot_valid_recovery_robust : forall (slots : KekSlots),
   slot_valid slots slot_recovery ->
   any_slot_valid slots.
@@ -618,7 +620,7 @@ Definition safe_stateb (m : VaultMachineState) : bool :=
 
 (** [SPEC]
     暗号化Vaultマシンの安全状態を表す述語。
-    Locked, Unlocking, Zeroized 状態において平文DEKが None であることを構造的に保証する。
+    Locked, Unlocking, Zeroized 状態において平文DEKが None であることを要求する。
     Unlocked 状態では平文DEKの保持が許容される。 *)
 Definition SafeState (m : VaultMachineState) : Prop :=
   match m.(vms_state) with
@@ -855,7 +857,7 @@ Qed.
 
 (** [SPEC]
     VaultMachineState (実行時マシン状態) に対する単一ステップ遷移関係述語。
-    FSMコントロール状態遷移に伴い、メモリ内平文DEKバッファ (vms_dek) の安全なロードおよび消去を規定する。 *)
+    FSMコントロール状態遷移に伴い、モデルの DEK の欄 (vms_dek) の設定と None への変更を規定する。 *)
 Inductive machine_step (slots : KekSlots) : VaultMachineState -> VaultEvent -> VaultMachineState -> Prop :=
   | MStepStartUnlock : forall (id : SlotId),
       valid_slot_id id ->
@@ -1012,7 +1014,8 @@ Qed.
 (** [SPEC]
     スロット多重化健全性定理 (Slot Multiplexing Completeness Theorem)。
     3つのKEKスロット (Argon2id, WebAuthn PRF, リカバリーコード) のうちいずれか1つが健全 (slot_valid) であれば、
-    実行時マシンは合法的状態遷移列 (steps) により Locked 状態から Unlocked 状態へ到達可能であることを保証する。 *)
+    モデルの制御状態は、遷移列 (steps) により Locked 状態から Unlocked 状態へ到達できる。
+    実行時マシン (machine_steps) と DEK は扱わない。 *)
 Theorem slot_multiplexing_soundness : forall (slots : KekSlots),
   any_slot_valid slots ->
   exists (trace : list VaultEvent), steps slots Locked trace Unlocked.
@@ -1392,7 +1395,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    マスター鍵消去状態の完全滞留定理 (Strict Quarantine Theorem)。
+    Zeroized 状態の完全滞留定理 (Strict Quarantine Theorem)。
     再初期化イベント (EventReset) を含まない任意の遷移列 (steps) において、
     マシンは Zeroized 状態から脱出できず、終点状態は Zeroized のまま留まることを保証する。 *)
 Theorem steps_zeroized_no_reset_invariant : forall (slots : KekSlots) (trace : list VaultEvent) (s : VaultState),
@@ -1411,8 +1414,8 @@ Proof.
 Qed.
 
 (** [SPEC]
-    マスター鍵消去状態からの非到達性定理 (Zeroized Reachability Soundness Theorem)。
-    メモリゼロ消去状態 (Zeroized) から出発し、有効な解錠イベントを経由しない任意の遷移列 (steps) によって、
+    Zeroized 状態からの非到達性定理 (Zeroized Reachability Soundness Theorem)。
+    Zeroized 状態 から出発し、有効な解錠イベントを経由しない任意の遷移列 (steps) によって、
     解錠状態 (Unlocked) に到達することは不可能であることを保証する。 *)
 Theorem zeroized_no_auth_unreachability : forall (slots : KekSlots) (trace : list VaultEvent) (s : VaultState),
   no_valid_unlock_trace slots trace ->
@@ -1424,7 +1427,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    構文的に解錠成功イベントを一切含まないトレースに対する、マスター鍵消去状態からの非到達性定理の系。 *)
+    構文的に解錠成功イベントを一切含まないトレースに対する、Zeroized 状態からの非到達性定理の系。 *)
 Corollary zeroized_syntax_no_auth_unreachability : forall (slots : KekSlots) (trace : list VaultEvent) (s : VaultState),
   no_unlock_success_trace trace ->
   steps slots Zeroized trace s ->
@@ -1437,7 +1440,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    マスター鍵消去状態におけるDEK平文非露出定理 (Zeroized Data Plane Confidentiality Theorem)。
+    Zeroized 状態におけるDEK平文非露出定理 (Zeroized Data Plane Confidentiality Theorem)。
     ゼロ消去状態 (mkVaultMachineState Zeroized None) から出発して
     有効な認証イベントを経ずに遷移した任意のマシン状態 m においては、
     平文DEKが観測されることはなく、常に None が保たれることを保証する。 *)
@@ -1468,7 +1471,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    マスター鍵消去状態におけるDEK平文非露出定理の否定的帰結系 (Cannot Extract DEK from Zeroized State Corollary)。
+    Zeroized 状態におけるDEK平文非露出定理の否定的帰結系 (Cannot Extract DEK from Zeroized State Corollary)。
     ゼロ消去状態から有効な認証イベントを経ずに平文DEKを取り出すことは不可能であることを示す。 *)
 Corollary zeroized_no_auth_cannot_extract_dek : forall (slots : KekSlots) (trace : list VaultEvent) (m : VaultMachineState) (k : DekBytes),
   machine_steps slots (mkVaultMachineState Zeroized None) trace m ->
@@ -1481,7 +1484,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    構文的に解錠成功イベントを一切含まないトレースに対する、マスター鍵消去状態におけるDEK平文非露出定理の系。 *)
+    構文的に解錠成功イベントを一切含まないトレースに対する、Zeroized 状態におけるDEK平文非露出定理の系。 *)
 Corollary zeroized_syntax_no_auth_dek_confidentiality : forall (slots : KekSlots) (trace : list VaultEvent) (m : VaultMachineState),
   machine_steps slots (mkVaultMachineState Zeroized None) trace m ->
   no_unlock_success_trace trace ->
@@ -1571,7 +1574,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    マスター鍵消去状態から解錠状態到達における有効認証イベント必須性定理 (Authentication Requirement Theorem)。
+    Zeroized 状態から解錠状態到達における有効認証イベント必須性定理 (Authentication Requirement Theorem)。
     Zeroized 状態から Unlocked 状態へ到達する任意の遷移トレースには、
     健全なスロットに対する有効な解錠成功イベントが含まれていなければならないことを保証する。 *)
 Theorem steps_zeroized_to_unlocked_requires_auth : forall (slots : KekSlots) (trace : list VaultEvent),

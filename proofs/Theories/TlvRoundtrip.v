@@ -4,7 +4,9 @@
     シリアライザーの出力がこの関係を満たすことを示すのは、
     ヘッダー (tlv_serialize_header_is_serialized) だけである。
     スロット、レコード、Vault 全体の Rust のシリアライザーは抽出していない。
-    本モジュールの直列化モデル (tlv_serialize_vault_bytes など) の出力が関係を満たすことも、示していない。 *)
+    本モジュールの直列化モデル (tlv_serialize_vault_bytes など) の出力が関係を満たすことも、示していない。
+    関係の各フィールドは、解析の各段階 (読み出し、切り出し、復元) が期待値を返すという等式を列挙したもので、
+    往復の定理はそれらの合成を示す。 *)
 
 From Stdlib Require Import Lia.
 From Stdlib Require Import List.
@@ -70,8 +72,9 @@ Proof.
   reflexivity.
 Qed.
 
-(** [core::slice::index::RangeFrom::get] に関する Rust 言語仕様モデル。
-    開始インデックスがスライス長と一致する場合、必ず空スライスの Some を返す。 *)
+(** [core::slice::index::RangeFrom::get] の仕様を、本プロジェクトが公理として仮定したもの。
+    標準ライブラリの実装は抽出しておらず、この公理は証明していない。
+    開始インデックスがスライス長と一致する場合、空スライスの Some を返す。 *)
 Axiom core_ops_range_RangeFromUsize_Insts_CoreSliceIndexSliceIndexSliceSlice_get_at_len :
   forall {T : Type} (s : slice T) (r : core_ops_range_RangeFrom_t usize),
     core_ops_range_RangeFrom_start r = slice_len s ->
@@ -79,7 +82,7 @@ Axiom core_ops_range_RangeFromUsize_Insts_CoreSliceIndexSliceIndexSliceSlice_get
 
 (** [SPEC]
     配列をスライス化したバイト列において、配列長と一致する末尾レンジ (n..) の参照は空スライスを返す。
-    公理ではなく、配列長の一致補題 (array_to_slice_len) と RangeFrom 仕様から導出される補題。 *)
+    配列長の一致補題 (array_to_slice_len) と、上の公理 (RangeFrom::get の仕様) から導出する補題である。 *)
 Lemma array_to_slice_range_from_end :
   forall {T : Type} {n : usize} (a : array T n) (r : core_ops_range_RangeFrom_t usize),
     core_ops_range_RangeFrom_start r = n ->
@@ -173,8 +176,8 @@ Qed.
 
 (** [MODEL]
     残余スライス rest を後続に伴う既知エントリシリアライズ関係。
-    Rust 実装 serialize_record / serialize_record_into の出力スライスが満たす
-    スライシング・インデックス・コピー操作の契約をモデル化する。 *)
+    Rust 実装 serialize_record / serialize_record_into の出力スライスが満たすことを想定した、
+    スライシング・インデックス・コピー操作の関係をモデル化する。Rust の出力がこの関係を満たすことは示していない。 *)
 Record tlv_is_serialized_entry_chain
   (ep : tlv_EntryPayload_t) (bytes rest : slice u8) : Type :=
 mktlv_is_serialized_entry_chain {
@@ -260,7 +263,7 @@ mktlv_is_serialized_entry_chain {
 
 (** [MODEL]
     残余スライス rest を後続に伴う未知タグシリアライズ関係。
-    Rust 実装 serialize_record の TlvRecord::Unknown 分岐に対応する。 *)
+    Rust 実装 serialize_record の TlvRecord::Unknown 分岐の出力を想定した関係で、Rust の出力が満たすことは示していない。 *)
 Record tlv_is_serialized_unknown_chain
   (tag : u8) (raw_bytes : alloc_vec_Vec u8) (bytes rest : slice u8) : Type :=
 mktlv_is_serialized_unknown_chain {
@@ -568,7 +571,7 @@ Qed.
 (** [SPEC]
     VaultHeader シリアライザーの評価計算補題。
     有効なマジックバイトを持つ VaultHeader h に対し、tlv_serialize_header は必ず成功し、
-    マジック 4 バイト、バージョン、暗号スイートID、および単調増加世代カウンター(8バイト)から成る 14 バイト配列を返す。 *)
+    マジック 4 バイト、バージョン、暗号スイートID、および世代カウンター(8バイト)から成る 14 バイト配列を返す。 *)
 Lemma tlv_serialize_header_eval :
   forall (h : tlv_VaultHeader_t),
     h.(tlv_VaultHeader_magic) = tlv_VAULT_MAGIC ->
@@ -607,8 +610,8 @@ Qed.
     VaultHeader シリアライザーのシリアライズ関係充足補題 (構成的実在性 / Realizability)。
     有効なマジックバイトを持つ VaultHeader h に対し、tlv_serialize_header が出力する 14 バイト配列を
     スライス化したバイト列は、前提 Record (tlv_is_serialized_header) の全契約を満たす。
-    これにより、tlv_is_serialized_header が空虚な仮定ではなく、Rust シリアライザーによって
-    構成的に充足されることが保証される。 *)
+    これにより、tlv_is_serialized_header がヘッダーについて空虚な仮定ではなく、
+    Rust から抽出したシリアライザーの出力で充足されることを示す。 *)
 Lemma tlv_serialize_header_is_serialized :
   forall (h : tlv_VaultHeader_t) (serialized : array u8 14%usize),
     h.(tlv_VaultHeader_magic) = tlv_VAULT_MAGIC ->
@@ -701,11 +704,11 @@ Proof.
 Qed.
 
 (** [SPEC]
-    最上位完全定理: VaultHeader の真のラウンドトリップ定理。
+    最上位定理: VaultHeader のラウンドトリップ定理。
     有効なマジックバイトを持つ VaultHeader h に対し、tlv_serialize_header でシリアライズした配列 serialized を
     スライス化したバイト列 (array_to_slice serialized) を tlv_deserialize_header でデシリアライズすると、
     元の VaultHeader h と空の残余スライスが完全に復元される。
-    (Rust シリアライズ関数とデシリアライズ関数の真の関数合成を直接検証する)。 *)
+    (Aeneas で抽出した tlv_serialize_header と tlv_deserialize_header の合成を検証する)。 *)
 Theorem tlv_header_roundtrip_sound :
   forall (h : tlv_VaultHeader_t) (serialized : array u8 14%usize),
     h.(tlv_VaultHeader_magic) = tlv_VAULT_MAGIC ->
@@ -1290,7 +1293,8 @@ Fixpoint extract_unknown_records (records : list tlv_TlvRecord_t) : list (u8 * a
     補題 14: 混在レコード列に対する未知フィールド保存 (脱落・破損防止) 定理。
     新旧混在フォーマットのシリアライズバイト列を旧バージョンクライアントがパースした際、
     レコード列中に含まれるすべての未知フィールド (tag および raw_bytes) は、
-    1 つも脱落せず、順序や内容が破損することなく完全に保存される。 *)
+    1 つも脱落せず、順序や内容が破損することなく保存される。
+    これは解析結果についての性質で、再直列化は扱わない。 *)
 Lemma tlv_records_preserve_unknown_fields :
   forall (records : list tlv_TlvRecord_t) (bytes rest : slice u8),
     tlv_is_serialized_records records bytes rest ->
@@ -1307,9 +1311,9 @@ Qed.
 
 (** [SPEC]
     最上位定理: Vault 全体に対する未知フィールド構造保存定理。
-    旧バージョンクライアントが未知タグを含む Vault バイト列をパースした際、
-    復元された Vault 構造体内のすべての未知レコード (tag, raw_bytes) は、
-    元の Vault 構造体と完全に一致し、一切の破損・脱落が生じない。 *)
+    シリアライズ関係 tlv_is_serialized_vault v bytes を満たすバイト列の解析に成功した場合、
+    結果の未知レコード (tag, raw_bytes) の列は、元の Vault 構造体 v のものと一致する。
+    これは解析結果についての性質で、再直列化は扱わない。 *)
 Theorem tlv_vault_preserve_unknown_fields :
   forall (v : tlv_Vault_t) (bytes : slice u8),
     tlv_is_serialized_vault v bytes ->
@@ -1325,7 +1329,7 @@ Proof.
   reflexivity.
 Qed.
 
-(** ** 純粋関数型シリアライザー仕様モデルおよび構成的実在性 (Realizability) *)
+(** ** 純粋関数型シリアライザー仕様モデル *)
 
 (** Z 整数から u8 へのモジュロ 256 全域変換関数。 *)
 Lemma Z_mod_256_in_u8_bounds : forall (x : Z),
@@ -1345,7 +1349,7 @@ Definition u8_of_Z (x : Z) : u8 :=
 (** [MODEL]
     スロット単体の純粋関数型直列化バイト列生成仕様。
     Rust 実装 serialize_slot_entry_into に対応する手書きの純粋関数モデル。
-    Rust の実装との一致は証明していない。 *)
+    長さは剰余で切り詰める (Rust は超過をエラーにする)。Rust の実装との一致は証明していない。 *)
 Definition tlv_serialize_slot_bytes (slot : tlv_KekSlotEntry_t) : list u8 :=
   let b2 := u8_of_Z (Z.shiftr (to_Z (tlv_KekSlotEntry_wrapped_dek_len slot)) 8) in
   let b3 := u8_of_Z (to_Z (tlv_KekSlotEntry_wrapped_dek_len slot)) in
@@ -1356,7 +1360,9 @@ Definition tlv_serialize_slot_bytes (slot : tlv_KekSlotEntry_t) : list u8 :=
 
 (** [MODEL]
     未知タグレコード単体の純粋関数型直列化バイト列生成仕様。
-    Rust 実装 serialize_record_into の TlvRecord::Unknown 分岐に対応する。 *)
+    Rust 実装 serialize_record_into の TlvRecord::Unknown 分岐に対応する手書きのモデル。
+    長さは剰余で切り詰める。tag が TAG_ENTRY の場合は Rust がエラーにするが、モデルは表さない。
+    Rust の実装との一致は証明していない。 *)
 Definition tlv_serialize_unknown_bytes (tag : u8) (raw_bytes : alloc_vec_Vec u8) : list u8 :=
   [ tag;
     u8_of_Z (Z.of_nat (length (alloc_vec_Vec_to_list raw_bytes))) ]
@@ -1364,7 +1370,8 @@ Definition tlv_serialize_unknown_bytes (tag : u8) (raw_bytes : alloc_vec_Vec u8)
 
 (** [MODEL]
     既知エントリ単体の純粋関数型直列化バイト列生成仕様。
-    Rust 実装 serialize_record_into の TlvRecord::Entry 分岐に対応する。 *)
+    Rust 実装 serialize_record_into の TlvRecord::Entry 分岐に対応する手書きのモデル。
+    長さは剰余で切り詰める。Rust の実装との一致は証明していない。 *)
 Definition tlv_serialize_entry_bytes (ep : tlv_EntryPayload_t) : list u8 :=
   let payload_len := (16 + length (alloc_vec_Vec_to_list ep.(tlv_EntryPayload_ciphertext)))%nat in
   [ tlv_TAG_ENTRY;
@@ -1382,7 +1389,8 @@ Definition tlv_serialize_record_bytes (r : tlv_TlvRecord_t) : list u8 :=
 
 (** [MODEL]
     VaultHeader の純粋関数型直列化バイト列生成仕様。
-    tlv_serialize_header の配列出力をリスト化したものと同一。 *)
+    マジックが VAULT_MAGIC の場合の tlv_serialize_header の出力 (tlv_serialize_header_eval の右辺) と同じ式である。
+    マジックは定数で、h の値を使わない。 *)
 Definition tlv_serialize_header_bytes (h : tlv_VaultHeader_t) : list u8 :=
   let z := to_Z h.(tlv_VaultHeader_epoch_id) in
   let z6 := z / 256 in
@@ -1406,7 +1414,8 @@ Definition tlv_serialize_header_bytes (h : tlv_VaultHeader_t) : list u8 :=
 
 (** [MODEL]
     Vault 全体の純粋関数型直列化バイト列生成仕様。
-    Rust 実装 serialize に対応する手書きの純粋関数モデル。Rust の実装との一致は証明していない。 *)
+    Rust 実装 serialize に対応する手書きの純粋関数モデル。件数と長さは剰余で切り詰める (Rust は超過をエラーにする)。
+    Rust の実装との一致は証明していない。 *)
 Definition tlv_serialize_vault_bytes (v : tlv_Vault_t) : list u8 :=
   let slot_count := u8_of_Z (Z.of_nat (length v.(tlv_Vault_slots))) in
   let rec_count := length v.(tlv_Vault_records) in

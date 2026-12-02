@@ -18,7 +18,7 @@ Local Open Scope Z_scope.
 (** ** ベクタの型 *)
 
 (** [MODEL]
-    期待する出力。ハンドルは整数値、DEK は先頭の 1 要素、付随データは識別子で表す。 *)
+    期待する出力。ハンドルは整数値、DEK は 1 要素の列に限りその値、付随データは識別子で表す。 *)
 Inductive GoldenOutput : Type :=
   | GOpened : Z -> GoldenOutput
   | GDone : GoldenOutput

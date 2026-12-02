@@ -6,7 +6,7 @@
     部品の解析とスライスの操作がモデル上で失敗しないという前提 (tlv_deserializer_non_failure_env) を条件とする。
     この前提を満たす値は構成していない。
     名前が _totality で終わる部品ごとの補題は、Ok か Fail_ のどちらかを返すという主張で、
-    失敗しないことは示さない。 *)
+    失敗しないことは示さない。これらは result 型の定義から直ちに従う。 *)
 
 From Stdlib Require Import Lia.
 From Stdlib Require Import List.
@@ -75,7 +75,7 @@ Qed.
 
 (** [SPEC]
     補題 4: ヘッダー解析成功後、宣言長を加えた必要長(total_len)がスライス長を超える場合、
-    tlv_deserialize_record は必ず Ok (Err UnexpectedEof) を返し、境界外読み出しは発生しない。 *)
+    tlv_deserialize_record は必ず Ok (Err UnexpectedEof) を返す。 *)
 Lemma tlv_deserialize_record_underflow :
   forall (bytes : slice u8) (header : tlv_TlvHeader_t) (length total_len : usize),
     tlv_parse_tlv_header bytes = Ok (Some header) ->
@@ -95,8 +95,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    補題 5: TLV境界検証が失敗(false)する場合、tlv_deserialize_record は必ず Ok (Err UnexpectedEof) を返し、
-    境界外読み出しが発生しない。 *)
+    補題 5: TLV境界検証が失敗(false)する場合、tlv_deserialize_record は必ず Ok (Err UnexpectedEof) を返す。 *)
 Lemma tlv_deserialize_record_bounds_violation :
   forall (bytes : slice u8),
     tlv_validate_tlv_bounds bytes = Ok false ->
