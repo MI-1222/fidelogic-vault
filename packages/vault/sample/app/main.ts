@@ -273,7 +273,7 @@ createForm.addEventListener("submit", (event) => {
       );
       return `Vault を作成して保管しました (世代 ${metadata.epoch})。`;
     } finally {
-      // 保管先を開く前に失敗した場合も、パスワードを残さない。
+      // 保管先を開く前に失敗した場合も、パスワードの配列を残さない。
       password.fill(0);
     }
   });
@@ -306,7 +306,7 @@ unlockForm.addEventListener("submit", (event) => {
       }
       return "解錠しました。";
     } finally {
-      // SDK に渡す前に失敗した場合も、秘密を残さない。
+      // SDK に渡す前に失敗した場合も、秘密の配列を残さない。
       secret.fill(0);
     }
   });
@@ -353,7 +353,7 @@ element<HTMLButtonElement>("lock").addEventListener("click", () =>
 );
 
 // ページを離れるときも、Worker の消去を依頼する。ロックはページの破棄で解放される。
-// ページが破棄されずに戻る場合に備えて、消去の確認の失敗を表示する。
+// ページが破棄されずに戻る場合に備えて、施錠と破棄の確認の失敗を表示する。
 addEventListener("pagehide", () => {
   closeOpened().catch((error: unknown) => {
     const { message, code } = describeFailure(error);
