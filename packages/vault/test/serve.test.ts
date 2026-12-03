@@ -831,3 +831,153 @@ describe("serveSession の追加の操作", () => {
     });
   }
 });
+
+describe("故障した Worker の線形メモリ", () => {
+  /** 上書きの確認に使う、ゼロにならない値。 */
+  const CANARY = 0xa5;
+
+  /** 線形メモリの全体を、ゼロにならない値で埋める。 */
+  function fillCanary(module: FakeSessionModule): void {
+    new Uint8Array(module.memory.buffer).fill(CANARY);
+  }
+
+  const isZero = (memory: Uint8Array) => memory.every((byte) => byte === 0);
+
+  /** `fatal` を送る瞬間の、線形メモリの全体の複製を記録する。 */
+  function recordAtFatal(endpoint: FakeEndpoint, module: FakeSessionModule) {
+    const snapshots: Uint8Array[] = [];
+    const post = endpoint.postMessage.bind(endpoint);
+    endpoint.postMessage = (message, transfer) => {
+      if ((message as { type?: unknown }).type === "fatal") {
+        snapshots.push(new Uint8Array(module.memory.buffer).slice());
+      }
+      post(message, transfer);
+    };
+    return snapshots;
+  }
+
+  for (const [label, trigger] of [
+    [
+      "エクスポートのトラップ",
+      ({ endpoint, module }: Fixture) => {
+        module.fidelogic_wasm_vault_unlock_password = () => {
+          throw new WebAssembly.RuntimeError("canary-trap");
+        };
+        endpoint.deliver(request("unlockPassword", 5));
+      },
+    ],
+    [
+      "解放の拒否",
+      ({ endpoint, module }: Fixture) => {
+        module.fidelogic_wasm_dealloc = () => 1;
+        endpoint.deliver(request("unlockPassword", 5));
+      },
+    ],
+    ["未知の操作", ({ endpoint }: Fixture) => endpoint.deliver({ id: 5, op: "erase" })],
+    ["Worker の例外の通知", ({ endpoint }: Fixture) => endpoint.fail()],
+  ] as const) {
+    test(`${label}の後は、fatal の通知の前に線形メモリの全体を上書き`, async () => {
+      const fixture = await enter("opened");
+      const { endpoint, module } = fixture;
+      fillCanary(module);
+      const snapshots = recordAtFatal(endpoint, module);
+
+      trigger(fixture);
+
+      assert.deepEqual(endpoint.posted, [FATAL]);
+      assert.equal(snapshots.length, 1);
+      assert.ok(isZero(snapshots[0]!));
+    });
+  }
+
+  test("拡張した線形メモリも、全体を上書き", async () => {
+    const { endpoint, module } = await enter("opened");
+    module.memory.grow(2);
+    fillCanary(module);
+    const snapshots = recordAtFatal(endpoint, module);
+
+    endpoint.deliver({ id: 5, op: "erase" });
+
+    assert.equal(snapshots[0]?.length, 3 * 65_536);
+    assert.ok(isZero(snapshots[0]!));
+  });
+
+  test("fatal の送信が失敗しても、線形メモリを上書き", async () => {
+    const { endpoint, module } = await enter("opened");
+    fillCanary(module);
+    endpoint.postMessage = () => {
+      throw new Error("送信の失敗");
+    };
+
+    assert.doesNotThrow(() => endpoint.deliver({ id: 5, op: "erase" }));
+
+    assert.ok(isZero(new Uint8Array(module.memory.buffer)));
+  });
+
+  test("2 回目の故障の通知は、線形メモリへ書き込まない", async () => {
+    const { endpoint, module } = await enter("opened");
+    endpoint.deliver({ id: 5, op: "erase" });
+    fillCanary(module);
+
+    endpoint.fail();
+
+    assert.ok(new Uint8Array(module.memory.buffer).every((byte) => byte === CANARY));
+  });
+
+  test("成功した要求と、確保の失敗からの復帰では、線形メモリを上書きしない", async () => {
+    const { endpoint, module } = await enter("opened");
+    // 確保の領域と重ならない末尾に、値を置く。
+    const tail = new Uint8Array(module.memory.buffer, module.memory.buffer.byteLength - 8, 8);
+    tail.fill(CANARY);
+
+    endpoint.deliver(request("listEntries", 5));
+    const alloc = module.fidelogic_wasm_alloc;
+    module.fidelogic_wasm_alloc = () => 0;
+    endpoint.deliver(request("listEntries", 6));
+    module.fidelogic_wasm_alloc = alloc;
+
+    assert.deepEqual(
+      endpoint.posted.map((message) => (message as { type: string }).type),
+      ["reply", "allocationFailed"],
+    );
+    assert.ok(tail.every((byte) => byte === CANARY));
+  });
+
+  test("線形メモリを持たないモジュールの故障は、上書きせずに fatal を通知", async () => {
+    const module = createFakeSessionModule();
+    Object.defineProperty(module, "memory", { value: {} });
+    const fixture = serve(module);
+    fixture.endpoint.deliver(request("init", 1));
+    fixture.complete();
+    await settle();
+
+    assert.deepEqual(fixture.endpoint.posted, [FATAL]);
+  });
+
+  test("C ABI の版の不一致でも、線形メモリを上書きしてから fatal を通知", async () => {
+    const module = createFakeSessionModule();
+    module.abiVersion = 0;
+    fillCanary(module);
+    const fixture = serve(module);
+    const snapshots = recordAtFatal(fixture.endpoint, module);
+    fixture.endpoint.deliver(request("init", 1));
+    fixture.complete();
+    await settle();
+
+    assert.deepEqual(fixture.endpoint.posted, [FATAL]);
+    assert.ok(isZero(snapshots[0]!));
+  });
+
+  test("線形メモリの参照が例外を投げても、fatal を通知", async () => {
+    const { endpoint, module } = await enter("opened");
+    Object.defineProperty(module.memory, "buffer", {
+      get() {
+        throw new WebAssembly.RuntimeError("canary-buffer");
+      },
+    });
+
+    assert.doesNotThrow(() => endpoint.deliver({ id: 5, op: "erase" }));
+
+    assert.deepEqual(endpoint.posted, [FATAL]);
+  });
+});

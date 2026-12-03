@@ -19,6 +19,8 @@ import { before, describe, test } from "node:test";
 import { VaultClient, type VaultSession } from "../src/client.ts";
 import type { EntryFields, EntrySummary, SecretFieldName } from "../src/codec.ts";
 import { VaultError } from "../src/errors.ts";
+import type { WorkerPort } from "../src/protocol.ts";
+import { SessionWorkerError } from "../src/session-worker.ts";
 import { type CapturedWorker, createCapturePort } from "./support/capture-port.ts";
 import {
   blake2b,
@@ -559,5 +561,47 @@ describe("線形メモリとヒープの残留", { timeout: 300_000 }, () => {
       countHeapObjects(heapAfter, WASM_OBJECTS),
       countHeapObjects(heapBefore, WASM_OBJECTS),
     );
+  });
+});
+
+describe("故障した Worker の線形メモリ", { timeout: 120_000 }, () => {
+  test("解錠中に未知の要求で故障した Worker は、停止の直前に線形メモリの全体がゼロ", async () => {
+    const workers: CapturedWorker[] = [];
+    const ports: WorkerPort[] = [];
+    const client = await VaultClient.load(
+      { module: new WebAssembly.Module(readFileSync(WASM_URL)) },
+      {
+        createWorker: () => {
+          const port = createCapturePort((worker) => workers.push(worker));
+          ports.push(port);
+          return port;
+        },
+      },
+    );
+    const password = canaryText();
+    const created = await client.createVault(password.slice(), () => {});
+    const dek = workers[0]?.randoms[1];
+    assert.equal(dek?.length, 32);
+    const session = await client.openVault(created.vault);
+    await session.unlockWithPassword(password.slice());
+    const worker = workers.at(-1);
+    const port = ports.at(-1);
+    assert.ok(worker && port && dek);
+    // 対照: 解錠中の線形メモリには DEK がある。
+    const unlocked = worker.copyMemory();
+    assert.ok(unlocked);
+    assert.ok(createScanner([{ label: "DEK", value: dek }])(unlocked).length > 0);
+
+    // Worker の入口を通さずに、未知の操作を送って故障させる。
+    port.postMessage({ id: 0x7fff_ffff, op: "erase" }, []);
+    await assert.rejects(
+      session.listEntries(),
+      (error: unknown) => error instanceof SessionWorkerError && error.code === "crashed",
+    );
+
+    const final = worker.final;
+    assert.ok(final);
+    assert.equal(final.length, unlocked.length);
+    assert.ok(final.every((byte) => byte === 0));
   });
 });
