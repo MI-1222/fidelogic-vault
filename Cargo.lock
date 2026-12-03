@@ -401,7 +401,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "fidelogic-cli"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "arboard",
  "bpaf",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "fidelogic-core"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "aes",
  "aes-gcm-siv",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "fidelogic-wasm"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "aquamarine",
  "dlmalloc",
