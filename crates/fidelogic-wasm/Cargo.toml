@@ -18,8 +18,11 @@ ci-inspection = ["fidelogic-core/ci-inspection"]
 
 [dependencies]
 fidelogic-core = { workspace = true }
-dlmalloc = { workspace = true }
 aquamarine = { workspace = true }
+
+# グローバルアロケータは wasm32 向けのビルドだけで使う。ネイティブ向けのビルドでは未使用の依存になる。
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+dlmalloc = { workspace = true }
 
 [dev-dependencies]
 fidelogic-core = { workspace = true, features = ["test-hooks"] }

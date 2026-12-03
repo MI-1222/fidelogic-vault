@@ -38,6 +38,10 @@ extern crate std;
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+// `aquamarine` は doc ビルドの図の描画だけに使う。
+// 通常のビルドで未使用の依存と判定されないように、名前だけを取り込む。
+use aquamarine as _;
+
 #[cfg(feature = "profile-lite")]
 pub mod profile_lite;
 
