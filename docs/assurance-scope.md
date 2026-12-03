@@ -38,7 +38,7 @@ Fidelogic Vault のコア (`fidelogic-core`) と Wasm の C ABI (`fidelogic-wasm
 
 ## Rocq の定理
 
-`proofs/audited_theorems.json` に登録した定理と補題は、CI の公理監査で、`Admitted` と未承認の公理に依存しないことを確かめる。登録していない定理と補題は、監査の対象ではない。カーネルの検査 (ガード検査など) を無効にした定義への依存は、見落とす場合がある (「信頼する要素」を参照)。
+`proofs/audited_theorems.json` に登録した定理と補題は、CI の公理監査で、`Admitted` と未承認の公理に依存しないことを確かめる。登録していない定理と補題は、監査の対象ではない。カーネルの検査 (ガード検査など) を無効にした定義に依存する場合も、監査は失敗する。解析の限界は「信頼する要素」に書いた。
 TLV のモジュール (`TlvSoundness`、`TlvTotality`、`TlvRoundtrip`) は、`scripts/audit_axioms.py` が承認する公理に依存してよい。他のモジュールの登録分には、公理を許可していない。
 
 承認する公理には、Aeneas の基本定義の公理のほかに、抽出で本体の無い宣言になった標準ライブラリの関数と、本プロジェクトが加えた公理がある。本プロジェクトが加えた公理は、配列とスライスの変換に関する 3 つ (`array_to_slice_len`、`array_to_slice_index`、`mk_array_index_nth`) と、`RangeFrom::get` の仕様である。`RangeFrom::get` の公理は、`Primitives.v` と `TlvRoundtrip.v` に 1 つずつあり、証明が使うのは後者だけである。監査は公理を名前 (末尾の一致を含む) で照合する。
@@ -217,5 +217,8 @@ JavaScript のヒープは、同じテストで `node:v8` のヒープスナッ�
 - Rocq のカーネル、Charon / Aeneas の抽出、監査で承認した公理
 - 暗号と消去の依存クレート (RustCrypto の各クレート、`curve25519-dalek`、`subtle`、`zeroize`) と、アロケータ (`dlmalloc`)
 - 検査スクリプトの判定。逆アセンブルした命令の形を照合する方式で、欠陥を検出することの自動テストは無い
-- 公理監査の解析 (`scripts/audit_axioms.py`)。`Print Assumptions` の出力のうち、`名前 : 型` の形の行だけを読む。ガード検査を切った定義への依存を示す行 (`is assumed to be guarded.` など) は読み飛ばすため、承認済みの公理にも依存する対象では、検査を切った定義を見落とす場合がある (Rocq 9.1.0 で確認した。CI の版では未確認)。現在の `proofs/` に、検査を切る指定は無い。この解析の欠陥を検出する自動テストも無い
+- 公理監査の解析 (`scripts/audit_axioms.py`)。`Print Assumptions` の出力から、公理を示す `名前 : 型` の行と、検査を切った定義への依存を示す行 (`is assumed to be guarded.`、`is assumed to be positive.`、`relies on an unsafe hierarchy.`) を読む。後者の行の形式は Rocq 9.1.0 で確かめたもので、CI の版では、その行が出る場合を確かめていない。現在の `proofs/` に、検査を切る指定は無い。次の限界が残る
+  - `relies on definitional UIP.` の行は、失敗にしない
+  - 公理の名前は ASCII の識別子として読むため、Unicode を含む名前の公理の行を読み飛ばす
+  - 解析の単体テスト (`scripts/tests/test_audit_axioms.py`) は、CI では実行していない
 - 線形メモリの走査の判定。鍵と中間値の計算は、Vault の DEK の包みの復号と、Node.js の計算や参照値との一致をテストの中で確かめる。走査と作業メモリの探索は、埋め込んだ値で確かめる。本番ビルドから消去を外した欠陥を検出することは手作業で確かめ、自動テストは無い
