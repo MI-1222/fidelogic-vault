@@ -4691,16 +4691,16 @@ mod tests {
         let vault = Vault::new(header, vec![slot0.clone(), slot1], vec![]);
 
         // 並列テスト実行時のOSスケジューリング揺らぎの影響を減らすため、複数回計測の最小値で比較する。
+        // 基準と比較対象を別々のループで続けて計測すると、負荷の変化が比に現れる。
+        // そのため、1 回ごとに両方を続けて計測し、同じ時期の負荷の下で比べる。
         let mut baseline_argon2_ns = u128::MAX;
+        let mut prf_first_ns = u128::MAX;
         for _ in 0..3 {
             let start_base = std::time::Instant::now();
             let _ = unwrap_dek_slot0_for_header(&slot0, password, &header).unwrap();
             baseline_argon2_ns = baseline_argon2_ns.min(start_base.elapsed().as_nanos());
-        }
 
-        // 先頭 Slot 1 (PRF) が即座に成功する構成でも、後続 Slot 0 に対するダミー Argon2id が走る。
-        let mut prf_first_ns = u128::MAX;
-        for _ in 0..3 {
+            // 先頭 Slot 1 (PRF) が即座に成功する構成でも、後続 Slot 0 に対するダミー Argon2id が走る。
             let mut engine = VaultEngine::from_slot_entries(&vault.slots);
             let start_prf_first = std::time::Instant::now();
             let used = engine

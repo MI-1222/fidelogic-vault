@@ -32,7 +32,9 @@ fetch_and_extract() {
   local archive="${INSTALL_DIR}/${url##*/}"
 
   echo "==> Downloading ${url}..."
-  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 3 \
+  # 配信側の一時的な失敗 (HTTP 618 など) も再試行する。取得物は次の行の SHA-256 で照合するため、再試行で別の内容を受け入れることはない。
+  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+    --retry 3 --retry-all-errors \
     --output "${archive}" "${url}"
   echo "${expected_sha256}  ${archive}" | sha256sum --check --strict -
   tar -xzf "${archive}" -C "${INSTALL_DIR}"

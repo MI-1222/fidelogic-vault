@@ -13,22 +13,16 @@ use common::entry_vault::{
 };
 use common::fixture::{Tamper, write_fixture, write_vault};
 use common::{
-    Options, PASSWORD, Session, TempDir, TestResult, assert_failure, mode_of, read_vault, text,
+    AUTHENTICATION_FAILED, AUTHENTICATION_FAILED_LINE, CONSENT_PROMPT, NOTES_PROMPT, Options,
+    PASSWORD, PASSWORD_FIELD_PROMPT, PASSWORD_PROMPT, REPEAT_PASSWORD_PROMPT, Session, TOTP_PROMPT,
+    TempDir, TestResult, URL_PROMPT, USERNAME_PROMPT, assert_failure, mode_of, read_vault, text,
 };
 use fidelogic_cli::sys::storage::{VaultLock, VaultPath};
 use fidelogic_core::{Credential, SecretVec, TlvRecord, UnknownField};
 
-const PASSWORD_PROMPT: &str = "マスターパスワード: ";
-const USERNAME_PROMPT: &str = "ユーザー名 (空の Enter で";
-const PASSWORD_FIELD_PROMPT: &str = "パスワード (空の Enter で";
-const REPEAT_PROMPT: &str = "もう一度入力してください: ";
-const URL_PROMPT: &str = "URL (空の Enter で";
-const TOTP_PROMPT: &str = "otpauth URI (空の Enter で";
-const NOTES_PROMPT: &str = "メモ (1 行) (空の Enter で";
 const DELETE_PROMPT: &str = "削除します。元に戻せません。";
 const EXPORT_PROMPT: &str = "平文を書き出します。";
 const EXPORT_WARNING: &str = "暗号化していない平文で、すべてのパスワードを含みます。";
-const AUTHENTICATION_FAILED: &str = "Vault の解錠に失敗しました。";
 
 /// 端末で実行ファイルを起動し、マスターパスワードを入力する。
 fn start(args: &[&str]) -> Result<Session, Box<dyn std::error::Error>> {
@@ -43,7 +37,7 @@ fn answer_fields(session: &mut Session, answers: [&str; 5]) -> TestResult {
     session.answer(USERNAME_PROMPT, username)?;
     session.answer(PASSWORD_FIELD_PROMPT, password)?;
     if !password.is_empty() {
-        session.answer(REPEAT_PROMPT, password)?;
+        session.answer(REPEAT_PASSWORD_PROMPT, password)?;
     }
     session.answer(URL_PROMPT, url)?;
     session.answer(TOTP_PROMPT, totp)?;
@@ -199,6 +193,39 @@ fn test_set_updates_only_the_entered_fields() -> TestResult {
     Ok(())
 }
 
+/// 追加と更新の保存が、Slot 1 を含むスロットを変えず、PRF の出力でも解錠できること。
+#[test]
+fn test_set_keeps_the_prf_slot() -> TestResult {
+    let target = EntryVault::with_prf_slot(&[credential(1, "site")])?;
+    let before = read_vault(&target.vault)?;
+    assert_eq!(
+        before
+            .slots
+            .iter()
+            .map(fidelogic_core::KekSlotEntry::slot_id)
+            .collect::<Vec<_>>(),
+        [0, 1, 2, common::fixture::UNKNOWN_SLOT_ID],
+        "Slot 1 を持つ Vault の作成に失敗。"
+    );
+    target.assert_prf_slot_unlocks()?;
+
+    let mut session = start(&["set", "--vault", target.vault_text()?, "added"])?;
+    answer_fields(&mut session, ["", "", "", "", ""])?;
+    let outcome = session.finish()?;
+    assert_eq!(outcome.status, 0, "追加に失敗: {}", outcome.stderr);
+
+    let mut session = start(&["set", "--vault", target.vault_text()?, "site"])?;
+    answer_fields(&mut session, ["", "rotated", "", "", ""])?;
+    let outcome = session.finish()?;
+    assert_eq!(outcome.status, 0, "更新に失敗: {}", outcome.stderr);
+
+    assert_eq!(target.epoch()?, before.header.epoch_id + 2);
+    target.assert_preserved(&before)?;
+    target.assert_prf_slot_unlocks()?;
+    assert_eq!(target.credentials()?.len(), 2);
+    Ok(())
+}
+
 #[test]
 fn test_set_without_changes_does_not_save() -> TestResult {
     let target = EntryVault::new(&[credential(1, "site")])?;
@@ -347,7 +374,7 @@ fn test_set_input_errors_leave_the_vault_unchanged() -> TestResult {
     let mut session = start(&args)?;
     session.answer(USERNAME_PROMPT, "")?;
     session.answer(PASSWORD_FIELD_PROMPT, "one")?;
-    session.answer(REPEAT_PROMPT, "two")?;
+    session.answer(REPEAT_PASSWORD_PROMPT, "two")?;
     assert_failure(
         &session.finish()?,
         1,
@@ -692,7 +719,7 @@ fn test_reading_commands_reject_tampered_vaults_alike() -> TestResult {
             let output = run_without_terminal(&full, b"")?;
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(
-                stderr, "fidelogic-cli: Vault の解錠に失敗しました。\n",
+                stderr, AUTHENTICATION_FAILED_LINE,
                 "{name}の {args:?} の出力の確認に失敗。"
             );
             assert_eq!(
@@ -739,7 +766,7 @@ fn test_delete_removes_one_entry_after_consent() -> TestResult {
     for answer in ["y", "YES"] {
         let title = if answer == "y" { "drop me" } else { "keep" };
         let mut session = start(&["delete", "--vault", target.vault_text()?, title])?;
-        session.answer("y/N", answer)?;
+        session.answer(CONSENT_PROMPT, answer)?;
         let outcome = session.finish()?;
         assert_eq!(outcome.status, 0, "削除に失敗: {}", outcome.stderr);
         assert!(
@@ -766,6 +793,23 @@ fn test_delete_removes_one_entry_after_consent() -> TestResult {
     Ok(())
 }
 
+/// 削除の保存が、Slot 1 を含むスロットを変えず、PRF の出力でも解錠できること。
+#[test]
+fn test_delete_keeps_the_prf_slot() -> TestResult {
+    let target = EntryVault::with_prf_slot(&[credential(1, "drop"), credential(2, "keep")])?;
+    let before = read_vault(&target.vault)?;
+    let mut session = start(&["delete", "--vault", target.vault_text()?, "drop"])?;
+    session.answer(CONSENT_PROMPT, "y")?;
+    let outcome = session.finish()?;
+    assert_eq!(outcome.status, 0, "削除に失敗: {}", outcome.stderr);
+
+    assert_eq!(target.epoch()?, before.header.epoch_id + 1);
+    target.assert_preserved(&before)?;
+    target.assert_prf_slot_unlocks()?;
+    assert_eq!(target.credentials()?.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn test_delete_is_declined_or_interrupted_without_saving() -> TestResult {
     let target = EntryVault::new(&[credential(1, "site")])?;
@@ -773,16 +817,16 @@ fn test_delete_is_declined_or_interrupted_without_saving() -> TestResult {
     let args = ["delete", "--vault", target.vault_text()?, "site"];
     for answer in ["n", "ye", "yy"] {
         let mut session = start(&args)?;
-        session.answer("y/N", answer)?;
+        session.answer(CONSENT_PROMPT, answer)?;
         assert_failure(&session.finish()?, 1, "削除に同意しなかったため");
     }
     let mut session = start(&args)?;
-    session.wait_for_screen("y/N", 1)?;
+    session.wait_for_screen(CONSENT_PROMPT, 1)?;
     session.type_input(b"\x04")?;
     assert_failure(&session.finish()?, 1, "削除に同意しなかったため");
 
     let mut session = start(&args)?;
-    session.wait_for_screen("y/N", 1)?;
+    session.wait_for_screen(CONSENT_PROMPT, 1)?;
     session.send_signal(libc::SIGINT)?;
     assert_failure(&session.finish()?, 130, "中断");
 
@@ -790,7 +834,7 @@ fn test_delete_is_declined_or_interrupted_without_saving() -> TestResult {
     let session = start(&["delete", "--vault", target.vault_text()?, "missing"])?;
     let outcome = session.finish()?;
     assert_failure(&outcome, 1, "指定されたエントリがありません。");
-    assert!(!outcome.screen.contains("y/N"));
+    assert!(!outcome.screen.contains(CONSENT_PROMPT));
 
     assert!(target.contents()? == before);
     Ok(())

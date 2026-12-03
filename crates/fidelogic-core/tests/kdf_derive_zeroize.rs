@@ -9,7 +9,6 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use fidelogic_core::{Argon2Params, CryptoError};
 
@@ -19,10 +18,16 @@ const KEY_SENTINEL: &[u8; 32] = b"FIDELOGIC_DERIVED_KEY_SENTINEL!!";
 thread_local! {
     /// ヒープ解放時検査の有効化フラグ。
     ///
-    /// アロケータはプロセス全体で共有されるため、フラグはスレッド単位で持つ。
+    /// アロケータはプロセス全体で共有されるため、検査の状態はスレッド単位で持つ。
     /// 検査区間を実行しているスレッドの解放だけを検査対象とし、他スレッドの解放を誤検知しないようにする。
     /// `const` 初期化かつ `Drop` を持たない型なので、`dealloc` 内で参照しても割り当ては発生しない。
     static TRACKING_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// 鍵センチネルを含んだまま解放された領域があったかを示すフラグ。
+    ///
+    /// テストごとに独立させ、並列に実行する別のテストの初期化や検知と干渉しないようにする。
+    static LEAK_DETECTED: Cell<bool> = const { Cell::new(false) };
+    /// 検査対象の大きさで解放された領域の数。
+    static CHECKED_DEALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 thread_local! {
     /// 作業メモリの検査で対象にする解放の大きさ。0 の場合は検査しない。
@@ -32,8 +37,6 @@ thread_local! {
     /// 対象の大きさの解放のうち、ゼロでないバイトを含んでいた回数。
     static WORKING_MEMORY_DIRTY: Cell<usize> = const { Cell::new(0) };
 }
-static LEAK_DETECTED: AtomicBool = AtomicBool::new(false);
-static CHECKED_DEALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// 解放前のヒープブロックに鍵センチネルが残っていないかを監視するテスト用アロケータ。
 struct ZeroizeCheckingAllocator;
@@ -53,13 +56,13 @@ unsafe impl GlobalAlloc for ZeroizeCheckingAllocator {
             }
         }
         if TRACKING_ACTIVE.get() && layout.size() >= KEY_SENTINEL.len() {
-            CHECKED_DEALLOC_COUNT.fetch_add(1, Ordering::SeqCst);
+            CHECKED_DEALLOC_COUNT.set(CHECKED_DEALLOC_COUNT.get() + 1);
             let freed_bytes = unsafe { core::slice::from_raw_parts(ptr, layout.size()) };
             if freed_bytes
                 .windows(KEY_SENTINEL.len())
                 .any(|window| window == KEY_SENTINEL)
             {
-                LEAK_DETECTED.store(true, Ordering::SeqCst);
+                LEAK_DETECTED.set(true);
             }
         }
         unsafe { System.dealloc(ptr, layout) }
@@ -133,8 +136,8 @@ fn test_kdf_derive_key_vec_no_heap_residue_on_failure() {
     let mut hook_called = false;
     let mut saw_key_in_heap = false;
 
-    LEAK_DETECTED.store(false, Ordering::SeqCst);
-    CHECKED_DEALLOC_COUNT.store(0, Ordering::SeqCst);
+    LEAK_DETECTED.set(false);
+    CHECKED_DEALLOC_COUNT.set(0);
     TRACKING_ACTIVE.set(true);
 
     let res = params.derive_key_vec_with_secret_fn(password, salt, secret, |_, _, _, out| {
@@ -163,17 +166,17 @@ fn test_kdf_derive_key_vec_no_heap_residue_on_failure() {
         "鍵導出失敗エラーがそのまま返却されることを確認。"
     );
     assert!(
-        CHECKED_DEALLOC_COUNT.load(Ordering::SeqCst) >= 1,
+        CHECKED_DEALLOC_COUNT.get() >= 1,
         "検査対象サイズのヒープブロックが実際に確保・解放されたことを確認。"
     );
     assert!(
-        !LEAK_DETECTED.load(Ordering::SeqCst),
+        !LEAK_DETECTED.get(),
         "鍵導出失敗時に解放されたヒープ領域へ鍵データが残留しないことを確認。"
     );
 
     // 陽性対照: 通常の Vec<u8> をゼロ消去せず解放した場合にリークを検知できることを確認する。
-    LEAK_DETECTED.store(false, Ordering::SeqCst);
-    CHECKED_DEALLOC_COUNT.store(0, Ordering::SeqCst);
+    LEAK_DETECTED.set(false);
+    CHECKED_DEALLOC_COUNT.set(0);
     TRACKING_ACTIVE.set(true);
     {
         let leaked_vec = core::hint::black_box(KEY_SENTINEL.to_vec());
@@ -182,11 +185,11 @@ fn test_kdf_derive_key_vec_no_heap_residue_on_failure() {
     TRACKING_ACTIVE.set(false);
 
     assert!(
-        CHECKED_DEALLOC_COUNT.load(Ordering::SeqCst) >= 1,
+        CHECKED_DEALLOC_COUNT.get() >= 1,
         "陽性対照のヒープ解放が検査されたことを確認。"
     );
     assert!(
-        LEAK_DETECTED.load(Ordering::SeqCst),
+        LEAK_DETECTED.get(),
         "未消去バッファの解放時に検査アロケータが鍵残留を正しく検知できることを確認。"
     );
 }

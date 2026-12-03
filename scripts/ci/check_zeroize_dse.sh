@@ -151,10 +151,6 @@ if not matched_stores:
     print("コンパイラの最適化 (Dead Store Elimination) によりゼロクリア処理が消去された可能性があります。", file=sys.stderr)
     sys.exit(1)
 
-print(f"==> [{profile}] [SUCCESS] Verified zeroize stores preserved in '{target_sym}' scope (call chain: {' -> '.join(call_chain)}):")
-for fid, line_no, code, inst in matched_stores:
-    print(f"  Line {line_no} in func {fid}: [{inst}] -> {code}")
-
 # zeroize ゼロクリアストア関数群(i32.const 0 に続く i32.store8 ループ、または memory.fill によるゼロ埋め)を抽出.
 zero_loop_funcs = set()
 for fid, (_, f_lines) in funcs.items():
@@ -166,6 +162,10 @@ target_callees = set(call_chain) - {func_id}
 if not (target_callees & zero_loop_funcs):
     print(f"Error: [{profile}] '{target_sym}' の呼び出し先にゼロクリアストア命令を特定できませんでした。", file=sys.stderr)
     sys.exit(1)
+
+print(f"==> [{profile}] [SUCCESS] Verified zeroize stores preserved in '{target_sym}' scope (call chain: {' -> '.join(call_chain)}):")
+for fid, line_no, code, inst in matched_stores:
+    print(f"  Line {line_no} in func {fid}: [{inst}] -> {code}")
 
 # 4. 検査用ビルドの暗号・鍵導出のエクスポート関数 (x25519_dh、vault_encrypt、vault_decrypt、kdf_derive_key は検査用ビルドだけにある) からの、
 # ゼロ消去処理への到達の検証(DSE/DCE バイパス防止).

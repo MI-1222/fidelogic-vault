@@ -13,7 +13,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::entry_vault::{EntryVault, credential, spawn_without_terminal};
-use common::{Options, PASSWORD, Redirect, Session, TIMEOUT, TestResult, read_vault};
+use common::{
+    AUTHENTICATION_FAILED, COMMAND_PROMPT, CONSENT_PROMPT, NOTES_PROMPT, Options, PASSWORD,
+    PASSWORD_FIELD_PROMPT, PASSWORD_PROMPT, REPEAT_PASSWORD_PROMPT, Redirect, Session, TIMEOUT,
+    TOTP_PROMPT, TestResult, URL_PROMPT, USERNAME_PROMPT, read_vault,
+};
 use fidelogic_cli::sys::storage::{VaultLock, VaultPath};
 
 const UNLOCKED: &str = "解錠しました。";
@@ -21,7 +25,6 @@ const LOCKED: &str = "施錠しました。";
 const IDLE_LOCKED: &str = "無操作の時間が上限に達したため、施錠しました。";
 const OUTPUT_IDLE_FAILED: &str =
     "無操作の時間が上限に達したため、結果の出力を中止し、施錠しました。";
-const COMMAND_PROMPT: &str = "fidelogic> ";
 
 /// 子の出力の 1 本を、行ごとに受け取る。
 struct Lines {
@@ -295,7 +298,7 @@ fn test_replaced_key_ends_the_session() -> TestResult {
     fs::write(&target.vault, other.contents()?)?;
     session.send(b"list")?;
     let ended = session.wait()?;
-    ended.assert_last_error(3, "Vault の解錠に失敗しました。");
+    ended.assert_last_error(3, AUTHENTICATION_FAILED);
     assert!(ended.output.is_empty());
     Ok(())
 }
@@ -582,7 +585,7 @@ fn test_wrong_password_does_not_start_the_session() -> TestResult {
         ],
         b"list\n",
     )?;
-    common::entry_vault::assert_process_failure(&output, 3, "Vault の解錠に失敗しました。");
+    common::entry_vault::assert_process_failure(&output, 3, AUTHENTICATION_FAILED);
     Ok(())
 }
 
@@ -595,7 +598,7 @@ fn terminal(target: &EntryVault, extra: &[&str]) -> Result<Session, Box<dyn std:
         ..Options::default()
     };
     let mut session = Session::spawn(&args, &options)?;
-    session.answer("マスターパスワード: ", PASSWORD)?;
+    session.answer(PASSWORD_PROMPT, PASSWORD)?;
     Ok(session)
 }
 
@@ -612,12 +615,12 @@ fn test_interactive_session_edits_entries() -> TestResult {
     let epoch = target.epoch()?;
     let mut session = terminal(&target, &[])?;
     command(&mut session, 1, "set added entry")?;
-    session.answer("ユーザー名 (", "Typed-User")?;
-    session.answer("パスワード (", "typed-secret")?;
-    session.answer("もう一度入力してください: ", "typed-secret")?;
-    session.answer("URL (", "")?;
-    session.answer("otpauth URI (", "")?;
-    session.answer("メモ (1 行)", "")?;
+    session.answer(USERNAME_PROMPT, "Typed-User")?;
+    session.answer(PASSWORD_FIELD_PROMPT, "typed-secret")?;
+    session.answer(REPEAT_PASSWORD_PROMPT, "typed-secret")?;
+    session.answer(URL_PROMPT, "")?;
+    session.answer(TOTP_PROMPT, "")?;
+    session.answer(NOTES_PROMPT, "")?;
     command(&mut session, 2, "list")?;
     session.wait_for_screen("added entry\ttyped-user", 1)?;
     assert!(
@@ -627,11 +630,11 @@ fn test_interactive_session_edits_entries() -> TestResult {
     command(&mut session, 3, "get added entry --field password")?;
     session.wait_for_screen("typed-secret\r\n", 1)?;
     command(&mut session, 4, "delete existing")?;
-    session.answer("y/N", "y")?;
+    session.answer(CONSENT_PROMPT, "y")?;
     session.wait_for_screen("エントリを削除しました: existing", 1)?;
     // 続けて保存した後も、自分の保存を巻き戻しと扱わない。
     command(&mut session, 5, "delete added entry")?;
-    session.wait_for_screen("y/N", 2)?;
+    session.wait_for_screen(CONSENT_PROMPT, 2)?;
     session.type_input(b"n\r")?;
     command(&mut session, 6, "list")?;
     command(&mut session, 7, "exit")?;
@@ -659,12 +662,12 @@ fn test_own_save_advances_the_rollback_baseline() -> TestResult {
         let mut session = terminal(&target, &[])?;
         command(&mut session, 1, saving)?;
         if saving == "set a" {
-            session.answer("ユーザー名 (", "changed")?;
-            for prompt in ["パスワード (", "URL (", "otpauth URI (", "メモ (1 行)"] {
+            session.answer(USERNAME_PROMPT, "changed")?;
+            for prompt in [PASSWORD_FIELD_PROMPT, URL_PROMPT, TOTP_PROMPT, NOTES_PROMPT] {
                 session.answer(prompt, "")?;
             }
         } else {
-            session.answer("y/N", "y")?;
+            session.answer(CONSENT_PROMPT, "y")?;
         }
         session.wait_for_screen(COMMAND_PROMPT, 2)?;
         fs::write(&target.vault, &original)?;
@@ -690,7 +693,7 @@ fn test_end_of_input_cancels_a_field_but_ends_the_session_at_the_prompt() -> Tes
     let before = target.contents()?;
     let mut session = terminal(&target, &[])?;
     command(&mut session, 1, "set a")?;
-    session.wait_for_screen("ユーザー名 (", 1)?;
+    session.wait_for_screen(USERNAME_PROMPT, 1)?;
     session.type_input(b"\x04")?;
     session.wait_for_screen("エントリを保存しませんでした。", 1)?;
     session.wait_for_screen(COMMAND_PROMPT, 2)?;
@@ -708,8 +711,8 @@ fn test_interrupt_at_any_prompt_ends_the_session() -> TestResult {
     let before = target.contents()?;
     for (line, prompt) in [
         (None, COMMAND_PROMPT),
-        (Some("set a"), "ユーザー名 ("),
-        (Some("delete a"), "y/N"),
+        (Some("set a"), USERNAME_PROMPT),
+        (Some("delete a"), CONSENT_PROMPT),
     ] {
         let mut session = terminal(&target, &[])?;
         if let Some(line) = line {
@@ -735,8 +738,8 @@ fn test_idle_timeout_applies_to_every_prompt() -> TestResult {
     let before = target.contents()?;
     for (line, prompt) in [
         (None, COMMAND_PROMPT),
-        (Some("set a"), "ユーザー名 ("),
-        (Some("delete a"), "y/N"),
+        (Some("set a"), USERNAME_PROMPT),
+        (Some("delete a"), CONSENT_PROMPT),
     ] {
         let mut session = terminal(&target, &["--idle-timeout", "1"])?;
         if let Some(line) = line {

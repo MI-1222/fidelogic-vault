@@ -10,7 +10,10 @@ use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use common::entry_vault::{EntryVault, credential, run_without_terminal};
-use common::{Options, Session, TIMEOUT, TestResult, assert_failure, read_vault};
+use common::{
+    CONSENT_PROMPT, Options, PASSWORD_PROMPT, Session, TIMEOUT, TestResult, assert_failure,
+    read_vault,
+};
 use fidelogic_cli::sys::storage::{VaultLock, VaultPath};
 
 /// 同時に書き込むプロセスの数。
@@ -18,9 +21,6 @@ const WRITERS: u8 = 10;
 
 /// ロックの競合で失敗した場合のメッセージ。
 const LOCKED: &str = "他の処理が Vault を使用中です。";
-
-/// 端末から読み込むマスターパスワードのプロンプト。
-const PASSWORD_PROMPT: &str = "マスターパスワード: ";
 
 /// やり直すまでの間隔。
 const RETRY_INTERVAL: Duration = Duration::from_millis(5);
@@ -159,9 +159,9 @@ fn test_older_snapshot_written_during_a_command_is_a_rollback() -> TestResult {
     )?;
     session.answer(PASSWORD_PROMPT, common::PASSWORD)?;
     // 同意の問いの表示は、Vault の読み込みと解錠が済んだことを示す。
-    session.wait_for_screen("y/N", 1)?;
+    session.wait_for_screen(CONSENT_PROMPT, 1)?;
     fs::write(&target.vault, &snapshot)?;
-    session.answer("y/N", "y")?;
+    session.answer(CONSENT_PROMPT, "y")?;
     assert_failure(
         &session.finish()?,
         1,

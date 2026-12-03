@@ -42,10 +42,9 @@ on:
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
+# ワークフロー全体の権限は読み取りだけにする。Pages への書き込みは、公開のジョブにだけ与える。
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -60,9 +59,15 @@ jobs:
   build:
     name: Build Documentation
     runs-on: ubuntu-26.04
+    # `actions/configure-pages` が Pages の設定を読む。
+    permissions:
+      contents: read
+      pages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # ------------------------------------------------------------------------
       # 1. Rust API ドキュメント (Rustdoc) の生成
@@ -118,6 +123,10 @@ jobs:
     name: Deploy to GitHub Pages
     if: github.event_name != 'pull_request'
     needs: build
+    # リポジトリのコードは取得しないため、Pages への書き込みと OIDC のトークンだけを与える。
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

@@ -1,7 +1,7 @@
 //! エントリを扱うサブコマンドのテストで使う Vault の作成と読み取り、制御端末の無い実行。
 //!
 //! Vault は、Slot 0 (高速な鍵導出パラメータ)、Slot 2、解釈できないスロット、未知のレコードを持つ。
-//! エントリは、コアの型で直接書き込む。
+//! Slot 1 は、[`EntryVault::with_prf_slot`] で作った場合だけ持つ。エントリは、コアの型で直接書き込む。
 
 use std::error::Error;
 use std::io::Write;
@@ -13,12 +13,13 @@ use fidelogic_cli::recovery_code::RecoveryCode;
 use fidelogic_cli::sys::random::fill_random;
 use fidelogic_core::{
     Argon2Params, CipherSuiteId, Credential, EntrySource, SecretVec, Vault, VaultCipher,
-    create_vault, deserialize, open_entries, seal_vault,
+    create_vault, deserialize, open_entries, seal_vault, unwrap_dek_slot0_for_header,
+    wrap_dek_slot1_for_header,
 };
 
 use super::fixture::{
-    OLD_CODE, UNKNOWN_SLOT_ID, assert_unknown_records_kept, dek_by_password, unknown_records,
-    unknown_slot, write_vault,
+    OLD_CODE, PRF_SECRET, UNKNOWN_SLOT_ID, assert_unknown_records_kept, dek_by_password,
+    dek_by_prf, unknown_records, unknown_slot, write_vault,
 };
 use super::{PASSWORD, TempDir, TestResult, read_vault, spawn_lock};
 
@@ -32,6 +33,17 @@ pub struct EntryVault {
 impl EntryVault {
     /// エントリの無い Vault を作り、`credentials` を書き込む。
     pub fn new(credentials: &[Credential]) -> Result<Self, Box<dyn Error>> {
+        Self::create(credentials, false)
+    }
+
+    /// [`EntryVault::new`] と同じ Vault に、Slot 1 (WebAuthn PRF) を足して作る。
+    ///
+    /// Slot 1 は、`PRF_SECRET` で解錠できる。鍵導出は Slot 0 と同じ高速なパラメータで、固定の Vault より速い。
+    pub fn with_prf_slot(credentials: &[Credential]) -> Result<Self, Box<dyn Error>> {
+        Self::create(credentials, true)
+    }
+
+    fn create(credentials: &[Credential], prf_slot: bool) -> Result<Self, Box<dyn Error>> {
         let directory = TempDir::new()?;
         let vault = directory.path("vault.fvl");
         let password_file = directory.path("password");
@@ -45,6 +57,17 @@ impl EntryVault {
         )
         .map_err(|error| format!("{error}"))?;
         let (mut parsed, _) = deserialize(&contents).map_err(|error| format!("{error}"))?;
+        if prf_slot {
+            let password_slot = parsed.slots.first().ok_or("Slot 0 がありません。")?;
+            let dek =
+                unwrap_dek_slot0_for_header(password_slot, PASSWORD.as_bytes(), &parsed.header)
+                    .map_err(|error| format!("{error}"))?;
+            let slot =
+                wrap_dek_slot1_for_header(&dek, &PRF_SECRET, &[3; 32], &[4; 24], &parsed.header)
+                    .map_err(|error| format!("{error}"))?;
+            // Slot 0 と Slot 2 の間に置き、スロットの識別子の昇順にする。
+            parsed.slots.insert(1, slot);
+        }
         parsed.slots.push(unknown_slot(UNKNOWN_SLOT_ID, 0xC3)?);
         parsed.records.extend(unknown_records()?);
         replace_entries(&mut parsed, credentials)?;
@@ -93,6 +116,17 @@ impl EntryVault {
         vault.header.epoch_id = epoch;
         seal_into(&mut vault, &cipher, credentials)?;
         write_vault(&self.vault, &vault)
+    }
+
+    /// Slot 1 の PRF の出力と、パスワードの両方で、同じ DEK を取り出せること。
+    pub fn assert_prf_slot_unlocks(&self) -> TestResult {
+        let vault = read_vault(&self.vault)?;
+        let by_password = dek_by_password(&vault, PASSWORD).ok_or("解錠に失敗しました。")?;
+        assert!(
+            dek_by_prf(&vault) == Some(by_password),
+            "PRF の出力での解錠の確認に失敗。"
+        );
+        Ok(())
     }
 
     /// 保存後も、Slot と未知のレコードが残り、全エントリを認証して復号でき、権限が `0600` であること。

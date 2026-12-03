@@ -41,6 +41,12 @@ thread_local! {
 /// 検査対象サイズの解放回数カウンタ。
 static CHECKED_DEALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// 検査対象とする解放ブロックの最小バイト長。
+///
+/// 監視パターンのうち最短のものの長さに合わせる。
+/// これより短いブロックには、どのパターンも収まらないため、検査も計数もしない。
+static MIN_INSPECTED_BLOCK_SIZE: AtomicUsize = AtomicUsize::new(1);
+
 /// 厳格全ゼロ検査の対象ポインタアドレス (`0` のとき無効)。
 static EXACT_ZERO_TARGET_PTR: AtomicUsize = AtomicUsize::new(0);
 
@@ -114,7 +120,8 @@ unsafe impl GlobalAlloc for MemoryHygieneAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if TRACKING_ACTIVE.get() && layout.size() >= 8 {
+        if TRACKING_ACTIVE.get() && layout.size() >= MIN_INSPECTED_BLOCK_SIZE.load(Ordering::SeqCst)
+        {
             CHECKED_DEALLOC_COUNT.fetch_add(1, Ordering::SeqCst);
             unsafe { check_freed_memory_for_patterns(ptr, layout.size()) };
         }
@@ -136,7 +143,7 @@ unsafe impl GlobalAlloc for MemoryHygieneAllocator {
 #[global_allocator]
 static GLOBAL: MemoryHygieneAllocator = MemoryHygieneAllocator;
 
-/// 検査区間中に観測されるべき、検査対象サイズ (8 バイト以上) のヒープ解放回数の期待値。
+/// 検査区間中に観測されるべき、検査対象サイズ (最短の監視パターン以上) のヒープ解放回数の期待値。
 #[derive(Clone, Copy)]
 enum DeallocExpectation {
     /// 指定回数以上の解放が観測されること。
@@ -164,15 +171,28 @@ where
     )
 }
 
-/// 検査区間中に、検査対象サイズ (8 バイト以上) のヒープ解放が 1 回も発生しないことを検査する。
+/// 検査区間中に、ヒープ解放が 1 回も発生しないことを検査する。
 ///
 /// 中間バッファを確保せずに完了する経路 (即時のエラー返却など) の検証に使う。
 /// 解放が 0 回であれば残留を検査する対象も無いため、監視パターンは受け取らない。
+/// 監視パターンが無いので、あらゆるサイズの解放が検査対象になる。
 fn run_with_no_heap_dealloc<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
 {
     check_heap_leaks(&[], DeallocExpectation::None, f)
+}
+
+/// 監視パターンから、検査対象とする解放ブロックの最小バイト長を求める。
+///
+/// パターンが無い場合は `1` を返し、あらゆるサイズの解放を検査対象にする。
+fn min_inspected_block_size(patterns: &[&[u8]]) -> usize {
+    patterns
+        .iter()
+        .map(|pat| pat.len())
+        .min()
+        .unwrap_or(1)
+        .max(1)
 }
 
 /// [`run_with_heap_leak_check`] と [`run_with_no_heap_dealloc`] の共通実装。
@@ -203,6 +223,7 @@ where
         len_slot.store(0, Ordering::SeqCst);
     }
     PATTERN_COUNT.store(patterns.len(), Ordering::SeqCst);
+    MIN_INSPECTED_BLOCK_SIZE.store(min_inspected_block_size(patterns), Ordering::SeqCst);
     CHECKED_DEALLOC_COUNT.store(0, Ordering::SeqCst);
     LEAK_DETECTED_MASK.store(0, Ordering::SeqCst);
     LAST_LEAK_ALLOC_SIZE.store(0, Ordering::SeqCst);
@@ -294,6 +315,7 @@ where
         }
     }
     PATTERN_COUNT.store(patterns.len(), Ordering::SeqCst);
+    MIN_INSPECTED_BLOCK_SIZE.store(min_inspected_block_size(patterns), Ordering::SeqCst);
     CHECKED_DEALLOC_COUNT.store(0, Ordering::SeqCst);
     LEAK_DETECTED_MASK.store(0, Ordering::SeqCst);
 
@@ -331,6 +353,79 @@ fn test_positive_control_allocator_detects_unzeroized_heap_secrets() {
     assert_eq!(
         leak_mask, 0b11,
         "ゼロ消去しないヒープ解放では両パターンの残留を確実に検知できることを確認。"
+    );
+}
+
+/// 8 バイト未満の秘密を持つヒープブロックも、解放時の残留検査の対象になることを検証する。
+///
+/// 検査対象は最短の監視パターン以上のブロックで、8 バイトで固定していない。
+/// 7 バイトは 8 バイト未満で最長、1 バイトは最短で、4 バイトはその間の例である。
+/// 長さの異なるパターンが混在するときは、最短のものに下限が合うことも確かめる。
+#[cfg(feature = "alloc")]
+#[test]
+fn test_short_heap_secrets_are_inspected_on_dealloc() {
+    use fidelogic_core::SecretVec;
+
+    const SHORT_SECRETS: [&[u8]; 3] = [b"PIN-123", b"PIN4", &[0xA5]];
+
+    for short_secret in SHORT_SECRETS {
+        assert!(
+            short_secret.len() < 8,
+            "8 バイト未満の秘密であることを確認。"
+        );
+
+        // 陽性対照: 消去しない短い秘密のヒープブロックの解放で、残留を検知できる。
+        let (deallocs, leak_mask) = measure_leak_mask_for_unzeroized(&[short_secret], || {
+            let unzeroized = core::hint::black_box(short_secret.to_vec());
+            drop(unzeroized);
+        });
+        assert_eq!(
+            deallocs,
+            1,
+            "{} バイトの解放が検査対象として観測されたことを確認。",
+            short_secret.len()
+        );
+        assert_eq!(
+            leak_mask,
+            0b1,
+            "{} バイトの未消去の秘密の残留を検知できることを確認。",
+            short_secret.len()
+        );
+
+        // 陰性対照: 消去される `SecretVec` は、同じ長さでも検査対象として観測され、残留しない。
+        run_with_heap_leak_check(&[short_secret], 1, || {
+            let secret = SecretVec::from_slice(short_secret);
+            assert_eq!(secret.as_slice(), short_secret);
+            drop(secret);
+        });
+
+        // 長いパターンと混在しても、下限は短い方に合い、短い秘密の残留を検知できる。
+        let (deallocs, leak_mask) =
+            measure_leak_mask_for_unzeroized(&[&PLAINTEXT_SENTINEL, short_secret], || {
+                let unzeroized = core::hint::black_box(short_secret.to_vec());
+                drop(unzeroized);
+            });
+        assert_eq!(
+            deallocs,
+            1,
+            "長短のパターンが混在する場合の {} バイトの解放が観測されたことを確認。",
+            short_secret.len()
+        );
+        assert_eq!(
+            leak_mask, 0b10,
+            "長短のパターンが混在する場合に、短い秘密の残留だけを検知できることを確認。"
+        );
+    }
+
+    assert_eq!(
+        min_inspected_block_size(&[]),
+        1,
+        "パターンが無い場合はあらゆるサイズが対象になることを確認。"
+    );
+    assert_eq!(
+        min_inspected_block_size(&[&PLAINTEXT_SENTINEL, b"PIN4", b"PIN-123"]),
+        4,
+        "最短のパターンの長さが下限になることを確認。"
     );
 }
 
@@ -548,15 +643,35 @@ fn test_username_case_mapped_memory_hygiene_success_and_error() {
     let valid_user_canonical = "aliceuserä2026";
     let pattern_user_raw = b"AliceUser";
     let pattern_user_canonical = b"aliceuser";
-    let bad_cps: [u32; 4] = [b'A' as u32, 0x0020, b'B' as u32, 0x0000];
-    let cps_slice = [b'A' as u32, 0x0020, b'B' as u32];
-    let cps_bytes = unsafe { core::slice::from_raw_parts(cps_slice.as_ptr().cast::<u8>(), 12) };
+
+    // エラー経路の監視パターンは、禁止文字 (空白) の手前までに書かれる小文字化後の綴り "alice" である。
+    // 出力の文字列と、作業領域のコードポイント列 (`u32` のメモリ上の表現) の 2 通りで持つ。
+    // 入力側の綴り ("Alice") は、どの確保領域にも現れないため、監視パターンにしない。
+    let pattern_alice_utf8 = b"alice";
+    let alice_cps = [0x61u32, 0x6c, 0x69, 0x63, 0x65];
+    let alice_cps_bytes = unsafe {
+        core::slice::from_raw_parts(
+            alice_cps.as_ptr().cast::<u8>(),
+            core::mem::size_of_val(&alice_cps),
+        )
+    };
+    let bad_cps: [u32; 8] = [
+        b'A' as u32,
+        b'l' as u32,
+        b'i' as u32,
+        b'c' as u32,
+        b'e' as u32,
+        0x0020,
+        b'B' as u32,
+        0x0000,
+    ];
 
     // 1. username_case_mapped 禁止文字 (0x0020 空白) によるエラー時:
     // 中間 Vec<u32> は生成しないが、禁止文字に到達するまでの出力を書き込む文字列バッファは確保される。
-    // 失敗時に解放が観測されることを検証する。
-    // 監視パターンは入力側の綴りで、小文字化後の出力側の断片は検査対象に含まれない。
-    run_with_heap_leak_check(&[cps_bytes], 1, || {
+    // 解放は 3 回観測される (作業領域の最初の適用と安定の確認の 2 回、出力の文字列 1 回)。
+    // 3 回を下限にして、出力の文字列が確保されることを固定する。
+    // 出力側の "alice" (UTF-8) と作業領域のコードポイント列が残留しないことを検証する。
+    run_with_heap_leak_check(&[pattern_alice_utf8, alice_cps_bytes], 3, || {
         let err =
             username_case_mapped(user_raw).expect_err("空白文字が含まれるため失敗することを検証。");
         assert_eq!(err, PrecisError::DisallowedCodePoint(0x0020));
@@ -564,8 +679,9 @@ fn test_username_case_mapped_memory_hygiene_success_and_error() {
 
     // 2. enforce_username_case_mapped_cps エラー返却時のメモリ衛生:
     // 禁止文字に到達するまでの出力を書き込む Vec<u32> が確保されるため、解放が観測される。
-    // 監視パターンは入力側の綴りで、小文字化後の出力側の断片は検査対象に含まれない。
-    run_with_heap_leak_check(&[cps_bytes], 1, || {
+    // 解放は 3 回観測される (作業領域 2 回、出力の Vec<u32> 1 回)。3 回を下限にして、出力の確保を固定する。
+    // 出力側の "alice" のコードポイント列が、出力の Vec<u32> と作業領域のどちらにも残留しないことを検証する。
+    run_with_heap_leak_check(&[alice_cps_bytes], 3, || {
         let err = enforce_username_case_mapped_cps(&bad_cps)
             .expect_err("enforce_username_case_mapped_cps 失敗を検証。");
         assert_eq!(err, PrecisError::DisallowedCodePoint(0x0020));
@@ -583,8 +699,9 @@ fn test_username_case_mapped_memory_hygiene_success_and_error() {
 
     // 4. username_case_mapped_secret エラー返却時のメモリ衛生:
     // 禁止文字に到達するまでの出力を書き込む SecretVec が確保されるため、解放が観測される。
-    // 監視パターンは入力側の綴りで、小文字化後の出力側の断片は検査対象に含まれない。
-    run_with_heap_leak_check(&[pattern_user_raw], 1, || {
+    // 解放は 3 回観測される (作業領域 2 回、出力の SecretVec 1 回)。3 回を下限にして、出力の確保を固定する。
+    // 出力側の "alice" (UTF-8) と作業領域のコードポイント列が残留しないことを検証する。
+    run_with_heap_leak_check(&[pattern_alice_utf8, alice_cps_bytes], 3, || {
         let err = username_case_mapped_secret(user_raw)
             .expect_err("禁止コードポイントにより失敗することを検証。");
         assert_eq!(err, PrecisError::DisallowedCodePoint(0x0020));
@@ -609,6 +726,34 @@ fn test_username_case_mapped_memory_hygiene_success_and_error() {
         assert_eq!(s.as_str(), valid_user_canonical);
         drop(s);
     });
+
+    // 7. 陽性対照: エラー経路の監視パターンが、出力側の確保領域に消去されずに残った場合を検知できる。
+    // 文字列の出力と Vec<u32> の出力のそれぞれで、禁止文字の手前までの内容を残したまま解放する。
+    let (deallocs, leak_mask) =
+        measure_leak_mask_for_unzeroized(&[pattern_alice_utf8, alice_cps_bytes], || {
+            let mut residue_string = core::hint::black_box(String::with_capacity(15));
+            residue_string.push_str("alice");
+            drop(residue_string);
+        });
+    assert_eq!(deallocs, 1, "文字列の出力の解放が観測されたことを確認。");
+    assert_eq!(
+        leak_mask, 0b01,
+        "未消去の文字列の出力から、UTF-8 の綴りだけを検知できることを確認。"
+    );
+    let (deallocs, leak_mask) =
+        measure_leak_mask_for_unzeroized(&[pattern_alice_utf8, alice_cps_bytes], || {
+            let mut residue_cps = core::hint::black_box(Vec::<u32>::with_capacity(8));
+            residue_cps.extend_from_slice(&alice_cps);
+            drop(residue_cps);
+        });
+    assert_eq!(
+        deallocs, 1,
+        "コードポイント列の出力の解放が観測されたことを確認。"
+    );
+    assert_eq!(
+        leak_mask, 0b10,
+        "未消去のコードポイント列の出力から、コードポイント列の綴りだけを検知できることを確認。"
+    );
 }
 
 #[cfg(feature = "profile-lite")]

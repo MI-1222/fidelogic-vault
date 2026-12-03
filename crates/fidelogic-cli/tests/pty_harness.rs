@@ -1,12 +1,15 @@
-//! 疑似端末を使うテストの共通部分 (`common`) の、`openpty` をやり直す条件のテスト。
+//! 疑似端末を使うテストの共通部分 (`common`) の、`openpty` をやり直す条件と、作った記述子の属性のテスト。
 //!
-//! 実際の `openpty` の失敗は任意に起こせないため、失敗を返す処理に差し替えて確かめる。
+//! 実際の `openpty` の失敗は任意に起こせないため、やり直す条件は、失敗を返す処理に差し替えて確かめる。
 
 mod common;
 
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
 
-use common::{OPENPTY_ATTEMPTS, TRANSIENT_OPENPTY_ERRNO, retry_transient_openpty};
+use common::{
+    OPENPTY_ATTEMPTS, TRANSIENT_OPENPTY_ERRNO, open_parent_pty, open_pty, retry_transient_openpty,
+};
 
 /// 先頭の `failures` 回は `errno` で失敗し、その後は成功する処理を実行する。
 ///
@@ -80,4 +83,51 @@ fn test_other_openpty_failures_are_not_retried() {
         |_| {},
     );
     assert!(result.is_err() && calls == 1);
+}
+
+/// 記述子の `FD_CLOEXEC` と `O_NONBLOCK` が立っているかを、この順で返す。
+fn descriptor_flags(descriptor: &OwnedFd) -> io::Result<(bool, bool)> {
+    // SAFETY: 整数引数だけで、記述子の属性を読み取る。
+    let descriptor_flags = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFD) };
+    // SAFETY: 同上。
+    let status_flags = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFL) };
+    if descriptor_flags < 0 || status_flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        descriptor_flags & libc::FD_CLOEXEC != 0,
+        status_flags & libc::O_NONBLOCK != 0,
+    ))
+}
+
+#[test]
+fn test_open_parent_pty_sets_close_on_exec_and_nonblocking_master() -> io::Result<()> {
+    let (master, slave) = open_parent_pty()?;
+    assert_eq!(
+        descriptor_flags(&master)?,
+        (true, true),
+        "マスター側の属性の確認に失敗。"
+    );
+    assert_eq!(
+        descriptor_flags(&slave)?,
+        (true, false),
+        "スレーブ側の属性の確認に失敗。"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_open_pty_leaves_descriptor_attributes_unchanged() -> io::Result<()> {
+    let (master, slave) = open_pty()?;
+    assert_eq!(
+        descriptor_flags(&master)?,
+        (false, false),
+        "マスター側の属性の確認に失敗。"
+    );
+    assert_eq!(
+        descriptor_flags(&slave)?,
+        (false, false),
+        "スレーブ側の属性の確認に失敗。"
+    );
+    Ok(())
 }

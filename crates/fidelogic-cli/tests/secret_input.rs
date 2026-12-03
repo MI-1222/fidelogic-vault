@@ -3,18 +3,19 @@
 //! シグナルの扱いと引き継いだ記述子はプロセス全体の状態に依存する。
 //! このため、テストバイナリを子プロセスとして再実行し、子プロセスの中で確かめる。
 
+mod common;
+
 use std::error::Error;
-use std::fs::{self, File, Permissions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use common::{TempDir, open_pty};
 use fidelogic_cli::error::CliError;
 use fidelogic_cli::secret_input::{
     MAX_PASSWORD_LEN, PasswordSource, SecretInput, SecretInputError, read_password,
@@ -42,36 +43,6 @@ const SKIP_MARKER: &str = "SKIP";
 
 /// [`InterruptWatcher`] はプロセスで 1 つだけのため、同じプロセスで使うテストを直列にする。
 static WATCHER_LOCK: Mutex<()> = Mutex::new(());
-
-/// テストの一時ディレクトリ。破棄時に削除する。
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Result<Self, Box<dyn Error>> {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "fidelogic-cli-secret-input-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::SeqCst)
-        ));
-        fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-
-    /// 指定した内容と権限のファイルを作る。
-    fn file(&self, name: &str, contents: &[u8], mode: u32) -> Result<PathBuf, Box<dyn Error>> {
-        let path = self.0.join(name);
-        fs::write(&path, contents)?;
-        fs::set_permissions(&path, Permissions::from_mode(mode))?;
-        Ok(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// 中断の捕捉を開始して、ファイルからパスワードを読み込む。
 fn read_file(path: &Path) -> Result<Result<SecretInput, SecretInputError>, Box<dyn Error>> {
@@ -124,7 +95,7 @@ fn test_password_file_content_follows_line_rules() -> TestResult {
 fn test_password_file_requires_owner_only_permissions() -> TestResult {
     let directory = TempDir::new()?;
     for mode in [0o600, 0o400, 0o700] {
-        let path = directory.file(&format!("allowed-{mode:o}"), b"s3cret", mode)?;
+        let path = directory.file(format!("allowed-{mode:o}"), b"s3cret", mode)?;
         assert_eq!(
             content(read_file(&path)?),
             Ok(b"s3cret".to_vec()),
@@ -132,7 +103,7 @@ fn test_password_file_requires_owner_only_permissions() -> TestResult {
         );
     }
     for mode in [0o640, 0o620, 0o610, 0o604, 0o602, 0o601, 0o644, 0o666] {
-        let path = directory.file(&format!("denied-{mode:o}"), b"s3cret", mode)?;
+        let path = directory.file(format!("denied-{mode:o}"), b"s3cret", mode)?;
         assert_eq!(
             content(read_file(&path)?),
             Err(SecretInputError::Tty(TtyError::PasswordFilePermissions)),
@@ -154,7 +125,7 @@ fn test_password_file_checks_the_target_of_symbolic_link() -> TestResult {
         ),
     ] {
         let target = directory.file(name, b"s3cret", mode)?;
-        let link = directory.0.join(format!("{name}-link"));
+        let link = directory.path(format!("{name}-link"));
         std::os::unix::fs::symlink(&target, &link)?;
         assert_eq!(
             content(read_file(&link)?),
@@ -168,7 +139,7 @@ fn test_password_file_checks_the_target_of_symbolic_link() -> TestResult {
 #[test]
 fn test_password_file_rejects_non_regular_and_missing_files() -> TestResult {
     let directory = TempDir::new()?;
-    let fifo = directory.0.join("fifo");
+    let fifo = directory.path("fifo");
     assert!(
         Command::new("mkfifo").arg(&fifo).status()?.success(),
         "FIFO の作成に失敗。"
@@ -183,7 +154,7 @@ fn test_password_file_rejects_non_regular_and_missing_files() -> TestResult {
         );
     }
     assert_eq!(
-        content(read_file(&directory.0.join("missing"))?),
+        content(read_file(&directory.path("missing"))?),
         Err(SecretInputError::Tty(TtyError::Os {
             step: TtyStep::OpenPasswordFile,
             errno: libc::ENOENT,
@@ -315,20 +286,7 @@ fn verify_descriptors(watcher: &InterruptWatcher) -> TestResult {
         );
     }
 
-    let (mut master, mut slave) = (-1, -1);
-    // SAFETY: 2 つの出力先は有効で、名前、端末属性、窓の大きさには null を渡す。
-    let opened = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        )
-    };
-    assert_eq!(opened, 0, "疑似端末の作成に失敗。");
-    // SAFETY: `openpty` が成功した直後の記述子で、所有者は他に無い。
-    let (_master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let (_master, slave) = open_pty().map_err(|error| format!("疑似端末の作成に失敗: {error}"))?;
     assert_eq!(
         read(slave.as_raw_fd()),
         Err(SecretInputError::Tty(TtyError::DescriptorIsTerminal))

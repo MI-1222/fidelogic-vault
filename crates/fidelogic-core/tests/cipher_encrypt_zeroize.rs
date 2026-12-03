@@ -8,7 +8,6 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use fidelogic_core::{
     AES_256_GCM_SIV_NONCE_LEN, CipherSuiteId, CryptoError, KEY_LEN, VaultCipher,
@@ -21,13 +20,17 @@ const PLAINTEXT_SENTINEL: &[u8; 32] = b"FIDELOGIC_SECRET_PLAINTEXT_TEST!";
 thread_local! {
     /// ヒープ解放時検査の有効化フラグ。
     ///
-    /// アロケータはプロセス全体で共有されるため、フラグはスレッド単位で持つ。
+    /// アロケータはプロセス全体で共有されるため、検査の状態はスレッド単位で持つ。
     /// 検査区間を実行しているスレッドの解放だけを検査対象とし、他スレッドの解放を誤検知しないようにする。
     /// `const` 初期化かつ `Drop` を持たない型なので、`dealloc` 内で参照しても割り当ては発生しない。
     static TRACKING_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// 平文センチネルを含んだまま解放された領域があったかを示すフラグ。
+    ///
+    /// テストごとに独立させ、並列に実行する別のテストの初期化や検知と干渉しないようにする。
+    static LEAK_DETECTED: Cell<bool> = const { Cell::new(false) };
+    /// 検査対象の大きさで解放された領域の数。
+    static CHECKED_DEALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
 }
-static LEAK_DETECTED: AtomicBool = AtomicBool::new(false);
-static CHECKED_DEALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// 解放前のヒープブロックに平文センチネルが残っていないかを監視するテスト用アロケータ。
 struct ZeroizeCheckingAllocator;
@@ -39,13 +42,13 @@ unsafe impl GlobalAlloc for ZeroizeCheckingAllocator {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if TRACKING_ACTIVE.get() && layout.size() >= PLAINTEXT_SENTINEL.len() {
-            CHECKED_DEALLOC_COUNT.fetch_add(1, Ordering::SeqCst);
+            CHECKED_DEALLOC_COUNT.set(CHECKED_DEALLOC_COUNT.get() + 1);
             let freed_bytes = unsafe { core::slice::from_raw_parts(ptr, layout.size()) };
             if freed_bytes
                 .windows(PLAINTEXT_SENTINEL.len())
                 .any(|window| window == PLAINTEXT_SENTINEL)
             {
-                LEAK_DETECTED.store(true, Ordering::SeqCst);
+                LEAK_DETECTED.set(true);
             }
         }
         unsafe { System.dealloc(ptr, layout) }
@@ -67,8 +70,8 @@ fn assert_no_heap_residue_on_encrypt_failure(
     let mut hook_called = false;
     let mut saw_plaintext_in_heap = false;
 
-    LEAK_DETECTED.store(false, Ordering::SeqCst);
-    CHECKED_DEALLOC_COUNT.store(0, Ordering::SeqCst);
+    LEAK_DETECTED.set(false);
+    CHECKED_DEALLOC_COUNT.set(0);
     TRACKING_ACTIVE.set(true);
 
     let res = cipher.encrypt_with_detached(nonce, plaintext, aad, |_, _, _, buf| {
@@ -96,11 +99,11 @@ fn assert_no_heap_residue_on_encrypt_failure(
         "暗号化プリミティブ失敗エラーがそのまま返却されることを確認。"
     );
     assert!(
-        CHECKED_DEALLOC_COUNT.load(Ordering::SeqCst) >= 1,
+        CHECKED_DEALLOC_COUNT.get() >= 1,
         "検査対象サイズのヒープブロックが実際に確保・解放されたことを確認。"
     );
     assert!(
-        !LEAK_DETECTED.load(Ordering::SeqCst),
+        !LEAK_DETECTED.get(),
         "暗号化失敗時に解放されたヒープ領域へ平文が残留しないことを確認。"
     );
 }
@@ -136,8 +139,8 @@ fn test_vault_cipher_encrypt_no_heap_plaintext_residue_on_failure() {
     );
 
     // 陽性対照: ゼロ消去を行わずに解放した場合に検査アロケータがリークを検知できることを確認する。
-    LEAK_DETECTED.store(false, Ordering::SeqCst);
-    CHECKED_DEALLOC_COUNT.store(0, Ordering::SeqCst);
+    LEAK_DETECTED.set(false);
+    CHECKED_DEALLOC_COUNT.set(0);
     TRACKING_ACTIVE.set(true);
     {
         let leaked_vec = core::hint::black_box(PLAINTEXT_SENTINEL.to_vec());
@@ -146,11 +149,11 @@ fn test_vault_cipher_encrypt_no_heap_plaintext_residue_on_failure() {
     TRACKING_ACTIVE.set(false);
 
     assert!(
-        CHECKED_DEALLOC_COUNT.load(Ordering::SeqCst) >= 1,
+        CHECKED_DEALLOC_COUNT.get() >= 1,
         "陽性対照のヒープ解放が検査されたことを確認。"
     );
     assert!(
-        LEAK_DETECTED.load(Ordering::SeqCst),
+        LEAK_DETECTED.get(),
         "未消去バッファの解放時に検査アロケータが平文残留を正しく検知できることを確認。"
     );
 }

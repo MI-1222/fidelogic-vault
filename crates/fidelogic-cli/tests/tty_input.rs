@@ -4,14 +4,17 @@
 //! 子は [`read_password`] で `/dev/tty` から読み込み、結果と端末属性の復元を標準出力に報告する。
 //! 親は疑似端末のマスター側から入力し、画面に出る内容と端末属性を確かめる。
 
+mod common;
+
 use std::error::Error;
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
+use common::open_parent_pty;
 use fidelogic_cli::error::CliError;
 use fidelogic_cli::secret_input::{MAX_PASSWORD_LEN, PasswordSource, read_password};
 use fidelogic_cli::sys::signal::InterruptWatcher;
@@ -133,33 +136,7 @@ struct Pty {
 
 impl Pty {
     fn open() -> Result<Self, Box<dyn Error>> {
-        let (mut master, mut slave) = (-1, -1);
-        // SAFETY: 2 つの出力先は有効で、名前、端末属性、窓の大きさには null を渡す。
-        let result = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            )
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: `openpty` が成功した直後の記述子で、所有者は他に無い。
-        let (master, slave) =
-            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-        for descriptor in [master.as_raw_fd(), slave.as_raw_fd()] {
-            // SAFETY: 整数引数だけで、記述子の属性を変更する。
-            if unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-        }
-        // SAFETY: 同上。
-        if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        let (master, slave) = open_parent_pty()?;
         Ok(Self {
             master: Some(master),
             slave,
