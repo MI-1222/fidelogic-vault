@@ -49,14 +49,12 @@ inspect_wat() {
 
   echo "==> [${profile_name}] Inspecting WAT for zeroize instructions and DSE prevention in ${TARGET_SYMBOL}..."
 
-  python3 - <<EOF
+  python3 - "${wat_file}" "${TARGET_SYMBOL}" "${profile_name}" <<'EOF'
 import re
 import sys
 from collections import deque
 
-wat_path = "${wat_file}"
-target_sym = "${TARGET_SYMBOL}"
-profile = "${profile_name}"
+wat_path, target_sym, profile = sys.argv[1:4]
 
 with open(wat_path, "r", encoding="utf-8") as f:
     content = f.read()

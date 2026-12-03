@@ -63,7 +63,7 @@
     "module": "Fidelogic.Theories.TlvTotality",
     "theorem": "tlv_deserialize_totality",
     "allow_aeneas_axioms": true,
-    "description": "環境の非失敗性のもとで、任意長バイト列に対し tlv_deserialize は Aeneas エラーモナドレベルで失敗せず常に Ok res を返す(最上位非失敗性保証)"
+    "description": "環境の非失敗性 (この前提は証明していない) のもとで、任意長バイト列に対し tlv_deserialize は Aeneas エラーモナドレベルで失敗せず、必ず Ok res を返す"
   },
   {
     "module": "Fidelogic.Theories.TlvRoundtrip",
@@ -99,7 +99,7 @@
     "module": "Fidelogic.Theories.TlvRoundtrip",
     "theorem": "tlv_header_roundtrip_sound",
     "allow_aeneas_axioms": true,
-    "description": "Rust シリアライズ関数とデシリアライズ関数の真の関数合成を直接検証するラウンドトリップ定理"
+    "description": "有効なマジックバイトを持つ VaultHeader のシリアライズ結果をデシリアライズすると、元のヘッダーと空の残余スライスが復元されるラウンドトリップ定理 (抽出した tlv_serialize_header と tlv_deserialize_header の合成を検証する)"
   },
   {
     "module": "Fidelogic.Theories.TlvRoundtrip",
@@ -129,7 +129,7 @@
     "module": "Fidelogic.Theories.TlvRoundtrip",
     "theorem": "tlv_vault_roundtrip",
     "allow_aeneas_axioms": true,
-    "description": "Vault 全体の完全なシリアライズ・デシリアライズ往復ラウンドトリップ定理"
+    "description": "未知タグと既知タグが混在する Vault 構造に対するラウンドトリップ定理 (シリアライズ仕様を満たすバイト列から、元の Vault 構造体と空の残余スライスが復元される)"
   },
   {
     "module": "Fidelogic.Theories.TlvRoundtrip",
@@ -147,13 +147,13 @@
     "module": "Fidelogic.Theories.TlvRoundtrip",
     "theorem": "tlv_records_preserve_unknown_fields",
     "allow_aeneas_axioms": true,
-    "description": "複数レコード列における未知タグフィールドの完全保存補題"
+    "description": "複数レコード列の解析結果で、未知タグフィールドが脱落・破損せず保存される補題 (再直列化は扱わない)"
   },
   {
     "module": "Fidelogic.Theories.TlvRoundtrip",
     "theorem": "tlv_vault_preserve_unknown_fields",
     "allow_aeneas_axioms": true,
-    "description": "Vault レベルでの前方互換性(未知フィールド完全保存)定理"
+    "description": "Vault 全体の解析結果で、未知フィールドが元の Vault 構造体のものと一致する定理 (再直列化は扱わない)"
   },
   {
     "module": "Fidelogic.Theories.TlvRoundtrip",
@@ -363,13 +363,13 @@
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "step_locked_to_unlocked_impossible",
     "allow_aeneas_axioms": false,
-    "description": "Locked状態から直接Unlocked状態へ到達不可能であることを示す補題"
+    "description": "Locked状態から単一ステップの遷移で直接Unlocked状態へ遷移できないことを示す補題"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "step_zeroized_to_unlocked_impossible",
     "allow_aeneas_axioms": false,
-    "description": "Zeroized状態から直接Unlocked状態へ到達不可能であることを示す補題"
+    "description": "Zeroized状態から単一ステップの遷移で直接Unlocked状態へ遷移できないことを示す補題"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
@@ -555,7 +555,7 @@
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "slot_multiplexing_soundness",
     "allow_aeneas_axioms": false,
-    "description": "スロット多重化健全性定理: 3スロット中いずれか1つが健全であればLockedからUnlockedへ到達可能であることを保証する完全性定理"
+    "description": "スロット多重化健全性定理: 3スロット中いずれか1つが健全であれば、モデルの制御状態が遷移列によりLockedからUnlockedへ到達できる (実行時マシンとDEKは扱わない)"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
@@ -609,7 +609,7 @@
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "locked_no_auth_unreachability",
     "allow_aeneas_axioms": false,
-    "description": "非到達性定理: 施錠状態から有効な認証イベントを経ない任意の遷移列によって解錠状態に到達することは不可能であることを保証する定理"
+    "description": "非到達性定理: 施錠状態から、有効な認証イベントを経由しない任意の遷移列では解錠状態に到達しない"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
@@ -621,7 +621,7 @@
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "non_unlocked_no_auth_dek_confidentiality",
     "allow_aeneas_axioms": false,
-    "description": "非解錠状態起点における一般化DEK平文非露出定理: 非解錠状態かつ安全なマシン状態から有効な認証イベントを経ずに遷移したマシン状態において平文DEKが観測されることはなく常にNoneが保たれることを保証する主定理"
+    "description": "非解錠状態起点における一般化DEK平文非露出定理: 非解錠状態かつ安全なマシン状態から有効な認証イベントを経ずに遷移した任意のマシン状態で、平文DEKは観測されず None のままである"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
@@ -633,13 +633,13 @@
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "locked_no_auth_dek_confidentiality",
     "allow_aeneas_axioms": false,
-    "description": "DEK平文非露出定理: 施錠状態から有効な認証イベントを経ずに遷移したマシン状態において平文DEKが観測されることはなく常にNoneが保たれることを保証する定理"
+    "description": "DEK平文非露出定理: 施錠状態から有効な認証イベントを経ずに遷移した任意のマシン状態で、平文DEKは観測されず None のままである"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "locked_no_auth_cannot_extract_dek",
     "allow_aeneas_axioms": false,
-    "description": "DEK平文非露出定理の系: 施錠状態から有効な認証イベントを経ずに平文DEKを取り出すことは不可能であることを示す否定的帰結系"
+    "description": "DEK平文非露出定理の系: 施錠状態から有効な認証イベントを経ずに平文DEKを取り出せないことを示す"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
@@ -663,43 +663,43 @@
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "steps_zeroized_no_reset_invariant",
     "allow_aeneas_axioms": false,
-    "description": "マスター鍵消去状態の完全滞留定理: 再初期化イベントを含まない遷移列においてマシンはZeroized状態に留まることを保証する定理"
+    "description": "Zeroized 状態の滞留定理: 再初期化イベントを含まない任意の遷移列では、マシンは Zeroized 状態から脱出せず、終点も Zeroized のままである"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "zeroized_no_auth_unreachability",
     "allow_aeneas_axioms": false,
-    "description": "マスター鍵消去状態からの非到達性定理: メモリゼロ消去状態から有効な解錠イベントを経ない任意の遷移列によって解錠状態に到達することは不可能であることを保証する定理"
+    "description": "Zeroized 状態からの非到達性定理: 有効な解錠イベントを経由しない任意の遷移列では解錠状態に到達しない"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "zeroized_syntax_no_auth_unreachability",
     "allow_aeneas_axioms": false,
-    "description": "構文的に解錠成功イベントを一切含まないトレースに対するマスター鍵消去状態からの非到達性定理の系"
+    "description": "構文的に解錠成功イベントを含まないトレースに対する、Zeroized 状態からの非到達性定理の系"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "zeroized_no_auth_dek_confidentiality",
     "allow_aeneas_axioms": false,
-    "description": "マスター鍵消去状態におけるDEK平文非露出定理: ゼロ消去状態から有効な認証イベントを経ずに遷移したマシン状態において平文DEKが観測されることはなく常にNoneが保たれることを保証する定理"
+    "description": "Zeroized 状態におけるDEK平文非露出定理: ゼロ消去状態から有効な認証イベントを経ずに遷移した任意のマシン状態で、平文DEKは観測されず None のままである"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "zeroized_no_auth_cannot_extract_dek",
     "allow_aeneas_axioms": false,
-    "description": "マスター鍵消去状態におけるDEK平文非露出定理の系: ゼロ消去状態から有効な認証イベントを経ずに平文DEKを取り出すことは不可能であることを示す否定的帰結系"
+    "description": "Zeroized 状態におけるDEK平文非露出定理の系: ゼロ消去状態から有効な認証イベントを経ずに平文DEKを取り出せないことを示す"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "zeroized_syntax_no_auth_dek_confidentiality",
     "allow_aeneas_axioms": false,
-    "description": "構文的に解錠成功イベントを一切含まないトレースに対するマスター鍵消去状態におけるDEK平文非露出定理の系"
+    "description": "構文的に解錠成功イベントを含まないトレースに対する、Zeroized 状態におけるDEK平文非露出定理の系"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "steps_zeroized_to_unlocked_requires_reset",
     "allow_aeneas_axioms": false,
-    "description": "解錠状態到達における再初期化イベント必須性定理: Zeroized状態からUnlocked状態へ到達する任意の遷移トレースには必ずEventResetが含まれていなければならないことを保証する定理"
+    "description": "解錠状態到達における再初期化イベント必須性定理: Zeroized状態からUnlocked状態へ到達する任意の遷移トレースには EventReset が含まれる"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
@@ -717,7 +717,7 @@
     "module": "Fidelogic.Theories.EnvelopeFsm",
     "theorem": "steps_zeroized_to_unlocked_requires_auth",
     "allow_aeneas_axioms": false,
-    "description": "マスター鍵消去状態から解錠状態到達における有効認証イベント必須性定理: Zeroized状態からUnlocked状態へ到達する任意の遷移トレースには健全なスロットに対する有効な解錠成功イベントが含まれていなければならないことを保証する定理"
+    "description": "Zeroized 状態から解錠状態到達における有効認証イベント必須性定理: Zeroized状態からUnlocked状態へ到達する任意の遷移トレースには、健全なスロットに対する有効な解錠成功イベントが含まれる"
   },
   {
     "module": "Fidelogic.Theories.EnvelopeFsm",
@@ -933,7 +933,7 @@
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "username_case_mapped_not_empty",
     "allow_aeneas_axioms": false,
-    "description": "正準化成功時における出力文字列の非空性保証補題"
+    "description": "正準化成功時における出力文字列の非空性補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
@@ -945,7 +945,7 @@
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "username_case_mapped_all_allowed",
     "allow_aeneas_axioms": false,
-    "description": "正準化成功時における出力文字列の全文字許可判定保証補題"
+    "description": "正準化成功時における出力文字列の全文字許可判定補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
@@ -981,7 +981,7 @@
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "space_opaque_allowed",
     "allow_aeneas_axioms": false,
-    "description": "ASCII空白文字(0x20)がFreeformClassにおいて合法(非禁止)であることの保証補題"
+    "description": "ASCII空白文字(0x20)がFreeformClassにおいて合法(非禁止)であることを示す補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
@@ -1017,7 +1017,7 @@
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "composed_code_point_opaque_allowed",
     "allow_aeneas_axioms": false,
-    "description": "合成後コードポイントに対するFreeformClass許可性保証補題"
+    "description": "モデルの正準合成が生成するコードポイントは、モデルの禁止判定が対象とする区分 (制御文字、サロゲート、私用領域、非文字) に含まれないことを示す、FreeformClass 許可性の補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
@@ -1065,13 +1065,13 @@
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "opaque_string_not_empty",
     "allow_aeneas_axioms": false,
-    "description": "正準化成功時における出力文字列の非空性保証補題"
+    "description": "正準化成功時における出力文字列の非空性補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "opaque_string_all_allowed",
     "allow_aeneas_axioms": false,
-    "description": "正準化成功時における出力文字列の全文字許可判定保証補題"
+    "description": "正準化成功時における出力文字列の全文字許可判定補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
@@ -1083,7 +1083,7 @@
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "opaque_string_no_disallowed",
     "allow_aeneas_axioms": false,
-    "description": "正準化成功時における出力文字列の全文字非禁止性保証定理"
+    "description": "正準化成功時における出力文字列の全文字非禁止性定理"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
@@ -1281,7 +1281,7 @@
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "precis_golden_suite_conformance",
     "allow_aeneas_axioms": false,
-    "description": "テストベクタ一括適合性定理(Golden Test Suiteの完全一致保証)"
+    "description": "テストベクタ一括適合性定理: Golden Test Suite 内のすべてのテストケースで、期待される正準化結果とモデルの計算結果が一致する"
   },
   {
     "module": "Fidelogic.Theories.NonInterference",
@@ -1503,7 +1503,7 @@
     "module": "Fidelogic.Theories.NonInterference",
     "theorem": "high_val_cannot_flow_to_low",
     "allow_aeneas_axioms": false,
-    "description": "High ラベル付き値の Low レベル流出不可能性補題"
+    "description": "High ラベル付き値は Low レベルへ流せないことを示す補題 (順序の定義から直ちに従う)"
   },
   {
     "module": "Fidelogic.Theories.NonInterference",
@@ -1617,7 +1617,7 @@
     "module": "Fidelogic.Theories.NonInterference",
     "theorem": "high_secrets_independent_of_low_obs",
     "allow_aeneas_axioms": false,
-    "description": "高位機密の独立性補題 (低位観測値一致による低位同値保証)"
+    "description": "高位機密の独立性補題 (低位観測値が一致すれば低位同値が成立する。定義から直ちに従う)"
   },
   {
     "module": "Fidelogic.Theories.NonInterference",
@@ -1755,19 +1755,19 @@
     "module": "Fidelogic.Theories.NonInterference",
     "theorem": "no_user_enumeration_oracle",
     "allow_aeneas_axioms": false,
-    "description": "ユーザー列挙オラクル排除系"
+    "description": "ユーザー存在の観測値の不変系: 低位公開入力とFSM状態が等しく、パディング後の長さが一致する場合、エラー型とレスポンス長はユーザー存在フラグやマスター鍵の真偽に依存しない"
   },
   {
     "module": "Fidelogic.Theories.NonInterference",
     "theorem": "no_entry_existence_oracle",
     "allow_aeneas_axioms": false,
-    "description": "エントリ有無オラクル排除系"
+    "description": "エントリ有無の観測値の不変系: 低位公開入力とFSM状態が等しく、パディング後の長さが一致する場合、エラー型とレスポンス長はエントリ存在フラグの真偽に依存しない"
   },
   {
     "module": "Fidelogic.Theories.NonInterference",
     "theorem": "no_length_oracle",
     "allow_aeneas_axioms": false,
-    "description": "レスポンス長オラクル排除系"
+    "description": "レスポンス長の系: パディング後の長さが一致するという前提の下で、レスポンス長が一致する (前提から直ちに従う)"
   },
   {
     "module": "Fidelogic.Theories.NonInterference",

@@ -6,9 +6,11 @@ the kernel's CONTEXT SUMMARY or legacy Axioms block.
 Detects unapproved axioms, unfinished proofs (Admitted / admit),
 and some disabled kernel safety mechanisms (see the note below).
 
-注意: 解析するのは `名前 : 型` の形の行だけである。ガード検査を切った定義への依存を示す行
-(`is assumed to be guarded.` など) は読み飛ばすため、承認済みの公理にも依存する対象では、
-検査を切った定義を見落とす場合がある。
+検査を切った定義への依存は、次の行を読み取って失敗にする。
+`名前 is assumed to be guarded.` (ガード検査)、`名前 is assumed to be positive.` (正値性の検査)、
+`名前 relies on an unsafe hierarchy.` (宇宙の検査)。
+これらの文言は Rocq 9.1.0 で確認した。`CONTEXT SUMMARY` 形式の出力では、見出しごとの項目を読み取る。
+`relies on definitional UIP.` の行は、失敗にしない。
 """
 
 import argparse
@@ -176,6 +178,23 @@ TLC_APPROVED_AXIOMS: set[str] = {
     "TLC.LibAxioms.classic",
     "TLC.LibAxioms.classicT",
     "TLC.LibAxioms.indefinite_description",
+}
+
+
+# `Print Assumptions` が、検査を切った定義への依存を示す行の形式。
+# 先頭の群が定義の名前で、行の種類が `parse_context_summary` の戻り値の項目に対応する。
+# Rocq は Unicode の識別子を許すため、名前は空白以外の連続として読む。
+_QUALIFIED_NAME = r"\S+"
+UNCHECKED_DEFINITION_PATTERNS: dict[str, re.Pattern[str]] = {
+    "unsafe_fixpoints": re.compile(
+        rf"^({_QUALIFIED_NAME}) is assumed to be guarded\.$"
+    ),
+    "nonpositive_inductives": re.compile(
+        rf"^({_QUALIFIED_NAME}) is assumed to be positive\.$"
+    ),
+    "type_in_type": re.compile(
+        rf"^({_QUALIFIED_NAME}) relies on an unsafe hierarchy\.$"
+    ),
 }
 
 
@@ -354,8 +373,30 @@ def parse_context_summary(output_text: str) -> dict[str, Any]:
     current_section: str | None = None
     in_legacy_axioms = False
 
+    found_by_kind: dict[str, list[str]] = {
+        "unsafe_fixpoints": unsafe_fixpoints,
+        "nonpositive_inductives": nonpositive_inductives,
+        "type_in_type": type_in_type_items,
+    }
+    found_unchecked_definition = False
+
     for line in lines:
         stripped = line.strip()
+
+        # 検査を切った定義への依存を示す行 (`名前 : 型` の形ではない)
+        unchecked_match = next(
+            (
+                (kind, match)
+                for kind, pattern in UNCHECKED_DEFINITION_PATTERNS.items()
+                if (match := pattern.match(stripped))
+            ),
+            None,
+        )
+        if unchecked_match is not None:
+            kind, match = unchecked_match
+            found_by_kind[kind].append(match.group(1))
+            found_unchecked_definition = True
+            continue
 
         # Rocq 9.0+ CONTEXT SUMMARY headers
         if stripped.startswith("* Axioms:"):
@@ -450,7 +491,12 @@ def parse_context_summary(output_text: str) -> dict[str, Any]:
                 if header_match:
                     axioms.append(header_match.group(1))
 
-    recognized = has_summary_block or in_legacy_axioms or len(axioms) > 0
+    recognized = (
+        has_summary_block
+        or in_legacy_axioms
+        or len(axioms) > 0
+        or found_unchecked_definition
+    )
     return {
         "has_context_summary": recognized,
         "axioms": axioms,
@@ -592,7 +638,16 @@ def audit_single_theorem(
     elif len(unapproved_axioms) > 0:
         rejection_reason = f"Disallowed axioms detected: {unapproved_axioms}."
     elif has_safety_violations:
-        rejection_reason = "Kernel safety checks violated (e.g. type-in-type or guard condition disabled)."
+        violations = (
+            summary["type_in_type"]
+            + summary["unsafe_fixpoints"]
+            + summary["nonpositive_inductives"]
+            + summary["unchecked_eliminations"]
+        )
+        rejection_reason = (
+            "Kernel safety checks violated (e.g. type-in-type or guard condition disabled): "
+            f"{violations}."
+        )
     elif returncode != 0:
         rejection_reason = f"REPL subprocess failed with returncode {returncode}."
 
