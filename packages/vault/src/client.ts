@@ -355,7 +355,8 @@ export class VaultClient {
     assertBytes(vault);
     const settings = readSettings(options);
     // Worker の起動を待つ間に呼び出し元が配列を変えても、開く内容とヘッダーの情報が食い違わないように、先に複製する。
-    const snapshot = vault.slice();
+    // `Buffer.prototype.slice` は複製ではなくビューを返すため、`new Uint8Array(...)` で確実に複製する。
+    const snapshot = new Uint8Array(vault);
     const { createWorker, startTimeoutMs, lockTimeoutMs } = this.#options;
     // セッションは、Worker の後に作る。期限の通知は、解錠の後にしか起きない。
     const expiry: { notify?: () => void } = {};

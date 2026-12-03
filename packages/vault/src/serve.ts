@@ -6,8 +6,11 @@
  *
  * 受け取った秘密の領域は、処理の結果によらず消去する。応答に含める値は転送し、
  * 送れなかった値は消去する。
- * モジュールが使えなくなった場合と、想定外の例外があった場合は `fatal` を 1 回だけ通知し、
- * 以後の要求を実行しない。通知には、例外のメッセージや値を含めない。
+ * モジュールが使えなくなった場合と、想定外の例外があった場合は、線形メモリの全体をゼロで上書きしてから
+ * `fatal` を 1 回だけ通知し、以後の要求を実行しない。通知には、例外のメッセージや値を含めない。
+ *
+ * 上書きは、この Worker が故障を検知した場合に限る。応答しない Worker は、呼び出し元が上限の時間の経過で
+ * 停止するため、線形メモリは上書きされず、ブラウザが解放するまで残る。
  */
 import {
   type AllocatorExports,
@@ -167,6 +170,8 @@ class Session {
   readonly #endpoint: MessageEndpoint;
   readonly #instantiate: Instantiate;
   #memory: LinearMemory<SessionExports> | undefined;
+  /** 故障したときに上書きする、インスタンスの線形メモリ。 */
+  #linearMemory: WebAssembly.Memory | undefined;
   #handle: number | undefined;
   #initializing = false;
   #failed = false;
@@ -198,16 +203,32 @@ class Session {
     }
   }
 
-  /** `fatal` を通知し、以後の要求を実行しない状態にする。 */
+  /**
+   * 線形メモリを上書きしてから `fatal` を通知し、以後の要求を実行しない状態にする。
+   *
+   * 故障したインスタンスは二度と呼ばないため、全体を上書きしてよい。上書きに失敗しても通知は行う。
+   */
   fail(): void {
     if (this.#failed) {
       return;
     }
     this.#failed = true;
+    this.#wipeLinearMemory();
     try {
       this.#post({ type: "fatal" });
     } catch {
       // 通知の手段が無い場合は、呼び出し元の上限の経過に任せる。
+    }
+  }
+
+  /** 線形メモリの全体をゼロで上書きする。失敗は無視する (呼び出し元は、続けて `fatal` を通知する)。 */
+  #wipeLinearMemory(): void {
+    try {
+      if (this.#linearMemory !== undefined) {
+        new Uint8Array(this.#linearMemory.buffer).fill(0);
+      }
+    } catch {
+      // 上書きできない場合も、故障の通知を優先する。
     }
   }
 
@@ -218,22 +239,22 @@ class Session {
     }
     this.#initializing = true;
     try {
-      let linearMemory: WebAssembly.Memory | undefined;
       const instance = await this.#instantiate(module, {
-        env: { fidelogic_host_random: createHostRandom(() => linearMemory) },
+        env: { fidelogic_host_random: createHostRandom(() => this.#linearMemory) },
       });
       if (this.#failed) {
         return;
       }
       const exports = instance.exports as SessionExports;
-      if (
-        !(exports.memory instanceof WebAssembly.Memory) ||
-        exports.fidelogic_wasm_abi_version() !== EXPECTED_ABI_VERSION
-      ) {
+      if (!(exports.memory instanceof WebAssembly.Memory)) {
         this.fail();
         return;
       }
-      linearMemory = exports.memory;
+      this.#linearMemory = exports.memory;
+      if (exports.fidelogic_wasm_abi_version() !== EXPECTED_ABI_VERSION) {
+        this.fail();
+        return;
+      }
       this.#memory = new LinearMemory(exports);
       this.#initializing = false;
       this.#post({ type: "reply", id, status: SUCCESS });

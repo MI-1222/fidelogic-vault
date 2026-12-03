@@ -428,6 +428,21 @@ describe("VaultClient の読み込み", () => {
     assert.equal((await opened).metadata.epoch, 5n);
   });
 
+  test("Buffer を渡して呼び出しの後に配列を変更しても、呼び出しの時点の内容を開き、その情報を持つ", async () => {
+    const fixture = await harness();
+    // Buffer.prototype.slice は複製ではなく、同じメモリのビューを返す。
+    const vault = Buffer.from(vaultBytes(5n));
+    const opened = fixture.client.openVault(vault);
+    vault.fill(0);
+    await settle();
+    fixture.last().reply("init", 0);
+    await settle();
+    assert.deepEqual(bufferOf(sentOf(fixture.last(), "open")["vault"]), [...vaultBytes(5n)]);
+    fixture.last().reply("open", 0);
+
+    assert.equal((await opened).metadata.epoch, 5n);
+  });
+
   test("クライアントの作成の後に指定を変更しても、作成の時点の指定を使う", async () => {
     mock.timers.enable({ apis: ["setTimeout"] });
     const ports: FakeWorkerPort[] = [];
