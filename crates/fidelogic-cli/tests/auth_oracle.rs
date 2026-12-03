@@ -23,7 +23,10 @@ use common::fixture::{
     OLD_CODE, PRF_SECRET, UNKNOWN_SLOT_ID, dek_by_code, dek_by_password, unknown_records,
     unknown_slot,
 };
-use common::{Options, PASSWORD, Session, TestResult, text};
+use common::{
+    AUTHENTICATION_FAILED_LINE, CODE_PROMPT, CONSENT_PROMPT, NEW_PASSWORD_PROMPT, Options,
+    PASSWORD, PASSWORD_PROMPT, Session, TestResult, USERNAME_PROMPT, text,
+};
 use fidelogic_cli::recovery_code::RecoveryCode;
 use fidelogic_cli::sys::random::fill_random;
 use fidelogic_core::{
@@ -32,17 +35,11 @@ use fidelogic_core::{
     unwrap_dek_slot0_for_header, wrap_dek_slot1_for_header,
 };
 
-const AUTHENTICATION_FAILED_LINE: &str = "fidelogic-cli: Vault の解錠に失敗しました。\n";
 const ROLLBACK_LINE: &str =
     "fidelogic-cli: Vault の世代が以前に読み込んだものより古いため、処理を中止しました。\n";
 const UNSUPPORTED_VERSION_LINE: &str = "fidelogic-cli: この Vault のフォーマットバージョンには対応していないため、処理を中止しました。\n";
 
 const UNLOCKED: &str = "解錠しました。";
-const PASSWORD_PROMPT: &str = "マスターパスワード: ";
-const CODE_PROMPT: &str = "リカバリーコード (入力は表示されません): ";
-const NEW_PASSWORD_PROMPT: &str = common::NEW_PASSWORD_PROMPT;
-const USERNAME_PROMPT: &str = "ユーザー名 (空の Enter で";
-const CONSENT_PROMPT: &str = "y/N";
 
 /// 端末の無いプロセスで実行するサブコマンドと、改ざんの無い Vault での終了コード。
 ///

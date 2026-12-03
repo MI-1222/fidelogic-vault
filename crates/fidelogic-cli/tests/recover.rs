@@ -18,10 +18,6 @@ use fidelogic_cli::sys::random::fill_random;
 use fidelogic_cli::sys::storage::{VaultLock, VaultPath};
 use fidelogic_core::{Argon2Params, Argon2idSlotPayload, Vault};
 
-const CODE_PROMPT: &str = "リカバリーコード (入力は表示されません): ";
-
-const AUTHENTICATION_FAILED: &str = "Vault の解錠に失敗しました。";
-
 /// テスト用の Vault を持つ一時ディレクトリ。
 struct Setup {
     dir: TempDir,

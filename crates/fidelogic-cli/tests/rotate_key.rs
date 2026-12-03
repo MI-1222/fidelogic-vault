@@ -15,12 +15,6 @@ use common::fixture::*;
 use common::*;
 use fidelogic_core::{Argon2Params, Argon2idSlotPayload, CipherSuiteId, Vault};
 
-const CURRENT_PASSWORD_PROMPT: &str = "現在のマスターパスワード: ";
-
-const PRF_PROMPT: &str = "(y/N、入力は表示されません): ";
-
-const AUTHENTICATION_FAILED: &str = "Vault の解錠に失敗しました。";
-
 const PRF_DROPPED: &str = "WebAuthn PRF のスロットを破棄しました";
 
 /// テスト用の Vault を持つ一時ディレクトリ。
@@ -118,7 +112,7 @@ fn test_kek_only_changes_password_and_keeps_other_slots() -> TestResult {
         assert!(!outcome.stdout.contains("新しいリカバリーコード"));
         assert!(!outcome.stdout.contains(PRF_DROPPED));
         assert!(!outcome.screen.contains(ENTER_ALTERNATE_SCREEN));
-        assert!(!outcome.screen.contains(PRF_PROMPT));
+        assert!(!outcome.screen.contains(CONSENT_PROMPT));
         for secret in [PASSWORD, NEW_PASSWORD] {
             assert!(
                 !outcome.screen.contains(secret),
@@ -207,7 +201,7 @@ fn test_full_dek_without_prf_slot_does_not_ask() -> TestResult {
     assert_success(&outcome);
     assert!(outcome.stdout.contains("DEK を更新し"));
     assert!(!outcome.stdout.contains(PRF_DROPPED));
-    assert!(!outcome.screen.contains(PRF_PROMPT));
+    assert!(!outcome.screen.contains(CONSENT_PROMPT));
     assert_code_only_on_alternate_screen(&outcome.screen, &code)?;
     assert_dek_replaced(&setup, &code)
 }
@@ -218,7 +212,7 @@ fn test_full_dek_drops_prf_slot_after_consent() -> TestResult {
         let setup = Setup::new(true)?;
         let mut session = setup.spawn(&["--full-dek"], &Options::default())?;
         session.answer(CURRENT_PASSWORD_PROMPT, PASSWORD)?;
-        session.answer(PRF_PROMPT, answer)?;
+        session.answer(CONSENT_PROMPT, answer)?;
         enter_new_password(&mut session)?;
         let code = read_code(&mut session)?;
         confirm(&mut session, &code)?;
@@ -246,7 +240,7 @@ fn test_full_dek_keeps_vault_when_prf_removal_is_declined() -> TestResult {
         let setup = Setup::new(true)?;
         let mut session = setup.spawn(&["--full-dek"], &Options::default())?;
         session.answer(CURRENT_PASSWORD_PROMPT, PASSWORD)?;
-        session.wait_for_screen(PRF_PROMPT, 1)?;
+        session.wait_for_screen(CONSENT_PROMPT, 1)?;
         session.type_input(input)?;
         if input.len() >= too_long.len() {
             session.type_input(b"\r")?;
@@ -280,7 +274,8 @@ fn test_full_dek_with_password_source_requires_drop_flag() -> TestResult {
 
         assert_failure(&outcome, 1, "`--drop-prf-slot` を指定してください");
         assert!(
-            !outcome.screen.contains(PRF_PROMPT) && !outcome.screen.contains(NEW_PASSWORD_PROMPT),
+            !outcome.screen.contains(CONSENT_PROMPT)
+                && !outcome.screen.contains(NEW_PASSWORD_PROMPT),
             "{source} の拒否の時期の確認に失敗。"
         );
         setup.assert_unchanged()?;
@@ -330,7 +325,7 @@ fn test_drop_prf_slot_flag_skips_consent() -> TestResult {
         let outcome = session.finish()?;
 
         assert_success(&outcome);
-        assert!(!outcome.screen.contains(PRF_PROMPT));
+        assert!(!outcome.screen.contains(CONSENT_PROMPT));
         assert!(outcome.stdout.contains(PRF_DROPPED));
         assert_dek_replaced(&setup, &code)?;
     }
@@ -372,7 +367,7 @@ fn test_reissued_code_recovers_vault() -> TestResult {
         "--keep-recovery-code",
     ];
     let mut session = Session::spawn(&args, &Options::default())?;
-    session.answer("リカバリーコード (入力は表示されません): ", &code)?;
+    session.answer(CODE_PROMPT, &code)?;
     session.answer(NEW_PASSWORD_PROMPT, PASSWORD)?;
     session.answer(REPEAT_PASSWORD_PROMPT, PASSWORD)?;
     assert_success(&session.finish()?);
@@ -460,7 +455,7 @@ fn test_unlock_failures_share_output() -> TestResult {
             assert_failure(&outcome, 3, AUTHENTICATION_FAILED);
             assert!(
                 !outcome.screen.contains(NEW_PASSWORD_PROMPT)
-                    && !outcome.screen.contains(PRF_PROMPT),
+                    && !outcome.screen.contains(CONSENT_PROMPT),
                 "{name}の拒否の時期の確認に失敗。"
             );
             setup.assert_unchanged()?;

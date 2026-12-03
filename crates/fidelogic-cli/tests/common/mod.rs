@@ -26,6 +26,9 @@ use fidelogic_core::{Vault, deserialize};
 
 pub mod entry_vault;
 pub mod fixture;
+pub mod prompts;
+
+pub use prompts::*;
 
 pub type TestResult = Result<(), Box<dyn Error>>;
 
@@ -70,9 +73,6 @@ printf 'FOLLOWING [%s]\n' "$following"
 
 /// [`DESCRIPTOR_SCRIPT`] が記述子 3 に開くファイルを指定する環境変数の名前。
 pub const DESCRIPTOR_SOURCE: &str = "FIDELOGIC_CLI_INIT_DESCRIPTOR_SOURCE";
-pub const NEW_PASSWORD_PROMPT: &str = "新しいマスターパスワード: ";
-pub const REPEAT_PASSWORD_PROMPT: &str = "もう一度入力してください: ";
-pub const CONFIRMATION_PROMPT: &str = "末尾 5 文字 (入力は表示されません): ";
 pub const KIT_HEADING: &str = "リカバリーキット ==";
 pub const WARNING: &str = "このコードは、単独で Vault 全体を復号できます。";
 pub const ENTER_ALTERNATE_SCREEN: &str = "\x1b[?1049h";

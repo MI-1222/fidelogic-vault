@@ -16,22 +16,12 @@ use std::time::Duration;
 use common::entry_vault::{EntryVault, credential};
 use common::fixture::{NEW_PASSWORD, OLD_CODE, write_fixture};
 use common::{
-    CONFIRMATION_PROMPT, ENTER_ALTERNATE_SCREEN, KIT_HEADING, LEAVE_ALTERNATE_SCREEN,
-    NEW_PASSWORD_PROMPT, Options, Outcome, PASSWORD, REPEAT_PASSWORD_PROMPT, Redirect, Session,
-    TempDir, TestResult, assert_code_only_on_alternate_screen, attributes, displayed_code, text,
+    CODE_PROMPT, COMMAND_PROMPT, CONFIRMATION_PROMPT, CONSENT_PROMPT, CURRENT_PASSWORD_PROMPT,
+    ENTER_ALTERNATE_SCREEN, KIT_HEADING, LEAVE_ALTERNATE_SCREEN, NEW_PASSWORD_PROMPT, NOTES_PROMPT,
+    Options, Outcome, PASSWORD, PASSWORD_FIELD_PROMPT, PASSWORD_PROMPT, REPEAT_PASSWORD_PROMPT,
+    Redirect, Session, TOTP_PROMPT, TempDir, TestResult, URL_PROMPT, USERNAME_PROMPT,
+    assert_code_only_on_alternate_screen, attributes, displayed_code, text,
 };
-
-const PASSWORD_PROMPT: &str = "マスターパスワード: ";
-const CURRENT_PASSWORD_PROMPT: &str = "現在のマスターパスワード: ";
-const CODE_PROMPT: &str = "リカバリーコード (入力は表示されません): ";
-const USERNAME_PROMPT: &str = "ユーザー名 (空の Enter で";
-const PASSWORD_FIELD_PROMPT: &str = "パスワード (空の Enter で";
-const URL_PROMPT: &str = "URL (空の Enter で";
-const TOTP_PROMPT: &str = "otpauth URI (空の Enter で";
-const NOTES_PROMPT: &str = "メモ (1 行) (空の Enter で";
-/// 同意を求める問いの、共通の末尾。
-const CONSENT_PROMPT: &str = "(y/N、入力は表示されません): ";
-const COMMAND_PROMPT: &str = "fidelogic> ";
 
 /// 中断の前に入力する内容。実行ファイルが読み込んでから中断する。
 const TYPED: &str = "typed-before-interrupt";

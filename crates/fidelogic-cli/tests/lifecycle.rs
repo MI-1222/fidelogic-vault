@@ -16,16 +16,6 @@ use common::fixture::{dek_by_code, slot_ids};
 use common::*;
 use fidelogic_core::{CipherSuiteId, TlvRecord, chunk_data_capacity};
 
-const USERNAME_PROMPT: &str = "ユーザー名 (空の Enter で";
-const PASSWORD_FIELD_PROMPT: &str = "パスワード (空の Enter で";
-const REPEAT_FIELD_PROMPT: &str = "確認のため、もう一度入力してください: ";
-const URL_PROMPT: &str = "URL (空の Enter で";
-const TOTP_PROMPT: &str = "otpauth URI (空の Enter で";
-const NOTES_PROMPT: &str = "メモ (1 行) (空の Enter で";
-const CURRENT_PASSWORD_PROMPT: &str = "現在のマスターパスワード: ";
-const CODE_PROMPT: &str = "リカバリーコード (入力は表示されません): ";
-const AUTHENTICATION_FAILED: &str = "Vault の解錠に失敗しました。";
-
 /// 短いエントリのタイトルと、各項目の値。
 const SHORT_TITLE: &str = "mail";
 const SHORT_FIELDS: [(&str, &str); 5] = [
@@ -175,7 +165,7 @@ impl Lifecycle {
         let [username, password, url, totp, notes] = SHORT_FIELDS.map(|(_, value)| value);
         session.answer(USERNAME_PROMPT, username)?;
         session.answer(PASSWORD_FIELD_PROMPT, password)?;
-        session.answer(REPEAT_FIELD_PROMPT, password)?;
+        session.answer(REPEAT_PASSWORD_PROMPT, password)?;
         session.answer(URL_PROMPT, url)?;
         session.answer(TOTP_PROMPT, totp)?;
         session.answer(NOTES_PROMPT, notes)?;

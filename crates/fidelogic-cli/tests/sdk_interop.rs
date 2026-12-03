@@ -31,23 +31,17 @@ use std::time::Instant;
 
 use common::entry_vault::{assert_process_failure, run_without_terminal, write_private};
 use common::fixture::dek_by_password;
-use common::{Options, Session, TIMEOUT, TempDir, TestResult, spawn_lock, text};
+use common::{
+    AUTHENTICATION_FAILED, CODE_PROMPT, NOTES_PROMPT, Options, PASSWORD_FIELD_PROMPT,
+    PASSWORD_PROMPT, REPEAT_PASSWORD_PROMPT, Session, TIMEOUT, TOTP_PROMPT, TempDir, TestResult,
+    URL_PROMPT, USERNAME_PROMPT, spawn_lock, text,
+};
 use fidelogic_core::{
     Argon2Params, Argon2idSlotPayload, CipherSuiteId, Credential, EntryId, KEK_SLOT_HEADER_LEN,
     SecretVec, TLV_HEADER_LEN, TlvRecord, VAULT_HEADER_LEN, Vault, VaultCipher, open_entries,
     serialize,
 };
 use fixtures::{MASTER_PASSWORD, MASTER_PASSWORD_INPUT, export_json, fixture_dir, specs};
-
-const PASSWORD_PROMPT: &str = "マスターパスワード: ";
-const USERNAME_PROMPT: &str = "ユーザー名 (空の Enter で";
-const PASSWORD_FIELD_PROMPT: &str = "パスワード (空の Enter で";
-const REPEAT_PROMPT: &str = "もう一度入力してください: ";
-const URL_PROMPT: &str = "URL (空の Enter で";
-const TOTP_PROMPT: &str = "otpauth URI (空の Enter で";
-const NOTES_PROMPT: &str = "メモ (1 行) (空の Enter で";
-const RECOVERY_CODE_PROMPT: &str = "リカバリーコード (入力は表示されません): ";
-const AUTHENTICATION_FAILED: &str = "Vault の解錠に失敗しました。";
 
 /// `recover` で設定する新しいマスターパスワード。
 const NEW_PASSWORD: &str = "interop new password 2";
@@ -167,7 +161,7 @@ fn cli_set(vault: &Path, password: &str, title: &str, answers: [&str; 5]) -> Tes
     session.answer(USERNAME_PROMPT, username)?;
     session.answer(PASSWORD_FIELD_PROMPT, new_password)?;
     if !new_password.is_empty() {
-        session.answer(REPEAT_PROMPT, new_password)?;
+        session.answer(REPEAT_PASSWORD_PROMPT, new_password)?;
     }
     session.answer(URL_PROMPT, url)?;
     session.answer(TOTP_PROMPT, totp)?;
@@ -564,7 +558,7 @@ fn test_cli_edits_and_recovers_vault_created_by_sdk() -> TestResult {
         text(&new_password)?,
     ];
     let mut session = Session::spawn(&args, &Options::default())?;
-    session.answer(RECOVERY_CODE_PROMPT, &code)?;
+    session.answer(CODE_PROMPT, &code)?;
     let outcome = session.finish()?;
     assert_eq!(
         outcome.status, 0,
