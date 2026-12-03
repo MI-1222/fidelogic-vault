@@ -20,8 +20,10 @@
 //!
 //! ## 端末属性の復元
 //!
-//! [`HiddenInput`] は、破棄するときに属性を元に戻す。戻す前に、読み残した入力を捨てる。
+//! [`HiddenInput`] は、破棄するときに属性を元に戻す。戻す前と戻した後に、読み残した入力を捨てる。
 //! 入力途中の秘密が、後続のシェルに渡らないようにするためである。
+//! 戻す前の破棄から属性の復元までの間に届いた入力も、戻した後の破棄で捨てる。
+//! 戻した後の破棄より後に届いた入力は、後続のプログラムへの入力として残る。
 //! 対象のシグナルは [`InterruptWatcher`] が記録するだけにするため、中断した場合も通常の経路で復元する。
 //! `SIGKILL` などでプロセスが終了した場合は復元できない。
 //!
@@ -602,7 +604,8 @@ impl HiddenInput<'_> {
     ///
     /// # Errors
     ///
-    /// 戻せなかった場合は [`TtyError::Os`]。このとき、値の破棄でもう一度試みる。
+    /// 入力の破棄と属性の適用のいずれかに失敗した場合は [`TtyError::Os`]。
+    /// 属性の適用に成功して、2 回目の破棄だけに失敗した場合も含む。このとき、値の破棄でもう一度試みる。
     pub fn restore(mut self) -> Result<(), TtyError> {
         self.restore_attributes()
     }
@@ -638,22 +641,46 @@ fn read_attributes(descriptor: RawFd) -> Result<libc::termios, TtyError> {
 ///
 /// `TCSAFLUSH` は出力の完了を待つため、出力が停止した端末では戻らなくなる。
 /// そのため、入力の破棄 (`tcflush`) と適用 (`TCSANOW`) を分けて行う。
-/// 破棄を先にし、その間に届いた入力がエコーされない順にする。
+/// 端末属性を変更する側 ([`Terminal::hide_input`]) の適用でも、同じ順序で行う。
+/// 破棄を適用の前に行うのは、適用までの間に届いた入力がエコーされないようにするためである。
+/// 適用までの間に届いた入力は、この破棄では捨てられない。
+/// そのため、適用の後にもう一度破棄し、後続のプログラムに渡らないようにする。
+/// 適用から 2 回目の破棄までの間に届いた入力は、復元後の属性でエコーされた後に捨てられる。
+/// 2 回目の破棄より後に届いた入力は、後続のプログラムへの入力であり、捨てない。
 /// 属性の復元を優先するため、破棄に失敗しても適用は試みる。
 ///
 /// # Errors
 ///
 /// 破棄と適用のいずれかに失敗した場合は [`TtyError::Os`]。
 fn apply_attributes(descriptor: RawFd, attributes: &libc::termios) -> Result<(), TtyError> {
-    let flushed = retry_on_interrupt(|| {
-        // SAFETY: `tcflush` は整数引数だけを取る。
-        unsafe { libc::tcflush(descriptor, libc::TCIFLUSH) }
-    });
-    let applied = retry_on_interrupt(|| {
-        // SAFETY: `attributes` は有効な `termios` への参照で、呼び出しの間は生存している。
-        unsafe { libc::tcsetattr(descriptor, libc::TCSANOW, attributes) }
-    });
-    flushed.and(applied)
+    flush_and_apply(
+        || {
+            retry_on_interrupt(|| {
+                // SAFETY: `tcflush` は整数引数だけを取る。
+                unsafe { libc::tcflush(descriptor, libc::TCIFLUSH) }
+            })
+        },
+        || {
+            retry_on_interrupt(|| {
+                // SAFETY: `attributes` は有効な `termios` への参照で、呼び出しの間は生存している。
+                unsafe { libc::tcsetattr(descriptor, libc::TCSANOW, attributes) }
+            })
+        },
+    )
+}
+
+/// 入力の破棄、属性の適用、入力の破棄の順に呼ぶ。`apply_attributes` の本体。
+///
+/// 前の破棄に失敗しても適用は試み、適用に失敗しても後の破棄は行う。
+/// 結果は、最初に失敗したものを返す。
+fn flush_and_apply(
+    mut flush: impl FnMut() -> Result<(), TtyError>,
+    mut apply: impl FnMut() -> Result<(), TtyError>,
+) -> Result<(), TtyError> {
+    let flushed_before = flush();
+    let applied = apply();
+    let flushed_after = flush();
+    flushed_before.and(applied).and(flushed_after)
 }
 
 /// 端末属性を操作するシステムコールを、`EINTR` の間は再試行する。
@@ -673,7 +700,7 @@ fn retry_on_interrupt(mut call: impl FnMut() -> libc::c_int) -> Result<(), TtyEr
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadOutcome, TtyError, TtyStep, end_of_input_on_hangup};
+    use super::{ReadOutcome, TtyError, TtyStep, end_of_input_on_hangup, flush_and_apply};
 
     /// OS の API の失敗を表す結果。
     fn os_error(step: TtyStep, errno: i32) -> Result<ReadOutcome, TtyError> {
@@ -701,5 +728,109 @@ mod tests {
                 "{unchanged:?} を変えないことの確認に失敗。"
             );
         }
+    }
+
+    /// 呼び出しの記録。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Call {
+        Flush,
+        Apply,
+    }
+
+    /// 呼び出しの順序を記録しながら `flush_and_apply` を実行し、記録と結果を返す。
+    fn run_recording(
+        flush_result: Result<(), TtyError>,
+        apply_result: Result<(), TtyError>,
+    ) -> (Vec<Call>, Result<(), TtyError>) {
+        let calls = core::cell::RefCell::new(Vec::new());
+        let result = flush_and_apply(
+            || {
+                calls.borrow_mut().push(Call::Flush);
+                flush_result
+            },
+            || {
+                calls.borrow_mut().push(Call::Apply);
+                apply_result
+            },
+        );
+        (calls.into_inner(), result)
+    }
+
+    #[test]
+    fn test_input_is_flushed_again_after_attributes_are_applied() {
+        let (calls, result) = run_recording(Ok(()), Ok(()));
+        assert_eq!(result, Ok(()), "成功する呼び出しの結果の確認に失敗。");
+        assert_eq!(
+            calls,
+            [Call::Flush, Call::Apply, Call::Flush],
+            "適用の後にも入力を破棄することの確認に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_attributes_are_applied_and_input_flushed_after_flush_failure() {
+        let failure = TtyError::Os {
+            step: TtyStep::WriteAttributes,
+            errno: libc::EIO,
+        };
+        let (calls, result) = run_recording(Err(failure), Ok(()));
+        assert_eq!(
+            calls,
+            [Call::Flush, Call::Apply, Call::Flush],
+            "破棄の失敗の後も適用と再度の破棄を試みることの確認に失敗。"
+        );
+        assert_eq!(result, Err(failure), "破棄の失敗の報告に失敗。");
+    }
+
+    #[test]
+    fn test_first_failure_is_reported_when_several_calls_fail() {
+        let error = |errno: i32| TtyError::Os {
+            step: TtyStep::WriteAttributes,
+            errno,
+        };
+        let cases = [
+            (Err(error(1)), Err(error(2)), Err(error(3)), error(1)),
+            (Ok(()), Err(error(2)), Err(error(3)), error(2)),
+            (Ok(()), Ok(()), Err(error(3)), error(3)),
+        ];
+        for (before, apply, after, expected) in cases {
+            let mut flush_results = [before, after].into_iter();
+            let calls = core::cell::Cell::new(0);
+            let result = flush_and_apply(
+                || {
+                    calls.set(calls.get() + 1);
+                    flush_results.next().unwrap_or(Ok(()))
+                },
+                || {
+                    calls.set(calls.get() + 1);
+                    apply
+                },
+            );
+            assert_eq!(
+                result,
+                Err(expected),
+                "最初に失敗した呼び出しの報告に失敗。"
+            );
+            assert_eq!(
+                calls.get(),
+                3,
+                "失敗の後も全ての呼び出しを行うことの確認に失敗。"
+            );
+        }
+    }
+
+    #[test]
+    fn test_input_is_flushed_after_apply_failure() {
+        let failure = TtyError::Os {
+            step: TtyStep::WriteAttributes,
+            errno: libc::EINVAL,
+        };
+        let (calls, result) = run_recording(Ok(()), Err(failure));
+        assert_eq!(
+            calls,
+            [Call::Flush, Call::Apply, Call::Flush],
+            "適用の失敗の後も入力を破棄することの確認に失敗。"
+        );
+        assert_eq!(result, Err(failure), "適用の失敗の報告に失敗。");
     }
 }
