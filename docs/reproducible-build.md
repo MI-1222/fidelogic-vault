@@ -66,7 +66,7 @@ CI は [check_reproducible_build.sh](../scripts/ci/check_reproducible_build.sh) 
 1. 通常の CI と同じ検査を、Cargo のキャッシュを使わずに実行する。あわせて、開発用の依存を `npm audit` で検査する
 2. `Dockerfile.dist` のコンテナで `vault.wasm` と tarball を作る。tarball に `LICENSE` があることと、tarball の `dist/` が手順 1 で検査した `dist/` と同じであることを確かめる (比べる値は [digest_package_dist.sh](../scripts/ci/digest_package_dist.sh) で求める)。tarball の `package.json` の版が `0.0.0` (未公開を表す値) でなく、tarball の名前と合うことも確かめる ([check_release_version.sh](../scripts/ci/check_release_version.sh))
 3. 別のジョブで、ハッシュを照合した `vault.wasm` と tarball に、GitHub の artifact attestation で来歴の証明を付ける
-4. さらに別のジョブで、タグ `v<版>` と、同じ版の Release (下書きを含む) が無いことを確かめる。そのうえで Release の下書きを作り、`vault.wasm`、tarball、両者の SHA-256 の一覧 (`SHA256SUMS`) を添付する
+4. さらに別のジョブで、タグ `v<版>` と、同じ版の Release (下書きを含む) が無いことを確かめる。そのうえで Release の下書きを作り、`vault.wasm`、tarball、両者の SHA-256 の一覧 (`SHA256SUMS`) を添付する。版に pre-release の部分 (`0.2.0-beta.1` など) がある場合は、pre-release の Release として作る。公開しても「Latest」にならない
 5. 下書きの Release は一覧に出ない。タグ `v<版>` は Release の公開の時に作られ、手順 1 で検査したコミットを指す。公開の前に同じ名前のタグが作られた場合は、そのタグが使われる
 
 手順 3 と 4 のジョブはリポジトリのコードを取得せず、手順 2 のジョブから受け取ったファイルのハッシュを照合してから使う。照合の基準は、同じ成果物に入る `SHA256SUMS` と、tarball についての手順 2 のジョブの出力である。`vault.wasm` は、同じ成果物の `SHA256SUMS` とだけ照合する。証明を付ける権限 (`id-token: write`、`attestations: write`) と Release を作る権限 (`contents: write`) は、それぞれのジョブにだけ与える。手順 2 の 3 つのファイルは、ワークフローの実行結果の成果物としても 7 日間取得できる。
