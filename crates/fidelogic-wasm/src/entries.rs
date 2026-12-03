@@ -235,6 +235,8 @@ where
 /// - `handle` が無効な場合と、`Unlocked` でない場合は [`WasmStatusCode::InvalidState`]。
 /// - `expected_epoch` がセッションの世代と異なる場合は [`WasmStatusCode::RollbackDetected`]。乱数は読まない。
 /// - 乱数源の失敗は [`WasmStatusCode::SystemError`]。
+/// - スロットがバックアップ不変条件を満たさない場合 (Slot 1 だけの構成など) と、1 エントリのチャンク数の超過は
+///   [`WasmStatusCode::InvalidParameter`]。この 2 つは区別できない。
 /// - 世代が上限に達している場合と、暗号化と直列化の失敗は [`WasmStatusCode::ExecutionFailed`]。
 /// - `deliver` の失敗は、そのまま返す。
 pub(crate) fn seal<R, D, T>(
@@ -488,7 +490,8 @@ where
 /// # Errors
 ///
 /// - 乱数源の失敗は [`WasmStatusCode::SystemError`]。
-/// - 1 エントリのチャンク数の超過は [`WasmStatusCode::InvalidParameter`]。
+/// - スロットがバックアップ不変条件を満たさない場合 (Slot 1 だけの構成など) と、1 エントリのチャンク数の超過は
+///   [`WasmStatusCode::InvalidParameter`]。この 2 つは区別できない。
 /// - その他の暗号化の失敗は [`WasmStatusCode::ExecutionFailed`]。
 fn reseal<R>(
     cipher: &VaultCipher,

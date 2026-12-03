@@ -78,7 +78,7 @@ pub enum CliError {
     KitAlreadyExists,
     /// リカバリーキットの出力先が、Vault のパスと重なる。
     KitPathConflictsWithVault,
-    /// 利用者がリカバリーコードを控えたことを確認できなかった。
+    /// リカバリーコードの末尾の再入力の前に、端末の入力が終わった。
     RecoveryKitNotConfirmed,
     /// 入力されたマスターパスワードを正準化できない。
     Password(PasswordError),

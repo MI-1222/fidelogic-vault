@@ -5,10 +5,11 @@
 //!
 //! ## アーキテクチャと実行モデル
 //!
-//! 本クレートは、ホスト環境 (JavaScript 等) と Wasm リニアメモリを共有し、ポインタと長さの組で値を受け渡す。
+//! 本クレートは、ホスト環境 (JavaScript 等) と Wasm リニアメモリを共有し、バイト列をポインタと長さの組で受け渡す。
 //! 出力は、呼び出しごとにホスト向けの領域へ複写する。
-//! メモリ確保・解放および暗号パラメータの引き渡しはすべてポインタと長さのペアとして管理され、
-//! アドレス空間のラップアラウンドやバッファ重複 (overlap) は厳格に事前検証される。
+//! ハンドル、世代、スイート ID などのスカラー値は、値で渡す。
+//! ポインタと長さの組は、領域がアドレス空間を超える場合に拒否する。
+//! 出力と入力の領域が重なる場合の拒否は、必要な関数が行う (各関数の `# Returns` を参照)。
 //!
 //! - **アロケータ戦略**: `dlmalloc` ([`dlmalloc::GlobalDlmalloc`]) をグローバルアロケータとして採用。
 //!   解放した領域が次の確保に再利用されるとは限らず、線形メモリが増えることがある。
@@ -469,7 +470,7 @@ pub unsafe extern "C" fn fidelogic_wasm_zeroize_test(ptr: *mut u8, len: usize) {
 }
 
 #[cfg(any(test, feature = "ci-inspection"))]
-/// 定数時間 32 バイト配列照合の外部 C ABI エクスポート関数。
+/// 32 バイト配列の照合 (内容で分岐しない書き方) の外部 C ABI エクスポート関数。
 ///
 /// 認証タグやトークンの照合において、コンパイラ最適化による早期リターンや
 /// 条件分岐命令 (`br_if`, `if`, `br_table`) が注入されていないかを機械的静的解析で検証するための対象関数。
@@ -817,7 +818,7 @@ unsafe fn parse_vault_params<'a>(
 /// - `0` ([`WasmStatusCode::Success`]): 暗号化成功。
 /// - `1` ([`WasmStatusCode::InvalidPointer`]): 不正ポインタまたは領域重複。
 /// - `2` ([`WasmStatusCode::InvalidParameter`]): スイート ID 不正。
-/// - `3` ([`WasmStatusCode::ExecutionFailed`]): ノンス長不正、暗号化処理の失敗。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): ノンス長不正、データまたは AAD の長さが上限を超える場合 (wasm32 では事実上起きない)、暗号化処理の失敗。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fidelogic_wasm_vault_encrypt(
     suite_id: u8,
@@ -898,7 +899,7 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_encrypt(
 /// - `0` ([`WasmStatusCode::Success`]): 復号および認証タグ検証に成功。
 /// - `1` ([`WasmStatusCode::InvalidPointer`]): 不正ポインタまたは領域重複。
 /// - `2` ([`WasmStatusCode::InvalidParameter`]): スイート ID 不正。
-/// - `3` ([`WasmStatusCode::ExecutionFailed`]): ノンス長不正、認証タグ不一致等の復号失敗。
+/// - `3` ([`WasmStatusCode::ExecutionFailed`]): ノンス長不正、データまたは AAD の長さが上限を超える場合 (wasm32 では事実上起きない)、認証タグ不一致等の復号失敗。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fidelogic_wasm_vault_decrypt(
     suite_id: u8,
@@ -1849,7 +1850,7 @@ pub extern "C" fn fidelogic_wasm_vault_is_unlocked(handle: u32) -> u32 {
 #[cfg(feature = "profile-vault")]
 /// 解錠状態のセッションを、マスターパスワードで再認証する外部 C ABI エクスポート関数。
 ///
-/// 解錠と同じ規則でパスワードを正準化し、Slot 0 を開き直して得た DEK を、セッションの DEK と定数時間で比べる。
+/// 解錠と同じ規則でパスワードを正準化し、Slot 0 を開き直して得た DEK を、セッションの DEK と、内容で分岐しない書き方で比べる。
 /// 対象のスロットが無い場合と無効な場合は、解錠と同じ種類のダミーの演算を行う。
 /// 成功すると、再認証からの経過を 0 にし、無操作の経過と連続失敗数を 0 に戻す。
 /// 失敗は原因によらず `4` で、連続失敗数を 1 増やす。増やした値が上限以上になると、セッションを施錠する。
@@ -2323,6 +2324,8 @@ pub unsafe extern "C" fn fidelogic_wasm_vault_delete_entry(
 ///
 /// - `0` ([`WasmStatusCode::Success`]): 保存するバイト列の作成に成功。
 /// - `1` ([`WasmStatusCode::InvalidPointer`]): ポインタの検証の失敗。
+/// - `2` ([`WasmStatusCode::InvalidParameter`]): スロットがバックアップ不変条件を満たさない (Slot 1 だけの Vault など)、
+///   または 1 エントリのチャンク数の超過。この 2 つは区別できない。
 /// - `3` ([`WasmStatusCode::ExecutionFailed`]): 世代の上限への到達、暗号化と直列化の失敗。
 /// - `5` ([`WasmStatusCode::InvalidState`]): ハンドルが無効、解錠状態でない、表が使用中。
 /// - `6` ([`WasmStatusCode::RollbackDetected`]): `expected_epoch` がセッションの世代と異なる。
