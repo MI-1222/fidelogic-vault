@@ -193,6 +193,39 @@ fn test_set_updates_only_the_entered_fields() -> TestResult {
     Ok(())
 }
 
+/// 追加と更新の保存が、Slot 1 を含むスロットを変えず、PRF の出力でも解錠できること。
+#[test]
+fn test_set_keeps_the_prf_slot() -> TestResult {
+    let target = EntryVault::with_prf_slot(&[credential(1, "site")])?;
+    let before = read_vault(&target.vault)?;
+    assert_eq!(
+        before
+            .slots
+            .iter()
+            .map(fidelogic_core::KekSlotEntry::slot_id)
+            .collect::<Vec<_>>(),
+        [0, 1, 2, common::fixture::UNKNOWN_SLOT_ID],
+        "Slot 1 を持つ Vault の作成に失敗。"
+    );
+    target.assert_prf_slot_unlocks()?;
+
+    let mut session = start(&["set", "--vault", target.vault_text()?, "added"])?;
+    answer_fields(&mut session, ["", "", "", "", ""])?;
+    let outcome = session.finish()?;
+    assert_eq!(outcome.status, 0, "追加に失敗: {}", outcome.stderr);
+
+    let mut session = start(&["set", "--vault", target.vault_text()?, "site"])?;
+    answer_fields(&mut session, ["", "rotated", "", "", ""])?;
+    let outcome = session.finish()?;
+    assert_eq!(outcome.status, 0, "更新に失敗: {}", outcome.stderr);
+
+    assert_eq!(target.epoch()?, before.header.epoch_id + 2);
+    target.assert_preserved(&before)?;
+    target.assert_prf_slot_unlocks()?;
+    assert_eq!(target.credentials()?.len(), 2);
+    Ok(())
+}
+
 #[test]
 fn test_set_without_changes_does_not_save() -> TestResult {
     let target = EntryVault::new(&[credential(1, "site")])?;
@@ -757,6 +790,23 @@ fn test_delete_removes_one_entry_after_consent() -> TestResult {
         .map(|credential| credential.title_str().map(str::to_owned))
         .collect();
     assert_eq!(titles, [Some("also keep".to_owned())]);
+    Ok(())
+}
+
+/// 削除の保存が、Slot 1 を含むスロットを変えず、PRF の出力でも解錠できること。
+#[test]
+fn test_delete_keeps_the_prf_slot() -> TestResult {
+    let target = EntryVault::with_prf_slot(&[credential(1, "drop"), credential(2, "keep")])?;
+    let before = read_vault(&target.vault)?;
+    let mut session = start(&["delete", "--vault", target.vault_text()?, "drop"])?;
+    session.answer(CONSENT_PROMPT, "y")?;
+    let outcome = session.finish()?;
+    assert_eq!(outcome.status, 0, "削除に失敗: {}", outcome.stderr);
+
+    assert_eq!(target.epoch()?, before.header.epoch_id + 1);
+    target.assert_preserved(&before)?;
+    target.assert_prf_slot_unlocks()?;
+    assert_eq!(target.credentials()?.len(), 1);
     Ok(())
 }
 
