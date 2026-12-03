@@ -16,8 +16,12 @@
 //! `OpaqueString` の結果がモデル (`precis_opaque_string`) と一致するのは、入力がモデルの合成の範囲に収まる場合である。
 //! その範囲を超える入力では、モデルの定理は Rust の実装を裏付けない。
 
+mod tables;
+
 #[cfg(feature = "alloc")]
 use alloc::{string::String, vec::Vec};
+
+use tables::{LOWERCASE_RUNS, WIDTH_RUNS};
 
 #[cfg(feature = "alloc")]
 use crate::error::PrecisError;
@@ -245,6 +249,74 @@ pub const fn precis_fold_char(ch: char) -> char {
         Some(c) => c,
         None => ch,
     }
+}
+
+/// 小文字化と幅の写像の表の元にした Unicode の版 (メジャー、マイナー、パッチ)。
+pub const PRECIS_TABLES_UNICODE_VERSION: (u8, u8, u8) = tables::UNICODE_VERSION;
+
+/// 表の連なりの 1 項目で、開始のコードポイントが入るビットの位置。
+const RUN_START_SHIFT: u32 = 43;
+
+/// 表の連なりの 1 項目で、個数 - 1 が入るビットの位置 (幅は 8 ビット)。
+const RUN_COUNT_SHIFT: u32 = 35;
+
+/// 表の連なりの 1 項目で、間隔 - 1 が入るビットの位置 (幅は 1 ビット)。
+const RUN_STEP_SHIFT: u32 = 34;
+
+/// 表の連なりの 1 項目で、写像先の開始のコードポイントが入る下位 21 ビットのマスク。
+const RUN_TARGET_MASK: u64 = (1 << 21) - 1;
+
+/// 開始の昇順に並んだ連なりの表で、`cp` を写した結果を返す。連なりに含まれない場合は `cp` のままである。
+///
+/// 連なりの範囲は互いに重ならないため、開始が `cp` 以下の最後の連なりだけを調べればよい。
+#[inline]
+fn map_by_runs(runs: &[u64], cp: u32) -> u32 {
+    let candidate = runs.partition_point(|&run| (run >> RUN_START_SHIFT) <= u64::from(cp));
+    let Some(run) = candidate.checked_sub(1).and_then(|index| runs.get(index)) else {
+        return cp;
+    };
+    let start = (run >> RUN_START_SHIFT) as u32;
+    let count = ((run >> RUN_COUNT_SHIFT) & 0xFF) as u32 + 1;
+    let step = ((run >> RUN_STEP_SHIFT) & 1) as u32 + 1;
+    let target = (run & RUN_TARGET_MASK) as u32;
+    let offset = cp - start;
+    if offset.is_multiple_of(step) && offset / step < count {
+        target + offset
+    } else {
+        cp
+    }
+}
+
+/// 単一コードポイントに対して、Unicode の単純な小文字化 (`Simple_Lowercase_Mapping`) を適用する。
+///
+/// `UnicodeData.txt` (Unicode 18.0.0) の 1 対 1 の写像である。大文字とタイトルケースの文字を小文字へ写す。
+/// 表に無い文字は、そのまま返す。
+///
+/// RFC 8265 は小文字化に `toLowerCase()` の使用を勧める。本関数との違いは次のとおりである。
+/// - 1 文字が複数の文字になる写像は行わない。`U+0130` は `i` と `U+0307` ではなく、`i` になる。
+/// - 語末のシグマを `ς` にするような、前後の文字で決まる写像は行わない。`Σ` は常に `σ` になる。
+///
+/// 写像は冪等であり、許可されたコードポイントを禁止されたコードポイントへ写さない。
+/// [`precis_fold_cp`] が写す文字は、本関数も同じ文字へ写す。
+/// 表は形式検証の対象外であり、信頼の境界である。
+#[inline]
+#[must_use]
+pub fn precis_lowercase_cp(cp: u32) -> u32 {
+    map_by_runs(&LOWERCASE_RUNS, cp)
+}
+
+/// 単一コードポイントに対して、幅の写像 (RFC 8265 Section 3.3.1 の規則 1) を適用する。
+///
+/// 全角と半角の文字 (`<wide>` または `<narrow>` の分解を持つ 226 文字) を、分解の写像の文字へ写す。
+/// 表は `UnicodeData.txt` (Unicode 18.0.0) から作る。表に無い文字は、そのまま返す。
+///
+/// 半角カナの濁点 (`U+FF9E`) と半濁点 (`U+FF9F`) は、結合文字 (`U+3099`、`U+309A`) に写る。
+/// 直前の文字との合成は、完全な NFC ([`crate::nfc`]) が行う。
+/// 表は形式検証の対象外であり、信頼の境界である。
+#[inline]
+#[must_use]
+pub fn precis_width_map_cp(cp: u32) -> u32 {
+    map_by_runs(&WIDTH_RUNS, cp)
 }
 
 /// コードポイント列全体に対して、[`precis_fold_cp`] の小文字化を適用する。
@@ -973,6 +1045,130 @@ mod tests {
         assert!(is_disallowed_cp(0x11_0000));
         assert!(!is_disallowed_cp(b'a' as u32));
         assert!(!is_disallowed_cp(0x3042)); // 'あ'。
+    }
+
+    /// 小文字化の表が、標準ライブラリの小文字化 (複数の文字になる場合は先頭の文字) と全コードポイントで一致する。
+    ///
+    /// 標準ライブラリの Unicode の版が表と異なる場合は、ここで差が出る。
+    #[test]
+    fn test_lowercase_table_matches_standard_library_mapping() {
+        assert_eq!(
+            PRECIS_TABLES_UNICODE_VERSION,
+            core::char::UNICODE_VERSION,
+            "表の Unicode の版と、標準ライブラリの版の一致に失敗。"
+        );
+        for cp in 0..=UNICODE_MAX_CODE_POINT {
+            let Some(ch) = char::from_u32(cp) else {
+                assert_eq!(precis_lowercase_cp(cp), cp);
+                continue;
+            };
+            // 複数の文字になる写像は `U+0130` だけで、1 対 1 の表は先頭の文字 (`i`) に写す。
+            let expected = ch.to_lowercase().next().map_or(cp, |first| first as u32);
+            assert_eq!(
+                precis_lowercase_cp(cp),
+                expected,
+                "U+{cp:04X} の小文字化の一致に失敗。"
+            );
+        }
+    }
+
+    #[test]
+    fn test_lowercase_table_is_idempotent_and_keeps_allowed_code_points() {
+        for cp in 0..=UNICODE_MAX_CODE_POINT {
+            let lowered = precis_lowercase_cp(cp);
+            assert_eq!(
+                precis_lowercase_cp(lowered),
+                lowered,
+                "U+{cp:04X} の小文字化の冪等性の確認に失敗。"
+            );
+            if !is_disallowed_cp(cp) {
+                assert!(
+                    !is_disallowed_cp(lowered),
+                    "U+{cp:04X} の小文字化で禁止されたコードポイントになった。"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_lowercase_table_extends_model_fold() {
+        for cp in 0..=UNICODE_MAX_CODE_POINT {
+            let modeled = precis_fold_cp(cp);
+            if modeled != cp {
+                assert_eq!(
+                    precis_lowercase_cp(cp),
+                    modeled,
+                    "U+{cp:04X} でモデルの小文字化との一致に失敗。"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_lowercase_table_boundaries() {
+        assert_eq!(precis_lowercase_cp(0), 0);
+        assert_eq!(precis_lowercase_cp(b'A' as u32), b'a' as u32);
+        assert_eq!(precis_lowercase_cp(0x0130), b'i' as u32); // 完全な写像は 2 文字になるが、単純な写像は 1 文字である。
+        assert_eq!(precis_lowercase_cp(0x212A), b'k' as u32); // KELVIN SIGN。
+        assert_eq!(precis_lowercase_cp(0x2126), 0x03C9); // OHM SIGN。
+        assert_eq!(precis_lowercase_cp(0x01C5), 0x01C6); // タイトルケースの 'ǅ'。
+        assert_eq!(precis_lowercase_cp(0x0100), 0x0101); // 1 つおきの連なり。
+        assert_eq!(precis_lowercase_cp(0x0101), 0x0101);
+        assert_eq!(precis_lowercase_cp(0x10400), 0x10428); // 補助面。
+        assert_eq!(
+            precis_lowercase_cp(UNICODE_MAX_CODE_POINT),
+            UNICODE_MAX_CODE_POINT
+        );
+        assert_eq!(precis_lowercase_cp(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn test_width_map_known_values() {
+        assert_eq!(precis_width_map_cp(0xFF21), b'A' as u32); // 全角 'Ａ'。
+        assert_eq!(precis_width_map_cp(0xFF41), b'a' as u32); // 全角 'ａ'。
+        assert_eq!(precis_width_map_cp(0xFF01), b'!' as u32);
+        assert_eq!(precis_width_map_cp(0xFF5E), b'~' as u32);
+        assert_eq!(precis_width_map_cp(0x3000), 0x0020); // 全角空白。
+        assert_eq!(precis_width_map_cp(0xFF5F), 0x2985); // 全角の左白括弧。
+        assert_eq!(precis_width_map_cp(0xFF61), 0x3002); // 半角の句点。
+        assert_eq!(precis_width_map_cp(0xFF76), 0x30AB); // 半角の 'ｶ'。
+        assert_eq!(precis_width_map_cp(0xFF9E), 0x3099); // 半角の濁点は結合文字になる。
+        assert_eq!(precis_width_map_cp(0xFF9F), 0x309A);
+        assert_eq!(precis_width_map_cp(0xFFA1), 0x3131); // 半角ハングル。
+        assert_eq!(precis_width_map_cp(0xFFE0), 0x00A2); // 全角のセント記号。
+        assert_eq!(precis_width_map_cp(0xFFE8), 0x2502); // 半角の縦線。
+        assert_eq!(precis_width_map_cp(0xFFEE), 0x25CB); // 半角の白丸。
+        // 範囲の外と、写像の空き。
+        assert_eq!(precis_width_map_cp(0xFF00), 0xFF00);
+        assert_eq!(precis_width_map_cp(0xFFBF), 0xFFBF);
+        assert_eq!(precis_width_map_cp(0xFFE7), 0xFFE7);
+        assert_eq!(precis_width_map_cp(b'A' as u32), b'A' as u32);
+        assert_eq!(
+            precis_width_map_cp(UNICODE_MAX_CODE_POINT),
+            UNICODE_MAX_CODE_POINT
+        );
+        assert_eq!(precis_width_map_cp(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn test_width_map_changes_only_width_code_points_and_is_idempotent() {
+        let mut changed = 0;
+        for cp in 0..=UNICODE_MAX_CODE_POINT {
+            let mapped = precis_width_map_cp(cp);
+            assert_eq!(
+                precis_width_map_cp(mapped),
+                mapped,
+                "U+{cp:04X} の幅の写像の冪等性の確認に失敗。"
+            );
+            if mapped != cp {
+                changed += 1;
+                assert!(
+                    cp == 0x3000 || in_range(0xFF00, 0xFFEF, cp),
+                    "U+{cp:04X} が全角と半角の範囲の外で写った。"
+                );
+            }
+        }
+        assert_eq!(changed, 226, "幅の写像の対象の件数の一致に失敗。");
     }
 
     #[test]
