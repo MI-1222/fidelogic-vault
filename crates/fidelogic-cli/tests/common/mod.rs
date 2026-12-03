@@ -516,6 +516,104 @@ impl Session {
         Ok(())
     }
 
+    /// プロセスグループに `SIGSTOP` を送り、全プロセスが停止するまで待つ。
+    ///
+    /// シグナルの送信が返った時点では、孫に当たる実行ファイルが停止しているとは限らない。
+    /// 停止の後に届ける入力を、実行ファイルが読まないことを保証するために、停止を観測する。
+    /// 停止済みのグループに呼んでも、すぐに返る。
+    pub fn stop(&mut self) -> TestResult {
+        self.send_signal(libc::SIGSTOP)?;
+        let group = i32::try_from(self.shell.id())?;
+        let deadline = Instant::now() + TIMEOUT;
+        while running_processes_in_group(group)? > 0 {
+            self.pty.drain_screen()?;
+            if Instant::now() > deadline {
+                return Err("プロセスグループが時間内に停止しませんでした。".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    /// 端末の入力待ち行列に、読み込まれていない入力が `count` バイト以上になるまで待つ。
+    ///
+    /// 実行ファイルが入力を読む状態では、読まれた分が減るため使えない。[`Session::stop`] の後に使う。
+    pub fn wait_for_unread_input(&mut self, count: usize) -> TestResult {
+        self.wait_for_unread_count(|unread| unread >= count, "届きません")
+    }
+
+    /// 端末の入力待ち行列が空になるまで、つまり実行ファイルが入力を読み切るまで待つ。
+    pub fn wait_until_input_is_read(&mut self) -> TestResult {
+        self.wait_for_unread_count(|unread| unread == 0, "読み込まれません")
+    }
+
+    /// 読み込まれていない入力のバイト数が `condition` を満たすまで待つ。
+    fn wait_for_unread_count(
+        &mut self,
+        condition: impl Fn(usize) -> bool,
+        failure: &str,
+    ) -> TestResult {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            self.pty.drain_screen()?;
+            let mut unread: libc::c_int = 0;
+            // SAFETY: `FIONREAD` は、`c_int` 1 つへ書き込むだけである。
+            let status = unsafe {
+                libc::ioctl(self.pty.slave.as_raw_fd(), libc::FIONREAD as _, &mut unread)
+            };
+            if status != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if condition(usize::try_from(unread)?) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("入力が端末に{failure}でした: {}", self.pty.text()).into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// 実行ファイルが書いた出力が、すべて画面に取り込まれたことを保証する。
+    ///
+    /// 端末の出力は書き込みの順に届く。そこで、利用者の側から目印を書き込み、
+    /// 画面に目印が現れた時点で、それより前に書かれた出力はすべて取り込み済みである。
+    /// 目印より後の出力は保証しないため、実行ファイルが停止している間に使う。
+    /// 目印は画面の内容から取り除く。
+    pub fn fence_screen(&mut self) -> TestResult {
+        const FENCE: &[u8] = b"\x1b[fence]";
+        let mut remaining = FENCE;
+        while !remaining.is_empty() {
+            // SAFETY: `remaining` は指定した長さの読み取り可能な領域である。
+            let written = unsafe {
+                libc::write(
+                    self.pty.slave.as_raw_fd(),
+                    remaining.as_ptr().cast(),
+                    remaining.len(),
+                )
+            };
+            let count = usize::try_from(written).map_err(|_| std::io::Error::last_os_error())?;
+            remaining = remaining.get(count..).ok_or("書き込み長が不正です。")?;
+        }
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            self.pty.drain_screen()?;
+            if let Some(start) = self
+                .pty
+                .screen
+                .windows(FENCE.len())
+                .position(|window| window == FENCE)
+            {
+                self.pty.screen.drain(start..start + FENCE.len());
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err("画面の出力の確定が時間内に終わりませんでした。".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// 実行ファイルの終了を待ち、端末属性の復元を確かめてから、シェルを終了させる。
     pub fn finish(self) -> Result<Outcome, Box<dyn Error>> {
         Ok(self.finish_with_following_input()?.0)
@@ -597,6 +695,83 @@ impl Drop for Session {
         }
         let _ = self.shell.try_wait();
     }
+}
+
+/// プロセスグループ `group` のうち、停止も終了もしていないプロセスの数。
+///
+/// 停止は、`SIGSTOP` による停止と、トレースによる停止を含む。
+#[cfg(target_os = "linux")]
+fn running_processes_in_group(group: i32) -> Result<usize, Box<dyn Error>> {
+    let mut running = 0;
+    for entry in fs::read_dir("/proc")? {
+        let path = entry?.path();
+        let is_process = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_digit()));
+        if !is_process {
+            continue;
+        }
+        // 読み込みの間に終了したプロセスは、数えない。
+        let Ok(stat) = fs::read_to_string(path.join("stat")) else {
+            continue;
+        };
+        // 形式は `pid (comm) state ppid pgrp ...`。comm は括弧や空白を含みうるため、最後の `)` から後ろを読む。
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = fields.split_whitespace();
+        let (Some(state), Some(_), Some(process_group)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if process_group.parse::<i32>().ok() == Some(group)
+            && !matches!(state, "T" | "t" | "Z" | "X")
+        {
+            running += 1;
+        }
+    }
+    Ok(running)
+}
+
+/// プロセスグループ `group` のうち、停止も終了もしていないプロセスの数。
+#[cfg(target_os = "macos")]
+fn running_processes_in_group(group: i32) -> Result<usize, Box<dyn Error>> {
+    // 一覧の取得と各プロセスの調査の間に生まれるプロセスを見落とさないよう、余裕を持った大きさにする。
+    let mut pids = [0 as libc::pid_t; 256];
+    let size = libc::c_int::try_from(std::mem::size_of_val(&pids))?;
+    // SAFETY: `pids` は `size` バイトの書き込み可能な領域である。
+    let listed = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size) };
+    if listed < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut running = 0;
+    // 戻り値は、macOS の版によって単位が異なる (実測ではプロセスの数)。
+    // 領域を 0 で初期化しているため、戻り値によらず、0 でない値までを一覧として読む。
+    for &pid in pids.iter().take_while(|&&pid| pid != 0) {
+        // SAFETY: 全体が 0 の `proc_bsdinfo` は有効な値である。
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let info_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())?;
+        // SAFETY: `info` は `info_size` バイトの書き込み可能な領域である。
+        let filled = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&raw mut info).cast(),
+                info_size,
+            )
+        };
+        // 調べる間に終了したプロセスは、数えない。
+        if filled != info_size {
+            continue;
+        }
+        if info.pbi_status != libc::SSTOP && info.pbi_status != libc::SZOMB {
+            running += 1;
+        }
+    }
+    Ok(running)
 }
 
 /// 画面の、リカバリーキットの見出しより後にある最初のコードを返す。

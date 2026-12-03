@@ -11,7 +11,6 @@ mod common;
 
 use std::fs;
 use std::os::fd::AsRawFd;
-use std::time::Duration;
 
 use common::entry_vault::{EntryVault, credential};
 use common::fixture::{NEW_PASSWORD, OLD_CODE, write_fixture};
@@ -95,10 +94,21 @@ fn assert_input_is_hidden(session: &mut Session, context: &str) -> TestResult {
         "{context}: 入力中のシグナル生成の有効化に失敗。"
     );
 
+    // 端末が入力を受け取った時点のエコーを、実行ファイルを止めて確かめる。
+    // 中断のキーは端末の出力を捨てることがあるため、確認は中断の前に済ませる。
+    session.stop()?;
     session.type_input(TYPED.as_bytes())?;
-    // 中断のキーは端末の出力を捨てることがあるため、エコーが届く時間を置いて、中断の前に調べる。
-    std::thread::sleep(Duration::from_millis(100));
-    session.pty.drain_screen()?;
+    session.wait_for_unread_input(TYPED.len())?;
+    session.fence_screen()?;
+    assert!(
+        !session.pty.text().contains(TYPED),
+        "{context}: 端末が入力を表示しないことの確認に失敗。"
+    );
+    // 実行ファイルが入力を読んでから、実行ファイル自身が表示しないことを確かめる。
+    session.send_signal(libc::SIGCONT)?;
+    session.wait_until_input_is_read()?;
+    session.stop()?;
+    session.fence_screen()?;
     assert!(
         !session.pty.text().contains(TYPED),
         "{context}: 入力が表示されないことの確認に失敗。"
@@ -111,18 +121,19 @@ fn assert_input_is_hidden(session: &mut Session, context: &str) -> TestResult {
 /// 実行ファイルを停止している間に入力とシグナルを届けてから再開する。
 /// 停止せずに届けると、読み残しの入力が端末属性の復元より後に届き、後続のシェルに渡ることがある。
 fn interrupt_with_unread_input(session: &mut Session, interrupt: Interrupt) -> TestResult {
-    session.send_signal(libc::SIGSTOP)?;
-    std::thread::sleep(Duration::from_millis(50));
+    session.stop()?;
     match interrupt {
         // 端末はシグナルを生成する前の入力を捨てるため、読み残しはキーの後ろに置く。
-        Interrupt::Key => session.type_input(format!("\x03{UNREAD}").as_bytes())?,
+        Interrupt::Key => {
+            session.type_input(format!("\x03{UNREAD}").as_bytes())?;
+            session.wait_for_unread_input(UNREAD.len())?;
+        }
         Interrupt::Signal => {
             session.type_input(UNREAD.as_bytes())?;
+            session.wait_for_unread_input(UNREAD.len())?;
             session.send_signal(libc::SIGINT)?;
         }
     }
-    // 入力が端末に届くのを待ってから再開する。
-    std::thread::sleep(Duration::from_millis(50));
     session.send_signal(libc::SIGCONT)
 }
 
