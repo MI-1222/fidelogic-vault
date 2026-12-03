@@ -200,14 +200,9 @@ fn read_stream(
     buffer: &mut [u8],
     watcher: &InterruptWatcher,
 ) -> Result<usize, SecretInputError> {
-    let mut filled = 0usize;
-    while let Some(rest) = buffer.get_mut(filled..).filter(|rest| !rest.is_empty()) {
-        match stream.read(rest, watcher)? {
-            ReadOutcome::Data(count) => filled = filled.saturating_add(count),
-            ReadOutcome::EndOfInput => break,
-            ReadOutcome::Interrupted => return Err(SecretInputError::Interrupted),
-        }
-    }
+    let filled = stream
+        .read_to_fill(buffer, watcher)?
+        .ok_or(SecretInputError::Interrupted)?;
     password_len(buffer.get(..filled).unwrap_or(buffer))
 }
 

@@ -20,7 +20,7 @@ use fidelogic_cli::secret_input::{
     MAX_PASSWORD_LEN, PasswordSource, SecretInput, SecretInputError, read_password,
 };
 use fidelogic_cli::sys::signal::{InterruptWatcher, SignalError};
-use fidelogic_cli::sys::tty::{TtyError, TtyStep};
+use fidelogic_cli::sys::tty::{InputStream, TtyError, TtyStep};
 use fidelogic_core::LockedBuffer;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -198,6 +198,78 @@ fn test_secret_input_debug_hides_content() -> TestResult {
     let path = directory.file("password", b"s3cret", 0o600)?;
     let secret = read_file(&path)??;
     assert_eq!(format!("{secret:?}"), "SecretInput(..)");
+    Ok(())
+}
+
+/// 中断の捕捉を開始して、`stream` を `capacity` バイトの領域へ読み込み、読み込んだ内容を返す。
+fn fill(mut stream: InputStream, capacity: usize) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+    let _serial = WATCHER_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let watcher = InterruptWatcher::install()?;
+    let mut buffer = vec![0u8; capacity];
+    let filled = stream.read_to_fill(&mut buffer, &watcher)?;
+    Ok(filled.map(|len| buffer.iter().copied().take(len).collect()))
+}
+
+#[test]
+fn test_read_to_fill_stops_at_end_of_input_or_full_buffer() -> TestResult {
+    let directory = TempDir::new()?;
+    let path = directory.file("notes", b"abcdef", 0o644)?;
+    let cases: [(&str, usize, &[u8]); 4] = [
+        ("領域が内容より大きい", 16, b"abcdef"),
+        ("領域が内容と同じ", 6, b"abcdef"),
+        ("領域が内容より小さい", 4, b"abcd"),
+        ("領域が 1 バイト", 1, b"a"),
+    ];
+    for (name, capacity, expected) in cases {
+        assert_eq!(
+            fill(InputStream::notes_file(&path)?, capacity)?,
+            Some(expected.to_vec()),
+            "{name} の読み込みに失敗。"
+        );
+    }
+    let empty = directory.file("empty", b"", 0o644)?;
+    assert_eq!(
+        fill(InputStream::notes_file(&empty)?, 8)?,
+        Some(Vec::new()),
+        "空のファイルの読み込みに失敗。"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_read_to_fill_continues_across_partial_reads() -> TestResult {
+    // `InputStream::inherited` は `FD_CLOEXEC` の記述子を拒否する。標準ライブラリのパイプは設定するため、直接作る。
+    let mut descriptors = [0 as RawFd; 2];
+    // SAFETY: `descriptors` は要素 2 個の書き込み可能な配列である。
+    if unsafe { libc::pipe(descriptors.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let [read_end, write_end] = descriptors;
+    // SAFETY: `pipe` が返した、他に所有者のいない記述子である。
+    let (reader, mut writer) = unsafe {
+        (
+            OwnedFd::from_raw_fd(read_end),
+            File::from(OwnedFd::from_raw_fd(write_end)),
+        )
+    };
+    let stream = InputStream::inherited(reader.as_raw_fd())?;
+    let sender = std::thread::spawn(move || -> std::io::Result<()> {
+        for chunk in [&b"ab"[..], b"cd", b"ef"] {
+            writer.write_all(chunk)?;
+            writer.flush()?;
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        Ok(())
+    });
+    // 3 回に分けて届く内容を、1 回の呼び出しで読み切る。
+    assert_eq!(
+        fill(stream, 5)?,
+        Some(b"abcde".to_vec()),
+        "分割された書き込みの読み込みに失敗。"
+    );
+    sender
+        .join()
+        .map_err(|_| "書き込みのスレッドが異常終了しました。")??;
     Ok(())
 }
 

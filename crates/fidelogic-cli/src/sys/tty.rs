@@ -392,6 +392,39 @@ impl InputStream {
             result
         }
     }
+
+    /// `buffer` が埋まるか、入力が終わるまで、繰り返し読み込む。
+    ///
+    /// 秘密の入力の上限検査で使う。上限より 1 バイト大きい `buffer` を渡し、埋まるまで読めた場合に超過とみなす。
+    /// 読み込み先を呼び出し側が確保するため、このメソッドは読み込んだ内容の複写を作らない。
+    ///
+    /// # Args
+    ///
+    /// - `buffer`: 読み込み先。先頭から詰める。
+    ///
+    /// # Returns
+    ///
+    /// - 読み込んだバイト数。入力が終わった場合は、`buffer` の長さ未満になる。
+    /// - 中断のシグナルを受けた場合は `None`。読み込み済みの内容は `buffer` に残るため、呼び出し側が消去する。
+    ///
+    /// # Errors
+    ///
+    /// [`InputStream::read`] の失敗。
+    pub fn read_to_fill(
+        &mut self,
+        buffer: &mut [u8],
+        watcher: &InterruptWatcher,
+    ) -> Result<Option<usize>, TtyError> {
+        let mut filled = 0usize;
+        while let Some(rest) = buffer.get_mut(filled..).filter(|rest| !rest.is_empty()) {
+            match self.read(rest, watcher)? {
+                ReadOutcome::Data(count) => filled = filled.saturating_add(count),
+                ReadOutcome::EndOfInput => break,
+                ReadOutcome::Interrupted => return Ok(None),
+            }
+        }
+        Ok(Some(filled))
+    }
 }
 
 /// 入力元のファイルを、待たずに開いて属性を取得する。
