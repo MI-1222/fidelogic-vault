@@ -63,6 +63,8 @@ pub enum PrecisError {
     EmptyInput,
     /// 対象プロファイルで禁止されたコードポイントが含まれている。
     DisallowedCodePoint(u32),
+    /// 規則を繰り返し適用しても、結果が安定しない (RFC 8264 Section 7)。
+    UnstableNormalization,
 }
 
 /// Fidelogic Vaultにおける統括ドメインエラーを表す列挙型。
@@ -205,6 +207,9 @@ impl core::fmt::Display for PrecisError {
             Self::EmptyInput => write!(f, "入力文字列が空です。"),
             Self::DisallowedCodePoint(cp) => {
                 write!(f, "禁止されたコードポイント(U+{cp:04X})が含まれています。")
+            }
+            Self::UnstableNormalization => {
+                write!(f, "正準化を繰り返しても結果が安定しません。")
             }
         }
     }

@@ -1,20 +1,28 @@
 //! # PRECIS プロファイル正準化エンジン (RFC 7564 / RFC 8265)。
 //!
 //! 形式仕様 `proofs/Theories/PrecisProfile.v` に対応し、
-//! 禁止コードポイント判定、純粋関数型の小文字化 (一部の範囲だけを写像する簡易版)、正準合成 (NFC)、
+//! 禁止コードポイント判定、小文字化、幅の写像、正準合成 (NFC)、
 //! `UsernameCaseMapped` および `OpaqueString` プロファイル正準化を提供する。
 //!
 //! ## Normalization
 //!
 //! 正規化の範囲は、プロファイルによって異なる。
 //!
-//! - `UsernameCaseMapped`: `PrecisProfile.v` のモデルと同じ有界な合成 ([`PrecisNfcIter`]) を使う。
-//!   合成する組は [`compose_pair`] に定義した組に限られる。
+//! - `UsernameCaseMapped`: 幅の写像 ([`precis_width_map_cp`])、小文字化 ([`precis_lowercase_cp`])、
+//!   完全な NFC ([`crate::nfc`]) の順に適用する (RFC 8265 Section 3.3.1 の規則 1、3、4)。
+//!   結果が安定するまで適用を繰り返し、最初の適用の後に 3 回の再適用でも安定しない場合は拒否する (RFC 8264 Section 7)。
+//!   Bidi 規則 (規則 5) は適用せず、禁止するコードポイントも `IdentifierClass` の一部に限る。
 //! - `OpaqueString`: [`crate::nfc`] の完全な NFC (Unicode 18.0.0) を使う。
 //!   合成済みの文字で入力した場合と、分解された文字で入力した場合は、同じ結果になる。
 //!
-//! `OpaqueString` の結果がモデル (`precis_opaque_string`) と一致するのは、入力がモデルの合成の範囲に収まる場合である。
+//! 小文字化と幅の写像の表は、`UnicodeData.txt` (Unicode 18.0.0) から生成した。
+//! 小文字化は 1 対 1 の写像で、前後の文字で決まる写像 (語末のシグマなど) は行わない。
+//!
+//! `precis_username_case_mapped` と `precis_opaque_string` の結果が `PrecisProfile.v` のモデルと一致するのは、
+//! 入力がモデルの小文字化と合成の範囲に収まる場合である。
 //! その範囲を超える入力では、モデルの定理は Rust の実装を裏付けない。
+//! [`precis_fold_cp`]、[`compose_pair`]、[`PrecisNfcIter`]、[`precis_nfc_normalize`] は、モデルに一致する限られた範囲の実装で、
+//! `UsernameCaseMapped` の正準化には使わない。
 
 mod tables;
 
@@ -451,7 +459,8 @@ pub const fn compose_pair(c1: u32, c2: u32) -> Option<u32> {
 
 /// `PrecisProfile.v` のモデルと同じ有界な正準合成を適用するイテレータアダプタ。
 ///
-/// `UsernameCaseMapped` の正規化に使う。完全な NFC ではない ([`crate::nfc`] を参照)。
+/// 完全な NFC ではなく、`UsernameCaseMapped` の正準化にも使わない ([`crate::nfc`] を参照)。
+/// モデルとの対応を確かめるために残している。
 ///
 /// コードポイント列のイテレータをラップし、最大 3 要素のスライド窓 (`queue: [u32; 3]`) を用いて
 /// [`compose_pair`] に基づくハングル `L + V + T` および Latin 基底 + ダイアクリティカルマークの合成を行う。
@@ -591,6 +600,68 @@ fn utf8_len(cps: &[u32]) -> usize {
         .sum()
 }
 
+/// 規則の再適用の最大回数。最初の適用の後に、追加でこの回数まで適用する (RFC 8264 Section 7)。
+#[cfg(feature = "alloc")]
+const MAX_REAPPLICATIONS: usize = 3;
+
+/// 規則の適用結果 `first` が安定するまで、`pass` で再適用する。
+///
+/// 規則の適用は、冪等とは限らない (RFC 8264 Section 7)。このため、適用した結果にもう一度適用し、
+/// 結果が変わらなければ、その結果を返す。変わる場合は、最大 [`MAX_REAPPLICATIONS`] 回まで繰り返す。
+/// それでも安定しない場合は、[`PrecisError::UnstableNormalization`] を返す。
+/// 途中の結果は、作業領域の破棄で消去される。
+///
+/// # Errors
+///
+/// 最大回数の再適用の後も結果が変わり続ける場合は [`PrecisError::UnstableNormalization`] を返す。
+#[cfg(feature = "alloc")]
+fn enforce_until_stable<F>(
+    first: nfc::NfcBuffer,
+    mut pass: F,
+) -> Result<nfc::NfcBuffer, PrecisError>
+where
+    F: FnMut(&[u32]) -> nfc::NfcBuffer,
+{
+    let mut current = first;
+    for _ in 0..MAX_REAPPLICATIONS {
+        let next = pass(current.as_slice());
+        if next.as_slice() == current.as_slice() {
+            return Ok(next);
+        }
+        current = next;
+    }
+    Err(PrecisError::UnstableNormalization)
+}
+
+/// `UsernameCaseMapped` の規則 (幅の写像、小文字化、完全な NFC) を、コードポイント列に 1 回適用する。
+///
+/// `capacity` は作業領域の最初の容量である。足りない場合は、旧領域を消去しながら広げる。
+#[cfg(feature = "alloc")]
+fn username_pass<I>(cps: I, capacity: usize) -> nfc::NfcBuffer
+where
+    I: Iterator<Item = u32>,
+{
+    nfc::normalize_to_buffer(
+        cps.map(|cp| precis_lowercase_cp(precis_width_map_cp(cp))),
+        capacity,
+    )
+}
+
+/// `UsernameCaseMapped` の規則を、結果が安定するまで適用する。
+///
+/// # Errors
+///
+/// 結果が安定しない場合は [`PrecisError::UnstableNormalization`] を返す。
+#[cfg(feature = "alloc")]
+fn normalize_username<I>(cps: I, capacity: usize) -> Result<nfc::NfcBuffer, PrecisError>
+where
+    I: Iterator<Item = u32>,
+{
+    enforce_until_stable(username_pass(cps, capacity), |previous| {
+        username_pass(previous.iter().copied(), previous.len())
+    })
+}
+
 /// 正規化済みのコードポイント列の禁止文字を検査しながら、[`Zeroizing<String>`] に書き込む。
 ///
 /// `capacity` は出力の UTF-8 のバイト数以上でなければならない。足りないと、再割り当てで旧領域が残る。
@@ -670,8 +741,8 @@ where
 
 /// UTF-8 文字列に対して PRECIS プロファイル正準化を適用し、[`Zeroizing<String>`] を生成する。
 ///
-/// `UsernameCaseMapped` は中間のコードポイント列を確保しない。
-/// `OpaqueString` は完全な NFC のために、消去される作業領域を 1 つ確保する。
+/// 完全な NFC のために、消去される作業領域を確保する。
+/// `UsernameCaseMapped` は、結果が安定するまで規則を繰り返すため、作業領域を複数回確保する。
 #[cfg(feature = "alloc")]
 fn enforce_str_to_string(
     profile: PrecisProfile,
@@ -681,85 +752,84 @@ fn enforce_str_to_string(
         return Err(PrecisError::EmptyInput);
     }
 
-    let mapped = input.chars().map(|ch| profile.map_cp(ch as u32));
-    match profile {
-        // 有界な合成は文字列を伸ばさないため、入力のバイト数の容量で足りる。
-        PrecisProfile::UsernameCaseMapped => {
-            collect_string(profile, PrecisNfcIter::new(mapped), input.len())
-        }
-        PrecisProfile::OpaqueString => {
-            let normalized = nfc::normalize_to_buffer(mapped, nfc_work_capacity(input.len()));
-            let cps = normalized.as_slice();
-            collect_string(profile, cps.iter().copied(), utf8_len(cps))
-        }
-    }
+    let normalized = match profile {
+        PrecisProfile::UsernameCaseMapped => normalize_username(
+            input.chars().map(|ch| ch as u32),
+            nfc_work_capacity(input.len()),
+        )?,
+        PrecisProfile::OpaqueString => nfc::normalize_to_buffer(
+            input.chars().map(|ch| profile.map_cp(ch as u32)),
+            nfc_work_capacity(input.len()),
+        ),
+    };
+    let cps = normalized.as_slice();
+    collect_string(profile, cps.iter().copied(), utf8_len(cps))
 }
 
 /// UTF-8 文字列に対して PRECIS プロファイル正準化を適用し、[`SecretVec`] を生成する。
 ///
-/// `UsernameCaseMapped` は中間のコードポイント列を確保しない。
-/// `OpaqueString` は完全な NFC のために、消去される作業領域を 1 つ確保する。
+/// 完全な NFC のために、消去される作業領域を確保する。
+/// `UsernameCaseMapped` は、結果が安定するまで規則を繰り返すため、作業領域を複数回確保する。
 #[cfg(feature = "alloc")]
 fn enforce_str_to_secret(profile: PrecisProfile, input: &str) -> Result<SecretVec, PrecisError> {
     if input.is_empty() {
         return Err(PrecisError::EmptyInput);
     }
 
-    let mapped = input.chars().map(|ch| profile.map_cp(ch as u32));
-    match profile {
-        PrecisProfile::UsernameCaseMapped => {
-            collect_secret(profile, PrecisNfcIter::new(mapped), input.len())
-        }
-        PrecisProfile::OpaqueString => {
-            let normalized = nfc::normalize_to_buffer(mapped, nfc_work_capacity(input.len()));
-            let cps = normalized.as_slice();
-            collect_secret(profile, cps.iter().copied(), utf8_len(cps))
-        }
-    }
+    let normalized = match profile {
+        PrecisProfile::UsernameCaseMapped => normalize_username(
+            input.chars().map(|ch| ch as u32),
+            nfc_work_capacity(input.len()),
+        )?,
+        PrecisProfile::OpaqueString => nfc::normalize_to_buffer(
+            input.chars().map(|ch| profile.map_cp(ch as u32)),
+            nfc_work_capacity(input.len()),
+        ),
+    };
+    let cps = normalized.as_slice();
+    collect_secret(profile, cps.iter().copied(), utf8_len(cps))
 }
 
 /// コードポイント列に対して PRECIS プロファイル正準化を適用し、[`Vec<u32>`] を生成する。
 /// 生成する [`Vec<u32>`] は、破棄時に消去されない。
 ///
-/// `UsernameCaseMapped` は中間のコードポイント列を確保しない。
-/// `OpaqueString` は完全な NFC のために、消去される作業領域を 1 つ確保する。
+/// 完全な NFC のために、消去される作業領域を確保する。
+/// `UsernameCaseMapped` は、結果が安定するまで規則を繰り返すため、作業領域を複数回確保する。
 #[cfg(feature = "alloc")]
 fn enforce_cps_to_vec(profile: PrecisProfile, cps: &[u32]) -> Result<Vec<u32>, PrecisError> {
     if cps.is_empty() {
         return Err(PrecisError::EmptyInput);
     }
 
-    let mapped = cps.iter().copied().map(|cp| profile.map_cp(cp));
-    match profile {
-        PrecisProfile::UsernameCaseMapped => {
-            collect_cps(profile, PrecisNfcIter::new(mapped), cps.len())
-        }
+    let normalized = match profile {
+        PrecisProfile::UsernameCaseMapped => normalize_username(cps.iter().copied(), cps.len())?,
         PrecisProfile::OpaqueString => {
-            let normalized = nfc::normalize_to_buffer(mapped, cps.len());
-            let normalized_cps = normalized.as_slice();
-            collect_cps(
-                profile,
-                normalized_cps.iter().copied(),
-                normalized_cps.len(),
-            )
+            nfc::normalize_to_buffer(cps.iter().copied().map(|cp| profile.map_cp(cp)), cps.len())
         }
-    }
+    };
+    let normalized_cps = normalized.as_slice();
+    collect_cps(
+        profile,
+        normalized_cps.iter().copied(),
+        normalized_cps.len(),
+    )
 }
 
-/// コードポイント列に対して `UsernameCaseMapped` プロファイル正準化 (RFC 8265 Section 3.3 形式モデル) を適用する。
+/// コードポイント列に対して `UsernameCaseMapped` プロファイル正準化 (RFC 8265 Section 3.3 の一部) を適用する。
 ///
-/// `proofs/Theories/PrecisProfile.v` の仕様に一致する範囲
-/// (限定した範囲の小文字化、NFC 部分合成、および禁止文字検査; 幅マッピングおよび Bidi 規則は対象外) を実装する。
+/// 入力がモデルの小文字化と合成の範囲に収まる場合、結果は `proofs/Theories/PrecisProfile.v` のモデルと一致する。
+/// Bidi 規則と `IdentifierClass` の完全な禁止は、実装していない。
 ///
 /// 処理手順を以下に示す。
 /// 1. 空入力を拒絶 ([`PrecisError::EmptyInput`])。
-/// 2. 小文字化 (`precis_fold_cp`) を適用。
-/// 3. 有界な正準合成 (`PrecisNfcIter`。完全な NFC ではない) を適用。
+/// 2. 幅の写像 ([`precis_width_map_cp`])、小文字化 ([`precis_lowercase_cp`])、完全な NFC の順に適用。
+/// 3. 結果が変わらなくなるまで 2 を繰り返す。最初の適用の後に 3 回の再適用でも変わる場合は、
+///    [`PrecisError::UnstableNormalization`] を返却。
 /// 4. 禁止コードポイント検査 (`is_disallowed_cp`) を実施し、違反時は [`PrecisError::DisallowedCodePoint`] を返却。
 ///
 /// # Errors
 ///
-/// 入力が空であるか、正規化後に禁止コードポイントが含まれる場合は [`PrecisError`] を返す。
+/// 入力が空であるか、結果が安定しないか、正規化後に禁止コードポイントが含まれる場合は [`PrecisError`] を返す。
 #[cfg(feature = "alloc")]
 pub fn enforce_username_case_mapped_cps(cps: &[u32]) -> Result<Vec<u32>, PrecisError> {
     enforce_cps_to_vec(PrecisProfile::UsernameCaseMapped, cps)
@@ -772,26 +842,28 @@ pub fn precis_username_case_mapped(cps: &[u32]) -> Option<Vec<u32>> {
     enforce_username_case_mapped_cps(cps).ok()
 }
 
-/// UTF-8 文字列に対して `UsernameCaseMapped` プロファイル正準化 (RFC 8265 Section 3.3 の一部。幅の写像と Bidi 規則は対象外) を適用する。
+/// UTF-8 文字列に対して `UsernameCaseMapped` プロファイル正準化 (RFC 8265 Section 3.3 の一部。Bidi 規則は対象外) を適用する。
 ///
-/// 中間コードポイント列のヒープアロケーションを行わず、イテレータパイプラインから直接 [`Zeroizing<String>`] を生成する。
+/// 処理手順は [`enforce_username_case_mapped_cps`] と同じである。
+/// 中間の作業領域は、破棄で消去される。
 ///
 /// # Errors
 ///
-/// 入力が空文字列であるか、正規化後に禁止コードポイントが含まれる場合は [`PrecisError`] を返す。
+/// 入力が空文字列であるか、結果が安定しないか、正規化後に禁止コードポイントが含まれる場合は [`PrecisError`] を返す。
 #[cfg(feature = "alloc")]
 pub fn username_case_mapped(input: &str) -> Result<Zeroizing<String>, PrecisError> {
     enforce_str_to_string(PrecisProfile::UsernameCaseMapped, input)
 }
 
-/// UTF-8 文字列に対して `UsernameCaseMapped` プロファイル正準化 (RFC 8265 Section 3.3 の一部。幅の写像と Bidi 規則は対象外) を適用し、
+/// UTF-8 文字列に対して `UsernameCaseMapped` プロファイル正準化 (RFC 8265 Section 3.3 の一部。Bidi 規則は対象外) を適用し、
 /// 消去されるセキュアバッファ [`SecretVec`] として正準化済み UTF-8 バイト列を返却する。呼び出し元の入力は消去しない。
 ///
-/// 中間コードポイント列のアロケーションを行わず、直接セキュアバッファへ書き込む。
+/// 処理手順は [`enforce_username_case_mapped_cps`] と同じである。
+/// 中間の作業領域は、破棄で消去される。
 ///
 /// # Errors
 ///
-/// 入力が空文字列であるか、正規化後に禁止コードポイントが含まれる場合は [`PrecisError`] を返す。
+/// 入力が空文字列であるか、結果が安定しないか、正規化後に禁止コードポイントが含まれる場合は [`PrecisError`] を返す。
 #[cfg(feature = "alloc")]
 pub fn username_case_mapped_secret(input: &str) -> Result<SecretVec, PrecisError> {
     enforce_str_to_secret(PrecisProfile::UsernameCaseMapped, input)
@@ -854,27 +926,27 @@ pub fn opaque_string_secret(input: &str) -> Result<SecretVec, PrecisError> {
 /// PRECIS プロファイル正準化の種別を表す列挙型。
 ///
 /// RFC 8265 の `UsernameCaseMapped` (Section 3.3) および `OpaqueString` (Section 4.2) について、
-/// 本クレートが実装する範囲の正準化戦略を表現する。実装は一部で、幅の写像と Bidi 規則を含まない。
+/// 本クレートが実装する範囲の正準化戦略を表現する。実装は一部で、Bidi 規則と `IdentifierClass` の完全な禁止を含まない。
 /// 列挙型のメソッドを経由してゼロコスト静的ディスパッチによる一貫した正準化インターフェースを提供する。
 ///
 /// ```mermaid
 /// flowchart LR
 ///   Input["入力 （文字列またはコードポイント列）"] --> Profile{"プロファイル選択"}
 ///   Input -->|空| Empty["PrecisError::EmptyInput"]
-///   Profile -->|UsernameCaseMapped| Map1["小文字化 （一部の範囲）"]
+///   Profile -->|UsernameCaseMapped| Map1["幅の写像と小文字化"]
 ///   Profile -->|OpaqueString| Map2["Zs空白マッピング （U+0020統一）"]
-///   Map1 --> Bounded["PrecisNfcIter （有界な正準合成）"]
-///   Map2 --> Full["nfc （完全なNFC）"]
-///   Bounded --> Check{"禁止文字検査"}
-///   Full --> Check
+///   Map1 --> Full["nfc （完全なNFC。ユーザー名は安定するまで繰り返す）"]
+///   Map2 --> Full
+///   Full --> Check{"禁止文字検査"}
 ///   Check -->|合格 （文字列入力）| Out["Zeroizing （保護文字列） / SecretVec"]
 ///   Check -->|合格 （コードポイント列入力）| Cps["Vec （u32。消去されない）"]
 ///   Check -->|違反| Err["PrecisError::DisallowedCodePoint"]
+///   Full -->|繰り返しても安定しない （ユーザー名）| Unstable["PrecisError::UnstableNormalization"]
 /// ```
 #[cfg_attr(doc, aquamarine::aquamarine)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PrecisProfile {
-    /// ユーザー名用プロファイル (`IdentifierClass` + 小文字化 + 有界な正準合成)。
+    /// ユーザー名用プロファイル (`IdentifierClass` の一部 + 幅の写像 + 小文字化 + 完全な NFC)。
     UsernameCaseMapped,
     /// パスワード・暗号シークレット用プロファイル (`FreeformClass` + 大小文字維持 + 完全な NFC)。
     OpaqueString,
@@ -901,12 +973,14 @@ impl PrecisProfile {
         }
     }
 
-    /// 対象プロファイルの前処理(小文字化または空白マッピング)をコードポイントに適用する。
+    /// 対象プロファイルの前処理(幅の写像と小文字化、または空白マッピング)をコードポイントに適用する。
+    ///
+    /// `UsernameCaseMapped` は、[`precis_width_map_cp`] の後に [`precis_lowercase_cp`] を適用する。
     #[inline]
     #[must_use]
-    pub const fn map_cp(self, cp: u32) -> u32 {
+    pub fn map_cp(self, cp: u32) -> u32 {
         match self {
-            Self::UsernameCaseMapped => precis_fold_cp(cp),
+            Self::UsernameCaseMapped => precis_lowercase_cp(precis_width_map_cp(cp)),
             Self::OpaqueString => map_zs_to_space(cp),
         }
     }
@@ -1852,9 +1926,10 @@ mod tests {
                 user_prof.enforce_str("user\u{00A0}name"),
                 Err(PrecisError::DisallowedCodePoint(0x00A0))
             );
+            // 全角の空白は、幅の写像で ASCII の空白になってから禁止される。
             assert_eq!(
                 user_prof.enforce_str("user\u{3000}name"),
-                Err(PrecisError::DisallowedCodePoint(0x3000))
+                Err(PrecisError::DisallowedCodePoint(0x0020))
             );
             assert_eq!(
                 user_prof.enforce_str("admin\u{00A0}"),
@@ -1979,14 +2054,49 @@ mod tests {
         );
     }
 
-    /// `UsernameCaseMapped` は、形式検証モデルと同じ有界な合成のままである。
+    /// `UsernameCaseMapped` は、幅の写像、小文字化、完全な NFC の順に適用する。
     #[cfg(feature = "alloc")]
     #[test]
-    fn test_username_case_mapped_keeps_bounded_composition() {
+    fn test_username_case_mapped_applies_width_mapping_lowercase_and_full_nfc() {
         let cases = [
-            ("かなと結合濁点", "\u{304b}\u{3099}", "\u{304b}\u{3099}"),
-            ("オングストローム記号", "\u{212b}", "\u{212b}"),
-            ("モデルの範囲の合成", "A\u{0308}", "\u{00e4}"),
+            (
+                "全角の英字",
+                "\u{FF21}\u{FF2C}\u{FF29}\u{FF23}\u{FF25}",
+                "alice",
+            ),
+            ("全角の数字と記号", "\u{FF11}\u{FF3F}\u{FF52}", "1_r"),
+            (
+                "半角カナの濁点は直前の文字と合成する",
+                "\u{FF76}\u{FF9E}",
+                "\u{30AC}",
+            ),
+            (
+                "半角カナの半濁点は直前の文字と合成する",
+                "\u{FF8A}\u{FF9F}",
+                "\u{30D1}",
+            ),
+            ("かなと結合濁点は合成する", "\u{304B}\u{3099}", "\u{304C}"),
+            ("合成済みのかなはそのまま", "\u{304C}", "\u{304C}"),
+            ("ケルビン記号は小文字の k になる", "\u{212A}", "k"),
+            ("オーム記号は小文字のオメガになる", "\u{2126}", "\u{03C9}"),
+            (
+                "オングストローム記号は小文字の å になる",
+                "\u{212B}",
+                "\u{00E5}",
+            ),
+            (
+                "Latin Extended-A の大文字",
+                "\u{0100}\u{0178}",
+                "\u{0101}\u{00FF}",
+            ),
+            ("アルメニア文字の大文字", "\u{0531}", "\u{0561}"),
+            ("ジョージア文字の大文字", "\u{1C90}", "\u{10D0}"),
+            ("補助面の大文字", "\u{10400}", "\u{10428}"),
+            ("ドット付きの大文字 I は i になる", "\u{0130}", "i"),
+            ("タイトルケースの文字", "\u{01C5}", "\u{01C6}"),
+            ("モデルの範囲の合成", "A\u{0308}", "\u{00E4}"),
+            ("モデルの範囲外の合成", "a\u{0306}", "\u{0103}"),
+            ("結合文字の並べ替えと合成", "a\u{0323}\u{0302}", "\u{1EAD}"),
         ];
         for (name, input, expected) in cases {
             assert_eq!(
@@ -1994,7 +2104,168 @@ mod tests {
                 Ok(expected),
                 "{name}の username_case_mapped に失敗。"
             );
+            let cps: Vec<u32> = input.chars().map(|ch| ch as u32).collect();
+            let expected_cps: Vec<u32> = expected.chars().map(|ch| ch as u32).collect();
+            assert_eq!(
+                precis_username_case_mapped(&cps),
+                Some(expected_cps),
+                "{name}の precis_username_case_mapped に失敗。"
+            );
+            assert_eq!(
+                username_case_mapped_secret(input)
+                    .as_ref()
+                    .map(SecretVec::as_slice),
+                Ok(expected.as_bytes()),
+                "{name}の username_case_mapped_secret に失敗。"
+            );
         }
+    }
+
+    /// 全角の空白は、幅の写像で ASCII の空白になり、禁止される。
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn test_username_case_mapped_rejects_space_after_width_mapping() {
+        assert_eq!(
+            username_case_mapped("a\u{3000}b").err(),
+            Some(PrecisError::DisallowedCodePoint(0x0020))
+        );
+        assert_eq!(
+            username_case_mapped("\u{3000}"),
+            Err(PrecisError::DisallowedCodePoint(0x0020))
+        );
+    }
+
+    /// 入力の表し方 (全角と半角、大文字と小文字、合成済みと分解) が違っても、結果は 1 つになる。
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn test_username_case_mapped_unifies_equivalent_inputs() {
+        let groups: [&[&str]; 3] = [
+            &[
+                "alice",
+                "ALICE",
+                "Alice",
+                "\u{FF21}\u{FF4C}\u{FF49}\u{FF43}\u{FF45}",
+            ],
+            &[
+                "\u{00E9}",
+                "\u{00C9}",
+                "e\u{0301}",
+                "E\u{0301}",
+                "\u{FF25}\u{0301}",
+            ],
+            &["\u{30AC}", "\u{30AB}\u{3099}", "\u{FF76}\u{FF9E}"],
+        ];
+        for group in groups {
+            let first = username_case_mapped(group[0]);
+            assert!(first.is_ok(), "{:?} の正準化に失敗。", group[0]);
+            for input in group {
+                assert_eq!(
+                    username_case_mapped(input),
+                    first,
+                    "{input:?} の正準化結果の一致に失敗。"
+                );
+            }
+        }
+    }
+
+    /// 繰り返しの検査のために、各コードポイントに 1 を足す、安定しない作業用の適用を作る。
+    #[cfg(feature = "alloc")]
+    fn increment_pass(cps: &[u32]) -> nfc::NfcBuffer {
+        nfc::normalize_to_buffer(cps.iter().map(|&cp| cp + 1), cps.len())
+    }
+
+    /// 入力をそのまま返す、安定した作業用の適用を作る。
+    #[cfg(feature = "alloc")]
+    fn identity_pass(cps: &[u32]) -> nfc::NfcBuffer {
+        nfc::normalize_to_buffer(cps.iter().copied(), cps.len())
+    }
+
+    /// 最初の適用の後、最大 3 回の再適用で結果が変わらなければ、その結果を返す。
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn test_enforce_until_stable_accepts_up_to_three_reapplications() {
+        for changing_passes in 0..=2usize {
+            let first = identity_pass(&[0x61]);
+            let mut calls = 0usize;
+            let result = enforce_until_stable(first, |cps| {
+                calls += 1;
+                if calls <= changing_passes {
+                    increment_pass(cps)
+                } else {
+                    identity_pass(cps)
+                }
+            });
+            let expected = 0x61 + changing_passes as u32;
+            assert_eq!(
+                result.as_ref().map(|buffer| buffer.as_slice()),
+                Ok([expected].as_slice()),
+                "{changing_passes} 回の変化の後の安定の受理に失敗。"
+            );
+            assert_eq!(
+                calls,
+                changing_passes + 1,
+                "{changing_passes} 回の変化の後の再適用の回数の確認に失敗。"
+            );
+        }
+    }
+
+    /// 3 回の再適用の後も結果が変わり続ける場合は、拒否する。
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn test_enforce_until_stable_rejects_unstable_result() {
+        let first = identity_pass(&[0x61]);
+        let mut calls = 0usize;
+        let result = enforce_until_stable(first, |cps| {
+            calls += 1;
+            increment_pass(cps)
+        });
+        assert_eq!(result.err(), Some(PrecisError::UnstableNormalization));
+        assert_eq!(calls, 3, "再適用の回数の上限の確認に失敗。");
+    }
+
+    /// 幅の写像、小文字化、合成、分解、並べ替えが起きやすい、`UsernameCaseMapped` の入力の候補。
+    #[cfg(feature = "alloc")]
+    const USERNAME_MAPPING_CANDIDATES: [u32; 30] = [
+        0x0041, 0x0061, 0x0130, 0x01C5, 0x0300, 0x0301, 0x0302, 0x0323, 0x0344, 0x0345, 0x0958,
+        0x1100, 0x1161, 0x11A8, 0x1E9E, 0x1F82, 0x2126, 0x212A, 0x212B, 0x304B, 0x3099, 0x309A,
+        0xAC00, 0xFB2C, 0xFF21, 0xFF41, 0xFF76, 0xFF9E, 0xFF9F, 0x03A3,
+    ];
+
+    /// モデルの範囲の入力を作る単位 (1 つ以上のコードポイント) の一覧を返す。
+    ///
+    /// ASCII の英数字、ラテン 1 の文字、ギリシャ文字とキリル文字 (結合文字は付けない)、
+    /// モデルが合成する組 (ラテン文字と結合文字の 1 組)、ハングルの字母を含む。
+    #[cfg(feature = "alloc")]
+    fn model_range_units() -> Vec<Vec<u32>> {
+        let mut units: Vec<Vec<u32>> = Vec::new();
+        for cp in (0x30..=0x39).chain(0x41..=0x5A).chain(0x61..=0x7A) {
+            units.push(alloc::vec![cp]);
+        }
+        for cp in (0xC0..=0xFF).filter(|&cp| cp != 0xD7 && cp != 0xF7) {
+            units.push(alloc::vec![cp]);
+        }
+        for cp in (0x391..=0x3A9)
+            .filter(|&cp| cp != 0x3A2)
+            .chain(0x3B1..=0x3C9)
+            .filter(|&cp| cp != 0x3C2)
+            .chain(0x410..=0x44F)
+        {
+            units.push(alloc::vec![cp]);
+        }
+        for base in (0x41..=0x5A).chain(0x61..=0x7A) {
+            for mark in [0x300, 0x301, 0x302, 0x303, 0x308, 0x30A, 0x327] {
+                if compose_pair(base, mark).is_some() {
+                    units.push(alloc::vec![base, mark]);
+                }
+            }
+        }
+        for cp in (HANGUL_L_BASE..=HANGUL_L_END)
+            .chain(HANGUL_V_BASE..=HANGUL_V_END)
+            .chain(HANGUL_T_START..=HANGUL_T_END)
+        {
+            units.push(alloc::vec![cp]);
+        }
+        units
     }
 
     /// 分解・合成・並べ替え・`Zs` の置換が起きやすい、`OpaqueString` で許される文字の候補。
@@ -2060,11 +2331,50 @@ mod tests {
         fn prop_username_case_mapped_invariants(cps in proptest::collection::vec(0u32..=0x12_0000u32, 0..64)) {
             if let Some(normalized) = precis_username_case_mapped(&cps) {
                 prop_assert!(!normalized.is_empty());
-                prop_assert!(normalized.len() <= cps.len());
+                // 完全な NFC は単独の分解で伸びうる。UAX #15 の上限は入力の 3 倍である。
+                prop_assert!(normalized.len() <= cps.len().saturating_mul(3));
                 prop_assert!(all_allowed(&normalized));
                 let re_normalized = precis_username_case_mapped(&normalized);
                 prop_assert_eq!(re_normalized.as_deref(), Some(normalized.as_slice()));
             }
+        }
+
+        /// 幅の写像、小文字化、合成、分解、並べ替えが絡む文字の組み合わせでも、
+        /// 結果は安定し (拒否されず)、もう一度適用しても変わらない。
+        #[cfg(feature = "alloc")]
+        #[test]
+        fn prop_username_case_mapped_is_stable_on_mapping_candidates(
+            indices in proptest::collection::vec(0usize..USERNAME_MAPPING_CANDIDATES.len(), 1..12)
+        ) {
+            let cps: Vec<u32> = indices.iter().map(|&index| USERNAME_MAPPING_CANDIDATES[index]).collect();
+            match enforce_username_case_mapped_cps(&cps) {
+                Ok(normalized) => {
+                    prop_assert_eq!(
+                        enforce_username_case_mapped_cps(&normalized),
+                        Ok(normalized.clone())
+                    );
+                }
+                Err(error) => prop_assert_ne!(error, PrecisError::UnstableNormalization),
+            }
+        }
+
+        /// モデルの範囲の入力では、`UsernameCaseMapped` の結果が `PrecisProfile.v` のモデルと一致する。
+        ///
+        /// 範囲は、モデルが写す大文字、モデルが合成する組 (ラテン文字と結合文字、ハングルの字母) に限る。
+        #[cfg(feature = "alloc")]
+        #[test]
+        fn prop_username_case_mapped_agrees_with_bounded_model_in_model_range(
+            indices in proptest::collection::vec(0usize..4096, 1..12)
+        ) {
+            let units = model_range_units();
+            let cps: Vec<u32> = indices
+                .iter()
+                .flat_map(|&index| units[index % units.len()].iter().copied())
+                .collect();
+            let folded = precis_fold_string(&cps);
+            let composed = precis_nfc_normalize(&folded);
+            let expected = all_allowed(&composed).then_some(composed);
+            prop_assert_eq!(enforce_username_case_mapped_cps(&cps).ok(), expected);
         }
 
         #[cfg(feature = "alloc")]
