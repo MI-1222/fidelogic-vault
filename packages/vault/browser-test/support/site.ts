@@ -176,9 +176,16 @@ export async function startSite(): Promise<Site> {
   ]);
 
   const server = createServer((request, response) => {
-    const [, name = "", ...rest] = new URL(request.url ?? "/", "http://localhost").pathname.split(
-      "/",
-    );
+    let pathname: string;
+    try {
+      pathname = new URL(request.url ?? "/", "http://localhost").pathname;
+    } catch {
+      // `//` のように URL として解釈できない要求は、配信するファイルに当たらない。
+      response.writeHead(404, { "content-type": "text/plain" });
+      response.end();
+      return;
+    }
+    const [, name = "", ...rest] = pathname.split("/");
     const scenario: Scenario | undefined = Object.hasOwn(SCENARIOS, name)
       ? SCENARIOS[name as ScenarioName]
       : undefined;
