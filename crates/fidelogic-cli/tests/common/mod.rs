@@ -319,6 +319,8 @@ pub struct Options<'a> {
     pub current_dir: Option<&'a Path>,
     /// 実行ファイルの記述子の付け替え。
     pub redirect: Redirect<'a>,
+    /// 実行ファイルに追加で渡す環境変数。
+    pub envs: &'a [(&'a str, &'a str)],
 }
 
 /// 実行ファイルの記述子の付け替え。
@@ -419,6 +421,7 @@ impl Session {
         if let Some(directory) = options.current_dir {
             command.current_dir(directory);
         }
+        command.envs(options.envs.iter().copied());
         let mut shell = command.spawn()?;
         drop(guard);
         let mut stdin = shell.stdin.take().ok_or("子の標準入力がありません。")?;

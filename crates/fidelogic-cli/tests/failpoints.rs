@@ -19,6 +19,7 @@ mod enabled {
     use std::path::PathBuf;
     use std::process::{Child, ChildStderr, Command};
     use std::sync::mpsc::{Receiver, channel};
+    use std::time::{Duration, Instant};
 
     use fidelogic_cli::sys::storage::{StorageError, VaultLock, VaultPath};
     use fidelogic_core::Vault;
@@ -27,7 +28,11 @@ mod enabled {
     use super::common::entry_vault::{
         EntryVault, credential, run_without_terminal, spawn_prepared,
     };
-    use super::common::{TIMEOUT, TestResult, mode_of, read_vault};
+    use super::common::fixture::{dek_by_code, dek_by_password};
+    use super::common::{
+        Options, PASSWORD, Redirect, Session, TIMEOUT, TempDir, TestResult, mode_of, read_vault,
+        suffix, text,
+    };
 
     /// 削除するエントリと、残すエントリを持つ Vault を作る。
     fn target() -> Result<EntryVault, Box<dyn Error>> {
@@ -110,14 +115,13 @@ mod enabled {
         }
     }
 
-    /// 一時ディレクトリに残る一時ファイルを返す。
-    fn temp_files(target: &EntryVault) -> Result<Vec<PathBuf>, Box<dyn Error>> {
-        Ok(target
-            .directory
+    /// ディレクトリに残る一時ファイルを返す。
+    fn temp_files(directory: &TempDir) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+        Ok(directory
             .names()?
             .into_iter()
             .filter(|name| name.starts_with(".vault.fvl.") && name.ends_with(".tmp"))
-            .map(|name| target.directory.path(&name))
+            .map(|name| directory.path(&name))
             .collect())
     }
 
@@ -153,7 +157,7 @@ mod enabled {
             "{point}: 停止中の他の処理の拒否に失敗。"
         );
         assert!(String::from_utf8_lossy(&other.stderr).contains("他の処理が Vault を使用中です。"));
-        let temporary = temp_files(&target)?;
+        let temporary = temp_files(&target.directory)?;
         // 一時ファイルの内容は、停止中に読んでおく。
         let temporary_length = match temporary.as_slice() {
             [] => {
@@ -194,7 +198,7 @@ mod enabled {
             [Some("drop".to_owned()), Some("keep".to_owned())],
             "{point}: 強制終了の後の解錠と復号に失敗。"
         );
-        assert_eq!(temp_files(&target)?, temporary);
+        assert_eq!(temp_files(&target.directory)?, temporary);
 
         // ロックは解放され、残った一時ファイルは次の保存を妨げない。
         let output = run_without_terminal(&args, b"")?;
@@ -208,7 +212,7 @@ mod enabled {
         assert_eq!(titles(&target)?, [Some("keep".to_owned())]);
         target.assert_preserved(&before)?;
         assert_eq!(
-            temp_files(&target)?,
+            temp_files(&target.directory)?,
             temporary,
             "{point}: 次の保存が、一時ファイルを増減させました。"
         );
@@ -239,6 +243,147 @@ mod enabled {
     #[test]
     fn test_kill_before_rename_keeps_the_vault() -> TestResult {
         assert_survives_kill("before-rename")
+    }
+
+    /// Vault のロックが解放されるまで待つ。
+    ///
+    /// プロセスグループへの `SIGKILL` の送信が返った時点では、実行ファイルが終了しているとは限らない。
+    fn wait_until_unlocked(vault: &std::path::Path) -> TestResult {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match VaultLock::try_acquire(VaultPath::resolve(vault)?) {
+                Ok(lock) => {
+                    drop(lock);
+                    return Ok(());
+                }
+                Err(StorageError::Locked) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => return Err(format!("ロックの解放の確認に失敗: {error:?}").into()),
+            }
+        }
+    }
+
+    /// `init` を、確認の入力の後、失敗点 `point` で停止するまで進める。
+    ///
+    /// 停止の通知は端末に出るため、実行ファイルの入出力をすべて端末にする。
+    /// 停止中の子は、端末の入力を待つ。破棄すると、プロセスグループごと終了する。
+    ///
+    /// # Returns
+    ///
+    /// 停止中の実行と、表示されたリカバリーコード。
+    fn halt_init(directory: &TempDir, point: &str) -> Result<(Session, String), Box<dyn Error>> {
+        let vault = directory.path("vault.fvl");
+        let options = Options {
+            redirect: Redirect::Terminal,
+            envs: &[(VARIABLE, point)],
+            ..Options::default()
+        };
+        let mut session = Session::spawn(&["init", "--vault", text(&vault)?], &options)?;
+        let code = session.enter_password_and_read_code()?;
+        session.type_input(format!("{}\r", suffix(&code)?).as_bytes())?;
+        session.wait_for_screen(&format!("failpoint:{point}"), 1)?;
+        Ok((session, code))
+    }
+
+    /// 作成の途中で強制終了しても、Vault のパスに何も作られず、同じパスで作り直せること。
+    fn assert_init_leaves_no_vault(point: &str) -> TestResult {
+        let directory = TempDir::new()?;
+        let vault = directory.path("vault.fvl");
+        let (mut halted, code) = halt_init(&directory, point)?;
+
+        assert!(
+            !vault.exists(),
+            "{point}: 停止中の Vault の不在の確認に失敗。"
+        );
+        assert_eq!(
+            VaultLock::try_acquire(VaultPath::resolve(&vault)?).err(),
+            Some(StorageError::Locked),
+            "{point}: 停止中のロックの保持の確認に失敗。"
+        );
+        let temporary = temp_files(&directory)?;
+        let [path] = temporary.as_slice() else {
+            return Err(
+                format!("{point}: 一時ファイルが 1 件ではありません: {temporary:?}").into(),
+            );
+        };
+        assert_eq!(mode_of(path)?, 0o600, "{point}: 一時ファイルの権限が不正。");
+        if point == "before-rename" {
+            let created = read_vault(path)?;
+            assert_eq!(created.header.epoch_id, 1);
+            assert!(
+                dek_by_password(&created, PASSWORD).is_some()
+                    && dek_by_code(&created, &code).is_some(),
+                "改名の直前の一時ファイルが、解錠できる完全な Vault ではありません。"
+            );
+        } else {
+            assert!(
+                read_vault(path).is_err(),
+                "書き込み途中の一時ファイルが、完全な Vault として解析できます。"
+            );
+        }
+        let temporary_length = fs::metadata(path)?.len();
+
+        halted.send_signal(libc::SIGKILL)?;
+        let status = halted.shell.wait()?;
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "`SIGKILL` による終了の確認に失敗: {status:?}"
+        );
+        drop(halted);
+
+        assert!(
+            !vault.exists(),
+            "{point}: 強制終了の後の Vault の不在の確認に失敗。"
+        );
+        assert_eq!(temp_files(&directory)?, temporary);
+        // ロックは解放され、残った一時ファイルは、次の作成を妨げない。
+        wait_until_unlocked(&vault)?;
+
+        let mut session = Session::spawn(&["init", "--vault", text(&vault)?], &Options::default())?;
+        let code = session.enter_password_and_read_code()?;
+        session.type_input(format!("{}\r", suffix(&code)?).as_bytes())?;
+        let outcome = session.finish()?;
+        assert_eq!(
+            outcome.status, 0,
+            "{point}: 強制終了の後の作成に失敗: {}",
+            outcome.stderr
+        );
+        let created = read_vault(&vault)?;
+        assert_eq!(created.header.epoch_id, 1);
+        assert!(
+            dek_by_password(&created, PASSWORD).is_some() && dek_by_code(&created, &code).is_some(),
+            "{point}: 作り直した Vault の解錠に失敗。"
+        );
+        assert_eq!(mode_of(&vault)?, 0o600);
+        assert_eq!(
+            temp_files(&directory)?,
+            temporary,
+            "{point}: 作成が、一時ファイルを増減させました。"
+        );
+        // 保存する内容の長さは一定のため、停止した位置を長さで確かめられる。
+        let complete = fs::metadata(&vault)?.len();
+        let expected = if point == "before-rename" {
+            complete
+        } else {
+            complete / 2
+        };
+        assert_eq!(
+            temporary_length, expected,
+            "{point}: 一時ファイルの長さが不正。"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_kill_during_init_temp_file_write_creates_no_vault() -> TestResult {
+        assert_init_leaves_no_vault("partial-temp-write")
+    }
+
+    #[test]
+    fn test_kill_before_init_rename_creates_no_vault() -> TestResult {
+        assert_init_leaves_no_vault("before-rename")
     }
 
     /// 引数の解析を始める時点で、実行ファイルにプロセス硬化が適用されていること。
