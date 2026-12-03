@@ -235,6 +235,8 @@ where
 /// - `handle` が無効な場合と、`Unlocked` でない場合は [`WasmStatusCode::InvalidState`]。
 /// - `expected_epoch` がセッションの世代と異なる場合は [`WasmStatusCode::RollbackDetected`]。乱数は読まない。
 /// - 乱数源の失敗は [`WasmStatusCode::SystemError`]。
+/// - スロットがバックアップ不変条件を満たさない場合 (Slot 1 だけの構成など) と、1 エントリのチャンク数の超過は
+///   [`WasmStatusCode::InvalidParameter`]。この 2 つは区別できない。
 /// - 世代が上限に達している場合と、暗号化と直列化の失敗は [`WasmStatusCode::ExecutionFailed`]。
 /// - `deliver` の失敗は、そのまま返す。
 pub(crate) fn seal<R, D, T>(
@@ -488,7 +490,8 @@ where
 /// # Errors
 ///
 /// - 乱数源の失敗は [`WasmStatusCode::SystemError`]。
-/// - 1 エントリのチャンク数の超過は [`WasmStatusCode::InvalidParameter`]。
+/// - スロットがバックアップ不変条件を満たさない場合 (Slot 1 だけの構成など) と、1 エントリのチャンク数の超過は
+///   [`WasmStatusCode::InvalidParameter`]。この 2 つは区別できない。
 /// - その他の暗号化の失敗は [`WasmStatusCode::ExecutionFailed`]。
 fn reseal<R>(
     cipher: &VaultCipher,
@@ -1135,6 +1138,47 @@ mod tests {
     }
 
     #[test]
+    fn test_upsert_canonicalizes_username_with_width_mapping_and_full_nfc() -> TestResult {
+        // (名前, 入力のユーザー名, 保存されるユーザー名)。
+        let cases: [(&str, &str, &str); 7] = [
+            (
+                "全角の英字",
+                "\u{FF21}\u{FF2C}\u{FF29}\u{FF23}\u{FF25}",
+                "alice",
+            ),
+            ("半角カナの濁点", "\u{FF76}\u{FF9E}", "\u{30AC}"),
+            ("分解されたかな", "\u{304B}\u{3099}", "\u{304C}"),
+            ("ケルビン記号", "\u{212A}", "k"),
+            (
+                "モデルの範囲外の大文字",
+                "\u{0401}\u{0531}",
+                "\u{0451}\u{0561}",
+            ),
+            ("結合文字の並べ替え", "a\u{0323}\u{0302}", "\u{1EAD}"),
+            ("正準化済みの値", "alice", "alice"),
+        ];
+        for (name, raw, stored) in cases {
+            let (mut table, handle) = sample_session()?;
+            let mut source = Source::default();
+            let fields = tlv(&[(2, raw.as_bytes())]);
+            let added = upsert(&mut table, handle, &[], &fields, NOW, source.fill())
+                .map_err(|code| format!("{name}: {code:?}"))?;
+            let mut expected_added = Credential::new(added);
+            expected_added.username = Some(secret(stored.as_bytes()));
+            expected_added.created_at = Some(NOW);
+            expected_added.updated_at = Some(NOW);
+            let mut expected = sample_credentials();
+            expected.push(expected_added);
+            assert_eq!(
+                held_entries(&mut table, handle)?,
+                expected_entries(&expected)?,
+                "{name}のユーザー名の正準化の確認に失敗。"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_upsert_adds_entry_without_fields() -> TestResult {
         let all_empty = tlv(&[(1, b""), (2, b""), (3, b""), (4, b""), (5, b""), (6, b"")]);
         let cases: [(&str, &[u8]); 2] = [("入力なし", &[]), ("長さ 0 の値", all_empty.as_slice())];
@@ -1340,7 +1384,7 @@ mod tests {
     #[test]
     fn test_upsert_rejects_invalid_fields_without_changes() -> TestResult {
         let timestamp = 1u64.to_be_bytes();
-        let cases: [(&str, Vec<u8>); 13] = [
+        let cases: [(&str, Vec<u8>); 14] = [
             ("予約のタグ", tlv(&[(0, b"x")])),
             ("作成日時", tlv(&[(7, &timestamp)])),
             ("更新日時", tlv(&[(8, &timestamp)])),
@@ -1353,6 +1397,10 @@ mod tests {
             ("UTF-8 でないタイトル", tlv(&[(1, b"\xFF")])),
             ("UTF-8 でないメモ", tlv(&[(6, b"\xFF")])),
             ("正準化で拒否されるユーザー名", tlv(&[(2, b"a b")])),
+            (
+                "幅の写像の後に拒否されるユーザー名",
+                tlv(&[(2, "a\u{3000}b".as_bytes())]),
+            ),
             ("正準化で拒否されるパスワード", tlv(&[(3, b"a\tb")])),
         ];
         let (mut table, handle) = sample_session()?;

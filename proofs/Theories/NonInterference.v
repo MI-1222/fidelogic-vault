@@ -586,7 +586,7 @@ Definition observe_low (s : VaultSecurityState) : LowObservation :=
   state_low_obs s.
 
 (** [MODEL]
-    2つの LowObservation が低位観測者にとって完全に一致することを表す等価述語。 *)
+    2つの LowObservation の 4 つの項目 (エラー、長さ、ヘッダー、スロット識別子) が一致することを表す等価述語。 *)
 Definition low_obs_eq (o1 o2 : LowObservation) : Prop :=
   obs_error o1 = obs_error o2 /\
   obs_length o1 = obs_length o2 /\
@@ -759,7 +759,7 @@ Qed.
 (** [SPEC]
     同一バケット境界に収まる2つの長さに対するパディング長一致補題。
     len1, len2 が同一のバケット区間 (k * bucket_size, (k + 1) * bucket_size] に収まるならば、
-    パディング後の長さは完全に一致する。 *)
+    パディング後の長さは一致する。 *)
 Lemma pad_to_bucket_equal : forall (bucket_size k len1 len2 : nat),
   (bucket_size > 0)%nat ->
   (k * bucket_size < len1)%nat ->
@@ -1141,10 +1141,10 @@ Definition vault_security_step (s : VaultSecurityState) (req : LowPublic) : Vaul
     (eval_vault_query (mkVaultSecurityInput (vms_state (state_fsm s)) (state_high s) req)).
 
 (** [SPEC]
-    認証評価関数に対する完全非干渉性主定理 (auth_non_interference):
+    認証評価関数に対する非干渉性主定理 (auth_non_interference):
     低位公開入力およびFSM状態が一致する任意の2入力に対し、パディング長一致条件下において、
     ユーザー存在フラグやマスター鍵等の高位機密が異なっていても、
-    評価後の低位観測値は常に完全に同値 (low_obs_eq) である。 *)
+    評価後の低位観測値は常に同値 (low_obs_eq) である。 *)
 Theorem auth_non_interference : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   pad_to_bucket default_bucket_size
@@ -1173,7 +1173,7 @@ Qed.
     低位公開入力およびFSM状態が一致する2つの入力において、
     一方にユーザーが存在し (sec_user_exists = true) 他方に存在しない (sec_user_exists = false) 場合であっても、
     実鍵長とデフォルトダミー長が同一バケット境界にパディングされるならば、
-    評価後の低位観測値は完全に同値 (low_obs_eq) である。 *)
+    評価後の低位観測値は同値 (low_obs_eq) である。 *)
 Theorem user_existence_non_interference : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   sec_user_exists (input_high inp1) = true ->
@@ -1214,9 +1214,9 @@ Proof.
 Qed.
 
 (** [SPEC]
-    ダミー長パディング一致条件下でのエントリ照会非干渉性補題 (entry_lookup_non_interference):
+    ダミー長パディング一致条件下でのエントリ照会非干渉性定理 (entry_lookup_non_interference):
     低位公開入力およびFSM状態が一致する場合、実平文長とダミー長が同一バケット境界に収まるならば、
-    エントリ存在フラグが異なっていても低位観測値は完全に同値となる。 *)
+    エントリ存在フラグが異なっていても低位観測値は同値となる。 *)
 Theorem entry_lookup_non_interference : forall (inp1 inp2 : VaultSecurityInput) (dummy_len : nat),
   low_input_equiv inp1 inp2 ->
   sec_entry_exists (input_high inp1) = true ->
@@ -1236,11 +1236,11 @@ Proof.
 Qed.
 
 (** [SPEC]
-    エントリ有無非干渉性補題 (entry_existence_non_interference):
+    エントリ有無非干渉性定理 (entry_existence_non_interference):
     低位公開入力およびFSM状態が一致する2つの入力において、
     エントリ存在フラグ (sec_entry_exists) がtrue と false で異なっていても、
     平文長とダミー長が同一バケット境界にパディングされるならば、
-    評価後の低位観測値は完全に同値 (low_obs_eq) である。 *)
+    評価後の低位観測値は同値 (low_obs_eq) である。 *)
 Theorem entry_existence_non_interference : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   sec_entry_exists (input_high inp1) = true ->
@@ -1285,7 +1285,7 @@ Qed.
     最上位セキュリティ非干渉性主定理 (vault_security_non_interference):
     低位公開入力およびFSM状態が等しい任意の2つの入力 inp1, inp2 において、
     パディング長一致条件下では高位機密 (エントリ有無・平文データ等) が異なっていても、
-    評価後の低位観測値は常に完全に同値 (low_obs_eq) である。 *)
+    評価後の低位観測値は常に同値 (low_obs_eq) である。 *)
 Theorem vault_security_non_interference : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->
   pad_to_bucket default_bucket_size
@@ -1462,7 +1462,7 @@ Qed.
     施錠状態における平文非露出定理 (locked_query_non_interference):
     FSMのコントロール状態が Locked である場合、高位平文の内容や長さ、
     エントリ存在フラグが任意に異なっていても (パディング長一致条件すら不要)、
-    低位公開入力が一致する限り、評価後の低位観測値は完全に同値となる。
+    低位公開入力が一致する限り、評価後の低位観測値は同値となる。
     これは、モデルの eval_query がこの状態では秘密を読まないことの確認である。
     認証側の eval_auth は Locked でも秘密 (ユーザー存在フラグとマスター鍵の長さ) を読むため、この定理の対象ではない。 *)
 Theorem locked_query_non_interference : forall (inp1 inp2 : VaultSecurityInput),
@@ -1484,7 +1484,7 @@ Qed.
     ゼロ消去状態における平文非露出定理 (zeroized_query_non_interference):
     FSMのコントロール状態が Zeroized である場合、高位平文の内容や長さ、
     エントリ存在フラグが任意に異なっていても、低位公開入力が一致する限り、
-    評価後の低位観測値は完全に同値となる。
+    評価後の低位観測値は同値となる。
     これは、モデルの eval_query がこの状態では秘密を読まないことの確認である。 *)
 Theorem zeroized_query_non_interference : forall (inp1 inp2 : VaultSecurityInput),
   low_input_equiv inp1 inp2 ->

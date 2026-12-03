@@ -2,7 +2,7 @@
 //!
 //! UAX #15 (Unicode Normalization Forms) の正規化形式 C (NFC) を、
 //! Unicode 18.0.0 の文字データベースから生成した表で行う。
-//! PRECIS の `OpaqueString` プロファイル (パスワード) の正規化に使う。
+//! PRECIS の `OpaqueString` プロファイル (パスワード) と、`UsernameCaseMapped` プロファイル (ユーザー名) の正規化に使う。
 //!
 //! ## Overview
 //!
@@ -23,7 +23,7 @@
 //!
 //! `proofs/Theories/PrecisProfile.v` の `precis_nfc_normalize` は、合成の対象を一部の組に限った有界なモデルである。
 //! このモジュールの NFC はそのモデルより広く、モデルの定理はこのモジュールを裏付けない。
-//! `UsernameCaseMapped` は、引き続きモデルと同じ有界な合成 ([`crate::precis::PrecisNfcIter`]) を使う。
+//! モデルと同じ有界な合成 ([`crate::precis::PrecisNfcIter`]) は、どちらのプロファイルの正準化にも使わない。
 //!
 //! ## Compatibility
 //!

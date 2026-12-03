@@ -170,27 +170,28 @@ if not (target_callees & zero_loop_funcs):
 # 4. 検査用ビルドの暗号・鍵導出のエクスポート関数 (x25519_dh、vault_encrypt、vault_decrypt、kdf_derive_key は検査用ビルドだけにある) からの、
 # ゼロ消去処理への到達の検証(DSE/DCE バイパス防止).
 # 到達先は、実際のゼロ消去処理(zero_loop_funcs)に限る。この判定は消去でない命令列にも一致しうるため、正確な確認は次の節で行う.
-prod_symbols = ["fidelogic_wasm_x25519_dh"]
+inspection_only_symbols = ["fidelogic_wasm_x25519_dh"]
 if profile == "profile-vault":
-    prod_symbols.extend([
+    inspection_only_symbols.extend([
         "fidelogic_wasm_vault_encrypt",
         "fidelogic_wasm_vault_decrypt",
         "fidelogic_wasm_kdf_derive_key",
     ])
 
-for prod_sym in prod_symbols:
-    prod_fid = resolve_export(prod_sym)
-    if not prod_fid:
-        print(f"Error: [{profile}] 検査用ビルドのシンボル '{prod_sym}' が WAT 内に見つかりません。", file=sys.stderr)
+for inspection_sym in inspection_only_symbols:
+    inspection_fid = resolve_export(inspection_sym)
+    if not inspection_fid:
+        print(f"Error: [{profile}] 検査用ビルドのシンボル '{inspection_sym}' が WAT 内に見つかりません。", file=sys.stderr)
         sys.exit(1)
-    prod_chain, _ = trace_reachable(prod_fid)
-    reached = sorted(set(prod_chain) & zero_loop_funcs)
+    inspection_chain, _ = trace_reachable(inspection_fid)
+    reached = sorted(set(inspection_chain) & zero_loop_funcs)
     if not reached:
-        print(f"Error: [{profile}] 検査用ビルドの関数 '{prod_sym}' (func {prod_fid}) から zeroize 処理 (zero_loop_funcs) への到達が DSE または DCE により消失しました！", file=sys.stderr)
+        print(f"Error: [{profile}] 検査用ビルドの関数 '{inspection_sym}' (func {inspection_fid}) から zeroize 処理 (zero_loop_funcs) への到達が DSE または DCE により消失しました！", file=sys.stderr)
         sys.exit(1)
-    print(f"==> [{profile}] [SUCCESS] Verified '{prod_sym}' (inspection build) preserves zeroize reachability -> funcs {reached}")
+    print(f"==> [{profile}] [SUCCESS] Verified '{inspection_sym}' (inspection build) preserves zeroize reachability -> funcs {reached}")
 
-# 5. 本番の対象ごとの消去の呼び出しの検証.
+# 5. 対象ごとの消去の呼び出しの検証 (検査用ビルド)。`x25519_dh` は検査用ビルドだけにあり、ほかは本番ビルドにもある。
+# 本番ビルドの検証は、後の本番ビルドの検査で行う.
 # 上の到達の判定は、ロックの解放など消去でない命令列にも一致するため、消去の関数を特定して確かめる.
 # fidelogic_wasm_zeroize_test が直接呼ぶ唯一の関数を、volatile_zeroize とする.
 # 同関数が、ゼロ書き込みのループを持ち、他の関数を呼ばないことも確かめる.
@@ -206,7 +207,7 @@ if zeroize_fid not in zero_loop_funcs or direct_calls(zeroize_fid):
 def resolve_target(sym):
     fid = resolve_export(sym)
     if not fid or fid not in funcs:
-        print(f"Error: [{profile}] 本番シンボル '{sym}' が WAT 内に見つかりません。", file=sys.stderr)
+        print(f"Error: [{profile}] 対象のシンボル '{sym}' が WAT 内に見つかりません。", file=sys.stderr)
         sys.exit(1)
     return fid
 
@@ -434,11 +435,11 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo ""
     echo "| Profile | Checked Targets | Memory Clearing Stores | Result |"
     echo "| :--- | :--- | :--- | :--- |"
-    echo "| \`profile-lite\` | \`${TARGET_SYMBOL}\`, \`fidelogic_wasm_x25519_dh\` | Preserved | **PASS** |"
-    echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\`, \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_encrypt\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_kdf_derive_key\` | Preserved | **PASS** |"
-    echo "| \`profile-lite\`, \`profile-vault\` | \`fidelogic_wasm_x25519_dh\` | Direct zeroize call with length | **PASS** |"
-    echo "| \`profile-vault\` | \`dealloc\`, \`vault_create\`, \`vault_unlock_password\`, \`vault_unlock_recovery_code\`, \`vault_reauth_password\`, \`vault_reauth_recovery_code\`, \`vault_change_password\`, \`vault_unlock_prf\`, \`vault_add_prf_slot\`, \`vault_upsert_entry\` | Direct zeroize call with length | **PASS** |"
-    echo "| \`profile-vault\` | \`vault_lock\`, \`vault_destroy\`, \`vault_seal\` | Zeroize reachable | **PASS** |"
+    echo "| \`profile-lite\` (inspection) | \`${TARGET_SYMBOL}\`, \`fidelogic_wasm_x25519_dh\` | Preserved | **PASS** |"
+    echo "| \`profile-vault\` (inspection) | \`${TARGET_SYMBOL}\`, \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_encrypt\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_kdf_derive_key\` | Preserved | **PASS** |"
+    echo "| \`profile-lite\`, \`profile-vault\` (inspection) | \`fidelogic_wasm_x25519_dh\` | Direct zeroize call with length | **PASS** |"
+    echo "| \`profile-vault\` (inspection) | \`dealloc\`, \`vault_create\`, \`vault_unlock_password\`, \`vault_unlock_recovery_code\`, \`vault_reauth_password\`, \`vault_reauth_recovery_code\`, \`vault_change_password\`, \`vault_unlock_prf\`, \`vault_add_prf_slot\`, \`vault_upsert_entry\` | Direct zeroize call with length | **PASS** |"
+    echo "| \`profile-vault\` (inspection) | \`vault_lock\`, \`vault_destroy\`, \`vault_seal\` | Zeroize reachable | **PASS** |"
     echo "| \`profile-vault\` (production) | \`dealloc\`, \`vault_create\`, \`vault_unlock_password\`, \`vault_unlock_recovery_code\`, \`vault_reauth_password\`, \`vault_reauth_recovery_code\`, \`vault_change_password\`, \`vault_unlock_prf\`, \`vault_add_prf_slot\`, \`vault_upsert_entry\` | Direct zeroize call with length | **PASS** |"
     echo "| \`profile-vault\` (production) | \`vault_lock\`, \`vault_destroy\`, \`vault_seal\` | Zeroize reachable | **PASS** |"
     echo ""

@@ -216,7 +216,7 @@ def verify_tag_comparison(sym, root_id):
         checked_tag_funcs.append(fid)
 
         # loop ブロックごとに内部の分岐命令数を検査(反復継続用の単一構造化分岐のみ許容).
-        # パターン1: 終端条件用 br_if 1件のみ
+        # パターン1: 終端条件用 br_if 1件のみ。
         # パターン2: ガード条件用 if 1件のみ (ループ内に無条件の br が 1 つ以上ある。位置は調べない)。
         # 上記以外の追加の if / br_if / br_table による早期脱出を機械的に禁止する.
         loop_stack = []
@@ -456,7 +456,7 @@ def verify_tag_comparison(sym, root_id):
         checked_tag_funcs.append(fid)
 
         # loop ブロックごとに内部の分岐命令数を検査(反復継続用の単一構造化分岐のみ許容).
-        # パターン1: 終端条件用 br_if 1件のみ
+        # パターン1: 終端条件用 br_if 1件のみ。
         # パターン2: ガード条件用 if 1件のみ (ループ内に無条件の br が 1 つ以上ある。位置は調べない)。
         # 上記以外の追加の if / br_if / br_table による早期脱出を機械的に禁止する.
         loop_stack = []
@@ -624,15 +624,15 @@ inspect_wat "${VAULT_WASM}" "${VAULT_WAT}" "profile-vault"
 inspect_production_wat "${LITE_PROD_WASM}" "${LITE_PROD_WAT}" "profile-lite (production)" "no-secrets"
 inspect_production_wat "${VAULT_PROD_WASM}" "${VAULT_PROD_WAT}" "profile-vault (production)" "with-secrets"
 
-# GitHub Actions Step Summary の出力
+# GitHub Actions Step Summary の出力.
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
     echo "### Constant-Time Crypto Verification Summary"
     echo ""
     echo "| Profile | Checked Targets | Result |"
     echo "| :--- | :--- | :--- |"
-    echo "| \`profile-lite\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\` | **PASS** |"
-    echo "| \`profile-vault\` | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\`, \`fidelogic_wasm_vault_unlock_prf\`, \`fidelogic_wasm_vault_reauth_password\`, \`fidelogic_wasm_vault_reauth_recovery_code\` (tag ct_eq) | **PASS** |"
+    echo "| \`profile-lite\` (inspection) | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\` | **PASS** |"
+    echo "| \`profile-vault\` (inspection) | \`${TARGET_SYMBOL}\` (transitive 0-branch), \`fidelogic_wasm_x25519_dh\`, \`fidelogic_wasm_vault_decrypt\`, \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\`, \`fidelogic_wasm_vault_unlock_prf\`, \`fidelogic_wasm_vault_reauth_password\`, \`fidelogic_wasm_vault_reauth_recovery_code\` (tag ct_eq) | **PASS** |"
     echo "| \`profile-lite\` (production) | all exports (floating-point and untraceable calls) | **PASS** |"
     echo "| \`profile-vault\` (production) | \`fidelogic_wasm_vault_unlock_password\`, \`fidelogic_wasm_vault_unlock_recovery_code\`, \`fidelogic_wasm_vault_unlock_prf\`, \`fidelogic_wasm_vault_reauth_password\`, \`fidelogic_wasm_vault_reauth_recovery_code\` (tag ct_eq; reauth also DEK compare), all exports (floating-point and untraceable calls) | **PASS** |"
     echo ""

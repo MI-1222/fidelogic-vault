@@ -270,7 +270,7 @@ impl<const N: usize> LockedBuffer<N> {
         N == 0
     }
 
-    /// 条件 `choice` に基づき、定数時間で `other` の内容を自身に上書きコピーする。
+    /// 条件 `choice` に基づき、内容で分岐しない書き方で `other` の内容を自身に上書きコピーする。
     #[inline]
     pub fn conditional_assign(&mut self, other: &Self, choice: subtle::Choice) {
         crate::constant_time::ct_assign_slice(choice, self.as_mut_slice(), other.as_slice());
@@ -649,15 +649,11 @@ mod tests {
         let buf2 = LockedBuffer::new([0x88u8; 16]);
         let buf3 = LockedBuffer::new([0x99u8; 16]);
 
-        assert_eq!(
-            buf1.ct_eq(&buf2).unwrap_u8(),
-            1,
-            "同一値の定数時間等価判定に成功。"
-        );
+        assert_eq!(buf1.ct_eq(&buf2).unwrap_u8(), 1, "同一値の等価判定に成功。");
         assert_eq!(
             buf1.ct_eq(&buf3).unwrap_u8(),
             0,
-            "不一致値の定数時間等価判定に成功。"
+            "不一致値の等価判定に成功。"
         );
     }
 

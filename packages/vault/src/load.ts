@@ -35,6 +35,9 @@ export type VaultModuleSource =
  *
  * - `fetchFailed`: 取得に失敗した。通信の失敗、ハッシュの不一致、成功以外の HTTP の状態、本文の読み出しの失敗を含む。
  * - `invalidModule`: Wasm としてコンパイルできないか、`profile-vault` のインポートとエクスポートを持たない。
+ *   ページの CSP の `script-src` に `'wasm-unsafe-eval'` が無く、ブラウザがコンパイルを拒否した場合も、このコードになる。
+ *   ブラウザは拒否を `WebAssembly.CompileError` として送出するため、不正なモジュールと区別できない。
+ *   原因が CSP かは、ブラウザの開発者ツールのコンソールに出る CSP の違反の報告で確かめる。
  */
 export type VaultLoadErrorCode = "fetchFailed" | "invalidModule";
 

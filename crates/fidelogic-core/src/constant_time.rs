@@ -1,6 +1,6 @@
 //! # 定数時間演算モジュール。
 //!
-//! タイミング攻撃の手掛かりを減らすための、定数時間の等価判定と条件選択のヘルパーを提供する。
+//! タイミング攻撃の手掛かりを減らすための、等価判定と条件選択のヘルパーを提供する。
 //! `subtle` クレートを使い、内容に依存する分岐と早期リターン (Short-Circuiting) を避けて書く。
 //!
 //! ソースの書き方だけでは、生成される命令列は決まらない。
@@ -11,7 +11,7 @@ use subtle::{
     Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeGreater, ConstantTimeLess,
 };
 
-/// 2つのバイトスライスが等価であるかを定数時間で判定する。
+/// 2つのバイトスライスが等価であるかを、内容で分岐しない書き方で判定する。
 ///
 /// 認証タグ、トークン、ハッシュ値等の比較で早期リターン (Short-Circuiting) をせず、
 /// 一致するバイト数が所要時間に現れることを避ける。
@@ -32,10 +32,10 @@ pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> Choice {
     let len_a = a.len();
     let len_b = b.len();
 
-    // 長さの定数時間等価判定
+    // 長さの等価判定 (内容で分岐しない書き方)。
     let len_match = (len_a as u64).ct_eq(&(len_b as u64));
 
-    // 早期リターンを排除するため、max(len_a, len_b) の走査長を定数時間で決定
+    // 早期リターンを避けるため、max(len_a, len_b) の走査長を、内容で分岐しない書き方で決める。
     let a_gt_b = (len_a as u64).ct_gt(&(len_b as u64));
     let max_len = ct_select(a_gt_b, len_a as u64, len_b as u64) as usize;
 
@@ -55,7 +55,7 @@ pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> Choice {
         let valid_a = i_u64.ct_lt(&(len_a as u64));
         let valid_b = i_u64.ct_lt(&(len_b as u64));
 
-        // 境界外アクセスの防止: 有効範囲外ならダミーインデックス 0 を定数時間選択
+        // 境界外アクセスの防止: 有効範囲外ならダミーインデックス 0 を、内容で分岐しない書き方で選ぶ。
         let idx_a = ct_select(valid_a, i_u64, 0u64) as usize;
         let idx_b = ct_select(valid_b, i_u64, 0u64) as usize;
 
@@ -74,7 +74,7 @@ pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> Choice {
     len_match & bytes_match
 }
 
-/// 2つのバイトスライスが等価であるかを定数時間で判定し、`bool` 値として返す。
+/// 2つのバイトスライスが等価であるかを、内容で分岐しない書き方で判定し、`bool` 値として返す。
 ///
 /// [`ct_eq_bytes`] の結果を `bool` に変換した利便性ヘルパー。
 #[inline]
@@ -83,7 +83,7 @@ pub fn ct_eq_bytes_bool(a: &[u8], b: &[u8]) -> bool {
     ct_eq_bytes(a, b).into()
 }
 
-/// 32バイト固定長バイト列の等価性を定数時間で判定する。
+/// 32バイト固定長バイト列の等価性を、内容で分岐しない書き方で判定する。
 ///
 /// 32 バイトの値 (結合ダイジェストなど) の照合向けに、
 /// ループを使わず、直線的なビット演算で比べる。
@@ -128,10 +128,10 @@ pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> Choice {
     diff.ct_eq(&0u8)
 }
 
-/// 固定長バイト配列 (`N` バイト) の等価性を定数時間で判定する。
+/// 固定長バイト配列 (`N` バイト) の等価性を、内容で分岐しない書き方で判定する。
 ///
 /// 型システムにより両配列の長さ `N` がコンパイル時に一致しているため、
-/// 可変長スライス向けの長さ比較や境界選択オーバーヘッドを排除した定数時間ループを実行する。
+/// 可変長スライス向けの長さの比較と境界の選択を省き、内容で分岐しない書き方のループで比べる。
 #[inline]
 #[must_use]
 pub fn ct_eq_array<const N: usize>(a: &[u8; N], b: &[u8; N]) -> Choice {
@@ -142,10 +142,10 @@ pub fn ct_eq_array<const N: usize>(a: &[u8; N], b: &[u8; N]) -> Choice {
     diff.ct_eq(&0u8)
 }
 
-/// 条件 `condition` に応じて定数時間で値を選択するヘルパー。
+/// 条件 `condition` に応じて、内容で分岐しない書き方で値を選択するヘルパー。
 ///
 /// `condition` が真 (`Choice(1)`) の場合は `true_val` を、
-/// 偽 (`Choice(0)`) の場合は `false_val` を定数時間で返す。
+/// 偽 (`Choice(0)`) の場合は `false_val` を返す。
 ///
 /// # Behavior
 /// 内部で [`subtle::ConditionallySelectable::conditional_select`] を呼び出し、
@@ -156,10 +156,10 @@ pub fn ct_select<T: ConditionallySelectable>(condition: Choice, true_val: T, fal
     T::conditional_select(&false_val, &true_val, condition)
 }
 
-/// 条件 `condition` に応じてスライスの内容を定数時間で宛先 `dst` にコピーする。
+/// 条件 `condition` に応じて、スライスの内容を、内容で分岐しない書き方で宛先 `dst` にコピーする。
 ///
 /// `condition` が真 (`Choice(1)`) の場合は `true_src` を、
-/// 偽 (`Choice(0)`) の場合は `false_src` を `dst` に定数時間で書き込む。
+/// 偽 (`Choice(0)`) の場合は `false_src` を `dst` に書き込む。
 ///
 /// # Panics
 /// `dst`, `true_src`, `false_src` の長さが互いに異なる場合はパニックする。
@@ -181,7 +181,7 @@ pub fn ct_select_slice(condition: Choice, dst: &mut [u8], true_src: &[u8], false
     }
 }
 
-/// 条件 `condition` に応じてスライス `src` の内容を宛先 `dst` に定数時間で条件付き代入する。
+/// 条件 `condition` に応じて、スライス `src` の内容を、内容で分岐しない書き方で宛先 `dst` に条件付き代入する。
 ///
 /// `condition` が真 (`Choice(1)`) の場合は `src` の各バイトが `dst` に上書き代入され、
 /// 偽 (`Choice(0)`) の場合は `dst` の元の値がそのまま維持される。
@@ -395,7 +395,7 @@ mod tests {
         assert_eq!(k1.ct_eq(&SecretBytes::new(k_head_diff)).unwrap_u8(), 0);
         assert_eq!(k1.ct_eq(&SecretBytes::new(k_tail_diff)).unwrap_u8(), 0);
 
-        // N = 64 の汎用配列サイズでも定数時間比較が正しく機能する。
+        // N = 64 の汎用配列サイズでも、比較の結果が正しい。
         let wide_a = [0x77u8; 64];
         let mut wide_b = [0x77u8; 64];
         assert_eq!(ct_eq_array(&wide_a, &wide_b).unwrap_u8(), 1);

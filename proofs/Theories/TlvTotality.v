@@ -37,7 +37,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    補題 2: 任意長バイト列に対し tlv_deserialize_header は必ず Ok または Fail_ で停止する(全域性)。 *)
+    補題 2: 任意長バイト列に対し tlv_deserialize_header の結果は Ok か Fail_ のどちらかである (result 型の定義から従う。失敗しないことは示さない)。 *)
 Lemma tlv_deserialize_header_totality :
   forall (bytes : slice u8),
     (exists (res : core_result_Result_t (tlv_VaultHeader_t * (slice u8)) tlv_VaultError_t),
@@ -119,7 +119,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    補題 6: 任意長バイト列に対し tlv_deserialize_slot_entry は必ず Ok または Fail_ で停止する(全域性)。 *)
+    補題 6: 任意長バイト列に対し tlv_deserialize_slot_entry の結果は Ok か Fail_ のどちらかである (result 型の定義から従う。失敗しないことは示さない)。 *)
 Lemma tlv_deserialize_slot_entry_totality :
   forall (bytes : slice u8),
     (exists (res : core_result_Result_t (tlv_KekSlotEntry_t * (slice u8)) tlv_VaultError_t),
@@ -134,7 +134,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    補題 7: 任意長バイト列に対し tlv_deserialize_record は必ず Ok または Fail_ で停止する(全域性)。 *)
+    補題 7: 任意長バイト列に対し tlv_deserialize_record の結果は Ok か Fail_ のどちらかである (result 型の定義から従う。失敗しないことは示さない)。 *)
 Lemma tlv_deserialize_record_totality :
   forall (bytes : slice u8),
     (exists (res : core_result_Result_t (tlv_TlvRecord_t * (slice u8)) tlv_VaultError_t),
@@ -254,8 +254,8 @@ Proof.
 Qed.
 
 (** [SPEC]
-    補題 8 (全域性): スロット数 n に対する構造帰納法により、
-    tlv_deserialize_slots は必ず Ok または Fail_ で停止する(全域性)。 *)
+    補題 8: スロット数 n に対する構造帰納法により、
+    tlv_deserialize_slots の結果は Ok か Fail_ のどちらかである (失敗しないことは示さない)。 *)
 Lemma tlv_deserialize_slots_totality :
   forall (n : nat) (bytes : slice u8),
     (exists (res : core_result_Result_t (list tlv_KekSlotEntry_t * slice u8) tlv_VaultError_t),
@@ -329,8 +329,8 @@ Proof.
 Qed.
 
 (** [SPEC]
-    補題 9 (全域性): レコード数 n に対する構造帰納法により、
-    tlv_deserialize_records は必ず Ok または Fail_ で停止する(全域性)。 *)
+    補題 9: レコード数 n に対する構造帰納法により、
+    tlv_deserialize_records の結果は Ok か Fail_ のどちらかである (失敗しないことは示さない)。 *)
 Lemma tlv_deserialize_records_totality :
   forall (n : nat) (bytes : slice u8),
     (exists (res : core_result_Result_t (list tlv_TlvRecord_t * slice u8) tlv_VaultError_t),

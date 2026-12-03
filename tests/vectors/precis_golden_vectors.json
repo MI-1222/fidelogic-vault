@@ -8,7 +8,7 @@
   ],
   "formal_model": "proofs/Theories/PrecisProfile.v",
   "rust_implementation": "crates/fidelogic-core/src/precis.rs",
-  "vector_count": 124,
+  "vector_count": 144,
   "vectors": [
     {
       "id": "rocq_golden_00_ascii_mixed",
@@ -3003,6 +3003,452 @@
           "codepoint": 1114112
         }
       }
+    },
+    {
+      "id": "rfc8265_sec3_3_width_mapping_fullwidth",
+      "category": "width_mapping",
+      "source": "RFC 8265 Section 3.3 / RFC 7564 Section 5.2.1",
+      "description": "Fullwidth Latin '\uff21\uff4c\uff49\uff43\uff45' (U+FF21..): mapped to 'alice' by width mapping and lowercase in UsernameCaseMapped, preserved in OpaqueString.",
+      "input": {
+        "codepoints": [65313, 65356, 65353, 65347, 65349],
+        "utf8": "\uff21\uff4c\uff49\uff43\uff45"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [97, 108, 105, 99, 101],
+        "utf8": "alice",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [65313, 65356, 65353, 65347, 65349],
+        "utf8": "\uff21\uff4c\uff49\uff43\uff45",
+        "error": null
+      }
+    },
+    {
+      "id": "width_halfwidth_katakana_voiced_mark",
+      "category": "width_mapping",
+      "source": "RFC 8265 Section 3.3.1 (width mapping)",
+      "description": "Halfwidth katakana KA + halfwidth voiced sound mark: the mark maps to U+3099 and composes into U+30AC in UsernameCaseMapped.",
+      "input": {
+        "codepoints": [65398, 65438],
+        "utf8": "\uff76\uff9e"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [12460],
+        "utf8": "\u30ac",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [65398, 65438],
+        "utf8": "\uff76\uff9e",
+        "error": null
+      }
+    },
+    {
+      "id": "width_halfwidth_katakana_semi_voiced_mark",
+      "category": "width_mapping",
+      "source": "RFC 8265 Section 3.3.1 (width mapping)",
+      "description": "Halfwidth katakana HA + halfwidth semi-voiced sound mark: the mark maps to U+309A and composes into U+30D1 in UsernameCaseMapped.",
+      "input": {
+        "codepoints": [65418, 65439],
+        "utf8": "\uff8a\uff9f"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [12497],
+        "utf8": "\u30d1",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [65418, 65439],
+        "utf8": "\uff8a\uff9f",
+        "error": null
+      }
+    },
+    {
+      "id": "width_ideographic_space_becomes_ascii_space",
+      "category": "width_mapping",
+      "source": "RFC 8265 Section 3.3.1 (width mapping)",
+      "description": "Ideographic space U+3000 maps to U+0020 by width mapping and is then rejected in UsernameCaseMapped; OpaqueString maps it to U+0020 and accepts it.",
+      "input": {
+        "codepoints": [97, 12288, 98],
+        "utf8": "a\u3000b"
+      },
+      "username_case_mapped": {
+        "status": "err",
+        "codepoints": null,
+        "utf8": null,
+        "error": {
+          "kind": "DisallowedCodePoint",
+          "codepoint": 32
+        }
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [97, 32, 98],
+        "utf8": "a b",
+        "error": null
+      }
+    },
+    {
+      "id": "width_fullwidth_letter_with_combining_mark",
+      "category": "width_mapping",
+      "source": "RFC 8265 Section 3.3.1 (width mapping)",
+      "description": "Fullwidth '\uff25' + U+0301: width mapping, lowercase and NFC give U+00E9 in UsernameCaseMapped; OpaqueString keeps the input.",
+      "input": {
+        "codepoints": [65317, 769],
+        "utf8": "\uff25\u0301"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [233],
+        "utf8": "\u00e9",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [65317, 769],
+        "utf8": "\uff25\u0301",
+        "error": null
+      }
+    },
+    {
+      "id": "full_nfc_decomposed_kana",
+      "category": "full_nfc",
+      "source": "RFC 8265 Section 3.3.1 (NFC) / UAX #15",
+      "description": "Hiragana KA + combining voiced sound mark composes into U+304C in both profiles (the bounded model does not compose it).",
+      "input": {
+        "codepoints": [12363, 12441],
+        "utf8": "\u304b\u3099"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [12364],
+        "utf8": "\u304c",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [12364],
+        "utf8": "\u304c",
+        "error": null
+      }
+    },
+    {
+      "id": "full_nfc_reorders_and_composes_marks",
+      "category": "full_nfc",
+      "source": "RFC 8265 Section 3.3.1 (NFC) / UAX #15",
+      "description": "'a' + dot below + circumflex: canonical ordering and composition give U+1EAD in both profiles.",
+      "input": {
+        "codepoints": [97, 803, 770],
+        "utf8": "a\u0323\u0302"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [7853],
+        "utf8": "\u1ead",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [7853],
+        "utf8": "\u1ead",
+        "error": null
+      }
+    },
+    {
+      "id": "full_nfc_latin_breve",
+      "category": "full_nfc",
+      "source": "RFC 8265 Section 3.3.1 (NFC) / UAX #15",
+      "description": "'a' + combining breve composes into U+0103 in both profiles (outside the bounded model).",
+      "input": {
+        "codepoints": [97, 774],
+        "utf8": "a\u0306"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [259],
+        "utf8": "\u0103",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [259],
+        "utf8": "\u0103",
+        "error": null
+      }
+    },
+    {
+      "id": "lowercase_kelvin_sign",
+      "category": "lowercase_table",
+      "source": "RFC 8265 Section 3.3.1 (lowercase) / UnicodeData.txt 18.0.0",
+      "description": "KELVIN SIGN U+212A: lowercase gives 'k' in UsernameCaseMapped; OpaqueString applies NFC and gives 'K'.",
+      "input": {
+        "codepoints": [8490],
+        "utf8": "\u212a"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [107],
+        "utf8": "k",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [75],
+        "utf8": "K",
+        "error": null
+      }
+    },
+    {
+      "id": "lowercase_angstrom_sign",
+      "category": "lowercase_table",
+      "source": "RFC 8265 Section 3.3.1 (lowercase) / UnicodeData.txt 18.0.0",
+      "description": "ANGSTROM SIGN U+212B: lowercase gives U+00E5 in UsernameCaseMapped; OpaqueString applies NFC and gives U+00C5.",
+      "input": {
+        "codepoints": [8491],
+        "utf8": "\u212b"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [229],
+        "utf8": "\u00e5",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [197],
+        "utf8": "\u00c5",
+        "error": null
+      }
+    },
+    {
+      "id": "lowercase_ohm_sign",
+      "category": "lowercase_table",
+      "source": "RFC 8265 Section 3.3.1 (lowercase) / UnicodeData.txt 18.0.0",
+      "description": "OHM SIGN U+2126: lowercase gives U+03C9 in UsernameCaseMapped; OpaqueString applies NFC and gives U+03A9.",
+      "input": {
+        "codepoints": [8486],
+        "utf8": "\u2126"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [969],
+        "utf8": "\u03c9",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [937],
+        "utf8": "\u03a9",
+        "error": null
+      }
+    },
+    {
+      "id": "lowercase_latin_extended_a",
+      "category": "lowercase_table",
+      "source": "RFC 8265 Section 3.3.1 (lowercase) / UnicodeData.txt 18.0.0",
+      "description": "Latin Extended-A capital U+0100 (outside the bounded model) maps to U+0101.",
+      "input": {
+        "codepoints": [256],
+        "utf8": "\u0100"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [257],
+        "utf8": "\u0101",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [256],
+        "utf8": "\u0100",
+        "error": null
+      }
+    },
+    {
+      "id": "lowercase_cyrillic_io",
+      "category": "lowercase_table",
+      "source": "RFC 8265 Section 3.3.1 (lowercase) / UnicodeData.txt 18.0.0",
+      "description": "Cyrillic capital IO U+0401 (outside the bounded model) maps to U+0451.",
+      "input": {
+        "codepoints": [1025],
+        "utf8": "\u0401"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [1105],
+        "utf8": "\u0451",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [1025],
+        "utf8": "\u0401",
+        "error": null
+      }
+    },
+    {
+      "id": "lowercase_armenian",
+      "category": "lowercase_table",
+      "source": "RFC 8265 Section 3.3.1 (lowercase) / UnicodeData.txt 18.0.0",
+      "description": "Armenian capital AYB U+0531 maps to U+0561.",
+      "input": {
+        "codepoints": [1329],
+        "utf8": "\u0531"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [1377],
+        "utf8": "\u0561",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [1329],
+        "utf8": "\u0531",
+        "error": null
+      }
+    },
+    {
+      "id": "lowercase_georgian_mtavruli",
+      "category": "lowercase_table",
+      "source": "RFC 8265 Section 3.3.1 (lowercase) / UnicodeData.txt 18.0.0",
+      "description": "Georgian Mtavruli capital AN U+1C90 maps to U+10D0.",
+      "input": {
+        "codepoints": [7312],
+        "utf8": "\u1c90"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [4304],
+        "utf8": "\u10d0",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [7312],
+        "utf8": "\u1c90",
+        "error": null
+      }
+    },
+    {
+      "id": "lowercase_deseret_supplementary_plane",
+      "category": "lowercase_table",
+      "source": "RFC 8265 Section 3.3.1 (lowercase) / UnicodeData.txt 18.0.0",
+      "description": "Deseret capital LONG I U+10400 (supplementary plane) maps to U+10428.",
+      "input": {
+        "codepoints": [66560],
+        "utf8": "\ud801\udc00"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [66600],
+        "utf8": "\ud801\udc28",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [66560],
+        "utf8": "\ud801\udc00",
+        "error": null
+      }
+    },
+    {
+      "id": "lowercase_dotted_capital_i_uses_simple_mapping",
+      "category": "lowercase_table",
+      "source": "RFC 8265 Section 3.3.1 (lowercase) / UnicodeData.txt 18.0.0",
+      "description": "U+0130 maps to 'i' by the simple lowercase mapping; the full mapping (i + U+0307) is not used.",
+      "input": {
+        "codepoints": [304],
+        "utf8": "\u0130"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [105],
+        "utf8": "i",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [304],
+        "utf8": "\u0130",
+        "error": null
+      }
+    },
+    {
+      "id": "lowercase_titlecase_letter",
+      "category": "lowercase_table",
+      "source": "RFC 8265 Section 3.3.1 (lowercase) / UnicodeData.txt 18.0.0",
+      "description": "Titlecase digraph U+01C5 maps to U+01C6.",
+      "input": {
+        "codepoints": [453],
+        "utf8": "\u01c5"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [454],
+        "utf8": "\u01c6",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [453],
+        "utf8": "\u01c5",
+        "error": null
+      }
+    },
+    {
+      "id": "lowercase_greek_final_sigma_is_not_context_sensitive",
+      "category": "lowercase_table",
+      "source": "RFC 8265 Section 3.3.1 (lowercase) / UnicodeData.txt 18.0.0",
+      "description": "Greek capital sigma at the end of a word maps to U+03C3 (not the final sigma U+03C2), because the mapping is one-to-one and context-free.",
+      "input": {
+        "codepoints": [927, 916, 933, 931, 931, 917, 933, 931],
+        "utf8": "\u039f\u0394\u03a5\u03a3\u03a3\u0395\u03a5\u03a3"
+      },
+      "username_case_mapped": {
+        "status": "ok",
+        "codepoints": [959, 948, 965, 963, 963, 949, 965, 963],
+        "utf8": "\u03bf\u03b4\u03c5\u03c3\u03c3\u03b5\u03c5\u03c3",
+        "error": null
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [927, 916, 933, 931, 931, 917, 933, 931],
+        "utf8": "\u039f\u0394\u03a5\u03a3\u03a3\u0395\u03a5\u03a3",
+        "error": null
+      }
+    },
+    {
+      "id": "non_ascii_space_nbsp",
+      "category": "disallowed_space",
+      "source": "RFC 8265 Section 4.2.2",
+      "description": "Non-breaking space U+00A0 between 'pass' and 'word': rejected in UsernameCaseMapped, mapped to U+0020 in OpaqueString.",
+      "input": {
+        "codepoints": [112, 97, 115, 115, 160, 119, 111, 114, 100],
+        "utf8": "pass\u00a0word"
+      },
+      "username_case_mapped": {
+        "status": "err",
+        "codepoints": null,
+        "utf8": null,
+        "error": {
+          "kind": "DisallowedCodePoint",
+          "codepoint": 160
+        }
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [112, 97, 115, 115, 32, 119, 111, 114, 100],
+        "utf8": "pass word",
+        "error": null
+      }
     }
   ],
   "rfc_extended_reference_vectors": [
@@ -3035,36 +3481,6 @@
         "reason": "U+221E (Sm) is disallowed in IdentifierClass (RFC 7564 Section 4.2.3)."
       },
       "current_model_scope": "out_of_scope_unicode_category_table"
-    },
-    {
-      "id": "rfc8265_sec3_3_width_mapping_fullwidth",
-      "source": "RFC 8265 Section 3.3 / RFC 7564 Section 5.2.1",
-      "description": "Fullwidth Latin '\uff21\uff4c\uff49\uff43\uff45' (U+FF21..): mapped to 'alice' via Width Mapping in full UsernameCaseMapped, preserved in OpaqueString.",
-      "input": {
-        "codepoints": [65313, 65356, 65353, 65347, 65349],
-        "utf8": "\uff21\uff4c\uff49\uff43\uff45"
-      },
-      "rfc_full_expected": {
-        "username_case_mapped": "ok:alice",
-        "opaque_string": "ok:\uff21\uff4c\uff49\uff43\uff45",
-        "reason": "RFC 8265 Section 3.3 applies width mapping before case mapping."
-      },
-      "current_model_scope": "out_of_scope_width_mapping"
-    },
-    {
-      "id": "rfc8265_sec4_2_non_ascii_space_nbsp",
-      "source": "RFC 8265 Section 4.2.2",
-      "description": "Non-breaking space U+00A0 in 'pass\\u00A0word': mapped to U+0020 in full OpaqueString, disallowed in full UsernameCaseMapped.",
-      "input": {
-        "codepoints": [112, 97, 115, 115, 160, 119, 111, 114, 100],
-        "utf8": "pass\u00a0word"
-      },
-      "rfc_full_expected": {
-        "username_case_mapped": "err",
-        "opaque_string": "ok:pass word",
-        "reason": "RFC 8265 Section 4.2.2 maps Unicode Zs spaces to ASCII U+0020."
-      },
-      "current_model_scope": "out_of_scope_zs_space_mapping"
     }
   ]
 }

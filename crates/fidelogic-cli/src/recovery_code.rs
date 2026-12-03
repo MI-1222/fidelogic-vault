@@ -87,7 +87,7 @@ impl RecoveryCode {
 
     /// 入力が、正準形の末尾の 5 文字と一致するかを返す。
     ///
-    /// 利用者がコードを控えたことの確認に使う。解釈と比較は [`fidelogic_core::recovery_code_matches_suffix`] のとおりである。
+    /// コードの控えの確認 (末尾の再入力) に使う。一致しても、控えたかどうかまでは確かめられない。解釈と比較は [`fidelogic_core::recovery_code_matches_suffix`] のとおりである。
     ///
     /// # Args
     ///

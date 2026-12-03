@@ -1,7 +1,7 @@
 (** * Fidelogic プロジェクト共通 Ltac 証明タクティック。 *)
 (** [SPEC]
-    本モジュールは `.agent/skills/rocq-ltac-*` スタイルガイドに準拠し、
-    コンテキストの清浄性 (Context Cleanliness) や決定論的自動化階層を提供する。 *)
+    本モジュールは、Pure Vanilla Ltac で書いた共通タクティックを提供する。
+    コンテキストの整理 (Context Cleanliness) と、探索の深さを制限した自動化 (safe_auto, safe_eauto) を含む。 *)
 
 From Stdlib Require Import Lia.
 From Stdlib Require Import List.

@@ -27,7 +27,7 @@
     "module": "Fidelogic.Theories.TlvTotality",
     "theorem": "tlv_deserialize_header_totality",
     "allow_aeneas_axioms": true,
-    "description": "任意長バイト列に対し tlv_deserialize_header は必ず Ok または Fail_ で停止する(全域性)"
+    "description": "任意長バイト列に対し tlv_deserialize_header の結果は Ok か Fail_ のどちらかである (失敗しないことは示さない)"
   },
   {
     "module": "Fidelogic.Theories.TlvTotality",
@@ -51,13 +51,13 @@
     "module": "Fidelogic.Theories.TlvTotality",
     "theorem": "tlv_deserialize_slots_totality",
     "allow_aeneas_axioms": true,
-    "description": "スロット数 n に対する構造帰納法により、tlv_deserialize_slots は必ず Ok または Fail_ で停止する(全域性)"
+    "description": "スロット数 n に対する構造帰納法により、tlv_deserialize_slots の結果は Ok か Fail_ のどちらかである (失敗しないことは示さない)"
   },
   {
     "module": "Fidelogic.Theories.TlvTotality",
     "theorem": "tlv_deserialize_records_totality",
     "allow_aeneas_axioms": true,
-    "description": "レコード数 n に対する構造帰納法により、tlv_deserialize_records は必ず Ok または Fail_ で停止する(全域性)"
+    "description": "レコード数 n に対する構造帰納法により、tlv_deserialize_records の結果は Ok か Fail_ のどちらかである (失敗しないことは示さない)"
   },
   {
     "module": "Fidelogic.Theories.TlvTotality",
@@ -879,7 +879,7 @@
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "case_fold_idempotent",
     "allow_aeneas_axioms": false,
-    "description": "単一コードポイントに対するCase Folding写像関数の不動点性(冪等性)補題"
+    "description": "単一コードポイントに対する小文字化写像関数の不動点性(冪等性)補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
@@ -891,37 +891,37 @@
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "folded_code_point_allowed",
     "allow_aeneas_axioms": false,
-    "description": "Case Folding写像後の小文字領域コードポイントに対する許可性(非禁止性)補題"
+    "description": "小文字化写像後の小文字領域コードポイントに対する許可性(非禁止性)補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "case_fold_preserves_allowed",
     "allow_aeneas_axioms": false,
-    "description": "許可コードポイントに対するCase Folding写像の許可性保存補題"
+    "description": "許可コードポイントに対する小文字化写像の許可性保存補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "case_fold_preserves_allowed_prop",
     "allow_aeneas_axioms": false,
-    "description": "許可コードポイント命題に対するCase Folding写像の不変性補題"
+    "description": "許可コードポイント命題に対する小文字化写像の不変性補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "case_fold_string_length",
     "allow_aeneas_axioms": false,
-    "description": "文字列に対するCase Folding写像適用時の長さ不変補題"
+    "description": "文字列に対する小文字化写像適用時の長さ不変補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "case_fold_string_idempotent",
     "allow_aeneas_axioms": false,
-    "description": "文字列に対するCase Folding写像の不動点性(冪等性)補題"
+    "description": "文字列に対する小文字化写像の不動点性(冪等性)補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "all_allowed_folded",
     "allow_aeneas_axioms": false,
-    "description": "文字列中の全文字許可性に対するCase Folding写像適用後の許可性保存補題"
+    "description": "文字列中の全文字許可性に対する小文字化写像適用後の許可性保存補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
@@ -951,7 +951,7 @@
     "module": "Fidelogic.Theories.PrecisProfile",
     "theorem": "username_case_mapped_no_disallowed",
     "allow_aeneas_axioms": false,
-    "description": "正準化成功時における出力文字列の全文字非禁止性保証定理"
+    "description": "正準化成功時における出力文字列の全文字非禁止性補題"
   },
   {
     "module": "Fidelogic.Theories.PrecisProfile",
@@ -1707,7 +1707,7 @@
     "module": "Fidelogic.Theories.NonInterference",
     "theorem": "auth_non_interference",
     "allow_aeneas_axioms": false,
-    "description": "認証評価関数に対する完全非干渉性主定理"
+    "description": "認証評価関数に対する非干渉性主定理"
   },
   {
     "module": "Fidelogic.Theories.NonInterference",

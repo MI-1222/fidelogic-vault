@@ -1,10 +1,10 @@
 //! # 楕円曲線暗号モジュール (Curve25519 / Ristretto255)
 //!
-//! `curve25519-dalek` クレートを用いた、フットプリント最小化楕円曲線演算エンジンを提供する。
+//! `curve25519-dalek` クレートを用いた、サイズを抑えた楕円曲線演算を提供する。
 //! `precomputed-tables` フィーチャーを明示的に除外 (`default-features = false`) し、
-//! 約400KBの静的ルックアップテーブルをデータセクションから完全に排除した構成をとる。
+//! 約400KBの静的ルックアップテーブルをデータセクションに含めない構成をとる。
 //! これにより、ベースポイント乗算は可変ベースポイント乗算アルゴリズムへ動的にフォールバックし、
-//! 極小のバイナリフットプリントを維持しつつ、楕円曲線演算を行う。
+//! バイナリのサイズを抑えて、楕円曲線演算を行う。
 
 pub use curve25519_dalek::constants::{ED25519_BASEPOINT_POINT, RISTRETTO_BASEPOINT_POINT};
 pub use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
@@ -204,7 +204,7 @@ pub fn x25519_basepoint_mul(secret_key: &SecretBytes<32>) -> X25519PublicKey {
 /// 共有秘密 ([`X25519SharedSecret`]) を導出する。
 /// 秘密鍵・公開鍵・共有秘密を型レベルで区別し、引数順序の取り違えや鍵種別の誤用を起こしにくくする。
 /// RFC 7748 Section 6.1 を参照し、低位数点に由来する全ゼロの出力を拒否するため、
-/// 導出された共有秘密が全ゼロ (All-zero output) であるかを定数時間で検証する。
+/// 導出された共有秘密が全ゼロ (All-zero output) であるかを、内容で分岐しない書き方で検証する。
 /// 全ゼロが検出された場合は処理を中断し、[`CryptoError::InvalidParameter`] を返却する。
 /// 正常に導出された共有秘密は、破棄時にゼロ消去される [`X25519SharedSecret`] でラップして返却する。
 ///

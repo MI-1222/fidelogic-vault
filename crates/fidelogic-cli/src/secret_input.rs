@@ -27,7 +27,7 @@
 //! ## 中断
 //!
 //! [`read_password`] は [`InterruptWatcher`] を受け取る。中断のシグナルを受けた場合は、
-//! 端末属性を元に戻し、読み込み途中の内容を消去して [`SecretInputError::Interrupted`] を返す。
+//! 端末属性を元に戻し、[`SecretInputError::Interrupted`] を返す。読み込み途中の内容は、入力用のバッファの破棄で消去する。
 //! 呼び出し側は、返った秘密を破棄し終えるまで [`InterruptWatcher`] を保持する。
 //! [`InterruptWatcher::set_idle_limit`] を設定している場合、上限の間に入力が進まなければ、
 //! 同じ後始末をして [`TtyError::IdleTimeout`] を返す。

@@ -15,3 +15,7 @@ See [Scope of Assurance](docs/assurance-scope.md) (in Japanese) for how each pro
 See the [SDK Integration Guide](docs/sdk-integration.md) (in Japanese) for what an application must do when embedding the SDK in a browser app (CSP, Trusted Types, SRI, COOP / COEP, handling of plaintext, storage and locking).
 
 See [Reproducible Build of Distributed Artifacts](docs/reproducible-build.md) (in Japanese) for how to rebuild the distributed `vault.wasm` and npm package from source and compare them.
+
+## License
+
+Released under the [MIT License](LICENSE).

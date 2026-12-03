@@ -1,8 +1,9 @@
 [package]
 name = "fidelogic-wasm"
 description = "WebAssembly bindings for fidelogic-vault"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 
 [lib]
@@ -17,8 +18,11 @@ ci-inspection = ["fidelogic-core/ci-inspection"]
 
 [dependencies]
 fidelogic-core = { workspace = true }
-dlmalloc = { workspace = true }
 aquamarine = { workspace = true }
+
+# グローバルアロケータは wasm32 向けのビルドだけで使う。ネイティブ向けのビルドでは未使用の依存になる。
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+dlmalloc = { workspace = true }
 
 [dev-dependencies]
 fidelogic-core = { workspace = true, features = ["test-hooks"] }
