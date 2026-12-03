@@ -8,7 +8,7 @@
 //! - 制御端末 ([`Terminal`])。標準入力ではなく `/dev/tty` を開き、エコーと行入力モードを止めて読み込む ([`HiddenInput`])。
 //! - 非対話の入力元 ([`InputStream`])。引き継いだファイル記述子、権限を検査したパスワードファイル、メモのファイル。
 //! - 対話モードのコマンドの入力元 ([`InputStream::commands`])。
-//! - 入出力の中断と無操作の上限。入力の読み込みと端末への書き込みは、[`InterruptWatcher`] と合わせて待機する。
+//! - 入出力の中断と無操作の上限。入力の読み込み、端末への書き込み、待てる出力先への書き込み ([`WaitableOutput`]) は、[`InterruptWatcher`] と合わせて待機する。
 //! - バッファを持たない標準出力 ([`standard_output`])。
 //!
 //! ## 行入力モードを止める理由
@@ -40,7 +40,7 @@
 
 use core::fmt;
 use std::fs::{File, Metadata, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -416,6 +416,81 @@ fn open_input_file(path: &Path, step: TtyStep) -> Result<(File, Metadata), TtyEr
 /// 記述子を複製できない場合。
 pub fn standard_output() -> io::Result<File> {
     io::stdout().as_fd().try_clone_to_owned().map(File::from)
+}
+
+/// 待ってから出力先へ書く 1 回の書き込みの、最大のバイト数。
+///
+/// POSIX が保証する `PIPE_BUF` の最小値である。パイプは、書き込める状態と報告した後、
+/// この大きさまでの書き込みを待たずに受け付ける。
+const MAX_WAITED_WRITE_LEN: usize = 512;
+
+/// 待った書き込みの結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputProgress {
+    /// 書き込んだバイト数。
+    Written(usize),
+    /// 書き込む前に、中断のシグナルを受けた。
+    Interrupted,
+    /// 書き込める状態になる前に、無操作の時間が上限に達した。
+    IdleTimeout,
+}
+
+/// 書き込める状態になるまで、中断と無操作の上限を見ながら待てる出力先。
+///
+/// 読み手が止まった出力先への書き込みは、既定では戻らなくなり、中断のシグナルと無操作の上限が働かない。
+/// 待てる出力先は、書き込みの前に [`InterruptWatcher`] と合わせて待つ。
+pub trait WaitableOutput: Write {
+    /// 書き込める状態になるまで待ち、`buffer` の先頭から 1 回に限って書く。
+    ///
+    /// 書き込むのは、512 バイトまでである。呼び出し側は、書き込んだ分を除いて呼び直す。
+    /// 既定の実装は待たずに書く。メモリなど、読み手を持たない出力先に使う。
+    ///
+    /// # Errors
+    ///
+    /// 待機または書き込みに失敗した場合。
+    fn write_waiting(
+        &mut self,
+        buffer: &[u8],
+        _watcher: &InterruptWatcher,
+    ) -> io::Result<OutputProgress> {
+        self.write(buffer).map(OutputProgress::Written)
+    }
+}
+
+impl WaitableOutput for Vec<u8> {}
+
+impl WaitableOutput for File {
+    /// 記述子の設定は変えない。標準出力の記述子は、シェルなどと開いたファイルを共有するためである。
+    ///
+    /// 待つ前に空きを確かめ、1 回の書き込みを 512 バイトまでに分けて、書き込みが戻らなくなることを避ける。
+    /// 端末は空きの大きさを保証しないため、空きがわずかな状態では、書き込みが待つことがある。
+    fn write_waiting(
+        &mut self,
+        buffer: &[u8],
+        watcher: &InterruptWatcher,
+    ) -> io::Result<OutputProgress> {
+        let descriptor = self.as_raw_fd();
+        let chunk = buffer
+            .get(..buffer.len().min(MAX_WAITED_WRITE_LEN))
+            .unwrap_or_default();
+        loop {
+            match watcher.wait(descriptor, Interest::Writable)? {
+                Wakeup::Ready => {}
+                Wakeup::Interrupted => return Ok(OutputProgress::Interrupted),
+                Wakeup::TimedOut => return Ok(OutputProgress::IdleTimeout),
+            }
+            match self.write(chunk) {
+                Ok(written) => return Ok(OutputProgress::Written(written)),
+                // 中断と、空きがまだ無い場合 (非ブロッキングの記述子) は、待機からやり直す。
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }
 
 /// 制御端末。

@@ -136,6 +136,7 @@ use crate::list::ListRequest;
 use crate::recover::RecoverRequest;
 use crate::rotate_key::RotateKeyRequest;
 use crate::set::SetRequest;
+use crate::sys::tty::WaitableOutput;
 use crate::unlock::UnlockRequest;
 
 /// 標準エラー出力のメッセージの先頭に付けるプログラム名。
@@ -171,6 +172,7 @@ pub fn run() -> ExitCode {
 ///
 /// - `args`: プログラム名を除いた引数の列。
 /// - `stdout`: ヘルプ、バージョン、サブコマンドの出力の書き込み先。
+///   `unlock` が書き込めない間も中断と無操作の上限を働かせるため、待てる出力先を求める。
 /// - `stderr`: エラーメッセージの書き込み先。
 ///
 /// # Returns
@@ -179,7 +181,7 @@ pub fn run() -> ExitCode {
 /// 引数の誤りは [`ExitCategory::Usage`]、サブコマンドの失敗は [`CliError::exit_category`] の値。
 pub fn run_with_args(
     args: &[OsString],
-    stdout: &mut impl Write,
+    stdout: &mut impl WaitableOutput,
     stderr: &mut impl Write,
 ) -> ExitCategory {
     match args::parse(args) {
@@ -206,7 +208,7 @@ pub fn run_with_args(
 /// サブコマンドの失敗を [`CliError`] で返す。
 fn execute(
     command_line: &CommandLine,
-    stdout: &mut impl Write,
+    stdout: &mut impl WaitableOutput,
     stderr: &mut impl Write,
 ) -> Result<(), CliError> {
     let vault = command_line.vault.as_deref();
@@ -340,6 +342,7 @@ mod tests {
 
     use super::{PROGRAM_NAME, run_with_args, write_error_line};
     use crate::exit::ExitCategory;
+    use crate::sys::tty::WaitableOutput;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -355,6 +358,8 @@ mod tests {
             Err(io::Error::from(io::ErrorKind::BrokenPipe))
         }
     }
+
+    impl WaitableOutput for BrokenPipe {}
 
     fn run_strs(
         args: &[&str],

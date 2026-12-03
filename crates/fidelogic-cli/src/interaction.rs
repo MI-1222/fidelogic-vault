@@ -1,7 +1,7 @@
 //! # 利用者とのやり取り (`interaction`)
 //!
 //! 複数のサブコマンドが使う、パスワードの入力、同意の確認、リカバリーキットの表示と控えの確認、
-//! 書き出した HTML の後始末、中断できる結果の出力、警告と結果の出力を置く。
+//! 書き出した HTML の後始末、中断できる結果の出力、読み手が止まった出力先を待つ書き込み、警告と結果の出力を置く。
 //! このモジュールは OS に依存しない。端末とファイルの操作は [`crate::sys`] が行う。
 //! 端末の表示の限界は、[`crate::init`] の説明を参照する。
 
@@ -17,7 +17,7 @@ use crate::recovery_kit::{screen_parts, write_html};
 use crate::secret_input::{PasswordSource, SecretInputError, read_password};
 use crate::sys::signal::InterruptWatcher;
 use crate::sys::storage::{DirectorySync, StorageError, write_new_private_file};
-use crate::sys::tty::Terminal;
+use crate::sys::tty::{OutputProgress, Terminal, WaitableOutput};
 
 /// 端末から新しいマスターパスワードを読み込むときのプロンプト。
 const NEW_PASSWORD_PROMPT: &str = "新しいマスターパスワード: ";
@@ -118,6 +118,59 @@ impl<W: Write, F: Fn() -> bool> Write for InterruptibleWriter<'_, W, F> {
 /// 中断で書き込みをやめたことを表す失敗。`write_all` が再試行しない種類にする。
 fn interrupted_output() -> std::io::Error {
     std::io::Error::other("中断のシグナルを受けたため、出力をやめました。")
+}
+
+/// 無操作の上限で書き込みをやめたことを表す失敗。`write_all` が再試行しない種類にする。
+fn idle_output() -> std::io::Error {
+    std::io::Error::other("無操作の時間が上限に達したため、出力をやめました。")
+}
+
+/// 読み手が止まった出力先でも、中断と無操作の上限が働くようにする書き込み先。
+///
+/// 書き込みの前に、出力先が書き込める状態になるまで [`InterruptWatcher`] と合わせて待つ。
+/// 中断のシグナルを受けた場合と、無操作の上限に達した場合は、書き込みを再試行されない失敗にする。
+/// 無操作の上限による失敗は、[`WaitingOutput::is_idle_timed_out`] で、他の書き込みの失敗と区別できる。
+/// 内部のバッファは持たない。
+pub(crate) struct WaitingOutput<'a, W> {
+    inner: &'a mut W,
+    watcher: &'a InterruptWatcher,
+    idle_timed_out: bool,
+}
+
+impl<'a, W: WaitableOutput> WaitingOutput<'a, W> {
+    /// `inner` へ書く値を作る。
+    pub(crate) fn new(inner: &'a mut W, watcher: &'a InterruptWatcher) -> Self {
+        Self {
+            inner,
+            watcher,
+            idle_timed_out: false,
+        }
+    }
+
+    /// 無操作の時間が上限に達して、書き込みをやめたかを返す。
+    pub(crate) const fn is_idle_timed_out(&self) -> bool {
+        self.idle_timed_out
+    }
+}
+
+impl<W: WaitableOutput> Write for WaitingOutput<'_, W> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if self.idle_timed_out {
+            return Err(idle_output());
+        }
+        match self.inner.write_waiting(buffer, self.watcher)? {
+            OutputProgress::Written(written) => Ok(written),
+            OutputProgress::Interrupted => Err(interrupted_output()),
+            OutputProgress::IdleTimeout => {
+                self.idle_timed_out = true;
+                Err(idle_output())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// 秘密を含みうる結果を、中断できる形で書き出す。
@@ -352,9 +405,13 @@ mod tests {
     use std::cell::Cell;
     use std::io::{self, Write};
 
-    use super::{InterruptibleWriter, is_consent, warn_if_directory_not_synced, write_output};
+    use super::{
+        InterruptibleWriter, WaitingOutput, is_consent, warn_if_directory_not_synced, write_output,
+    };
     use crate::error::CliError;
+    use crate::sys::signal::InterruptWatcher;
     use crate::sys::storage::DirectorySync;
+    use crate::sys::tty::{OutputProgress, WaitableOutput};
 
     type TestResult = Result<(), Box<dyn Error>>;
 
@@ -426,6 +483,61 @@ mod tests {
             );
             assert!(written.is_empty(), "{name}の後に書かないことの確認に失敗。");
         }
+    }
+
+    /// 用意した結果を順に返し、書き込みの要求の回数を数える出力先。
+    struct Scripted {
+        results: Vec<OutputProgress>,
+        calls: usize,
+    }
+
+    impl Write for Scripted {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl WaitableOutput for Scripted {
+        fn write_waiting(
+            &mut self,
+            _buffer: &[u8],
+            _watcher: &InterruptWatcher,
+        ) -> io::Result<OutputProgress> {
+            self.calls += 1;
+            Ok(self.results.remove(0))
+        }
+    }
+
+    /// 無操作の上限は、他の書き込みの失敗と区別でき、一度達した後は、出力先に要求せずに失敗すること。
+    #[test]
+    fn test_waiting_output_remembers_the_idle_timeout() -> TestResult {
+        // この単体テストだけが `InterruptWatcher` を作る。作成はプロセスで 1 つに限られる。
+        let watcher = InterruptWatcher::install()?;
+        let mut inner = Scripted {
+            results: vec![
+                OutputProgress::Written(3),
+                OutputProgress::Interrupted,
+                OutputProgress::IdleTimeout,
+            ],
+            calls: 0,
+        };
+        let mut output = WaitingOutput::new(&mut inner, &watcher);
+        assert_eq!(output.write(b"abcdef")?, 3);
+        assert!(output.write(b"abc").is_err());
+        assert!(
+            !output.is_idle_timed_out(),
+            "中断を無操作の上限と区別することの確認に失敗。"
+        );
+        assert!(output.write(b"abc").is_err());
+        assert!(output.is_idle_timed_out());
+        // 用意した結果は尽きている。要求すると、`remove` が失敗する。
+        assert!(output.write(b"abc").is_err());
+        assert_eq!(inner.calls, 3, "上限の後の要求の抑止に失敗。");
+        Ok(())
     }
 
     #[test]

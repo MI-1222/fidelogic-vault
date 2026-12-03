@@ -58,6 +58,8 @@ pub enum CliError {
     SecretInput(SecretInputError),
     /// 標準出力への書き込みに失敗した。
     OutputFailed,
+    /// 結果を出力している間に、無操作の時間が上限に達した。出力は途中で終わっている。
+    OutputIdleTimeout,
     /// クリップボードへのコピーに失敗した。
     Clipboard(ClipboardError),
     /// 処理の途中で、中断のシグナルを受けた。
@@ -247,6 +249,7 @@ impl CliError {
             | Self::UnsupportedVersion
             | Self::InvalidState
             | Self::OutputFailed
+            | Self::OutputIdleTimeout
             | Self::Clipboard(_)
             | Self::Signal(_)
             | Self::Terminal(_)
@@ -345,6 +348,9 @@ impl fmt::Display for CliError {
             Self::InvalidState => formatter.write_str("内部状態が不正なため、処理を中止しました。"),
             Self::SecretInput(error) => write!(formatter, "{error}"),
             Self::OutputFailed => formatter.write_str("標準出力への書き込みに失敗しました。"),
+            Self::OutputIdleTimeout => formatter.write_str(
+                "無操作の時間が上限に達したため、結果の出力を中止し、施錠しました。",
+            ),
             Self::Clipboard(error) => write!(formatter, "{error}"),
             Self::Interrupted => formatter.write_str("処理を中断しました。"),
             Self::Signal(error) => write!(formatter, "{error}"),
@@ -563,6 +569,7 @@ mod tests {
             CliError::InvalidState,
             CliError::SecretInput(SecretInputError::Interrupted),
             CliError::OutputFailed,
+            CliError::OutputIdleTimeout,
             CliError::Clipboard(ClipboardError::Unavailable),
             CliError::Interrupted,
             CliError::Signal(SignalError::AlreadyActive),
