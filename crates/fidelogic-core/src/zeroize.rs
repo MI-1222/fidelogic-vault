@@ -124,7 +124,7 @@ impl<const N: usize> SecretBytes<N> {
         N == 0
     }
 
-    /// 条件 `choice` に基づき、定数時間で `other` の内容を自身に上書きコピーする。
+    /// 条件 `choice` に基づき、内容で分岐しない書き方で `other` の内容を自身に上書きコピーする。
     ///
     /// `choice` が真 (`Choice(1)`) のときは `other` の内容がコピーされ、
     /// 偽 (`Choice(0)`) のときは自身の値がそのまま保持される。

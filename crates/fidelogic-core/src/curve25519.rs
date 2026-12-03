@@ -204,7 +204,7 @@ pub fn x25519_basepoint_mul(secret_key: &SecretBytes<32>) -> X25519PublicKey {
 /// 共有秘密 ([`X25519SharedSecret`]) を導出する。
 /// 秘密鍵・公開鍵・共有秘密を型レベルで区別し、引数順序の取り違えや鍵種別の誤用を起こしにくくする。
 /// RFC 7748 Section 6.1 を参照し、低位数点に由来する全ゼロの出力を拒否するため、
-/// 導出された共有秘密が全ゼロ (All-zero output) であるかを定数時間で検証する。
+/// 導出された共有秘密が全ゼロ (All-zero output) であるかを、内容で分岐しない書き方で検証する。
 /// 全ゼロが検出された場合は処理を中断し、[`CryptoError::InvalidParameter`] を返却する。
 /// 正常に導出された共有秘密は、破棄時にゼロ消去される [`X25519SharedSecret`] でラップして返却する。
 ///
