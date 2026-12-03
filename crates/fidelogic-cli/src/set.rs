@@ -45,7 +45,7 @@ use crate::secret_input::{PasswordSource, SecretInput, SecretInputError, read_pa
 use crate::sys::random::fill_random;
 use crate::sys::signal::InterruptWatcher;
 use crate::sys::storage::VaultLock;
-use crate::sys::tty::{InputStream, ReadOutcome, Terminal};
+use crate::sys::tty::{InputStream, Terminal};
 use crate::vault_file::{LoadedVault, SavedVault};
 
 /// ファイルまたは標準入力から読み込むメモの上限 (バイト)。
@@ -222,18 +222,9 @@ fn read_notes(
     };
     // 上限を 1 バイト超えるまで読み、超過を検出する。再確保で複写が残らないように、先に確保する。
     let mut buffer = SecretVec::zeroed(MAX_NOTES_LEN + 1);
-    let mut filled = 0usize;
-    while let Some(rest) = buffer
-        .as_mut_slice()
-        .get_mut(filled..)
-        .filter(|rest| !rest.is_empty())
-    {
-        match stream.read(rest, watcher)? {
-            ReadOutcome::Data(count) => filled = filled.saturating_add(count),
-            ReadOutcome::EndOfInput => break,
-            ReadOutcome::Interrupted => return Err(CliError::Interrupted),
-        }
-    }
+    let filled = stream
+        .read_to_fill(buffer.as_mut_slice(), watcher)?
+        .ok_or(CliError::Interrupted)?;
     let contents = buffer
         .as_slice()
         .get(..filled)

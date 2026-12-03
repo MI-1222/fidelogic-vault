@@ -19,6 +19,8 @@ use fidelogic_cli::sys::storage::{VaultLock, VaultPath};
 const UNLOCKED: &str = "解錠しました。";
 const LOCKED: &str = "施錠しました。";
 const IDLE_LOCKED: &str = "無操作の時間が上限に達したため、施錠しました。";
+const OUTPUT_IDLE_FAILED: &str =
+    "無操作の時間が上限に達したため、結果の出力を中止し、施錠しました。";
 const COMMAND_PROMPT: &str = "fidelogic> ";
 
 /// 子の出力の 1 本を、行ごとに受け取る。
@@ -456,6 +458,114 @@ fn test_output_failure_ends_the_session() -> TestResult {
     };
     assert_eq!(status, Some(1));
     Ok(())
+}
+
+/// `Stalled` が送る `help` の回数。
+const STALLED_COMMANDS: usize = 300;
+
+/// `help` 1 回の出力の、バイト数の下限。
+const HELP_OUTPUT_MIN_LEN: usize = 500;
+
+/// 結果の出力先を読まないまま、書き込みが詰まるまでコマンドを送った対話モード。
+struct Stalled {
+    child: Child,
+    /// 終了するまで読まずに保持し、出力先のパイプが満杯になっても閉じない。
+    output: std::process::ChildStdout,
+    _input: ChildStdin,
+    errors: Lines,
+}
+
+impl Stalled {
+    fn start(target: &EntryVault, idle_timeout: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut child = spawn_without_terminal(&[
+            "unlock",
+            "--vault",
+            target.vault_text()?,
+            "--password-file",
+            target.password_file_text()?,
+            "--idle-timeout",
+            idle_timeout,
+        ])?;
+        let output = child.stdout.take().ok_or("子の標準出力がありません。")?;
+        let mut input = child.stdin.take().ok_or("子の標準入力がありません。")?;
+        let mut errors = Lines::new(
+            child
+                .stderr
+                .take()
+                .ok_or("子の標準エラー出力がありません。")?,
+        );
+        errors.expect(UNLOCKED)?;
+        // 1 回の出力は約 1 KB で、パイプの容量 (最大 64 KB) を十分に超える。
+        for _ in 0..STALLED_COMMANDS {
+            input.write_all(b"help\n")?;
+        }
+        input.flush()?;
+        Ok(Self {
+            child,
+            output,
+            _input: input,
+            errors,
+        })
+    }
+
+    /// 終了した後に、出力先に書かれていた内容が、全部のコマンドの出力より少ないことを確かめる。
+    ///
+    /// 全部が書かれていた場合は、出力先が詰まっておらず、待機を検査できていない。
+    fn assert_output_was_stalled(&mut self) -> TestResult {
+        let mut written = Vec::new();
+        self.output.read_to_end(&mut written)?;
+        assert!(
+            written.len() < STALLED_COMMANDS * HELP_OUTPUT_MIN_LEN,
+            "出力先が詰まらなかったため、検査の前提が成り立たない: {} バイト。",
+            written.len()
+        );
+        Ok(())
+    }
+
+    /// 入力を閉じずに、プロセスの終了コードを待つ。
+    fn status(&mut self) -> Result<Option<i32>, Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status.code());
+            }
+            if Instant::now() > deadline {
+                let _ = self.child.kill();
+                return Err("出力が止まった対話モードが終了しません。".into());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// 結果の出力先の読み手が止まって書き込みが進まなくても、無操作の上限で施錠して終了すること。
+///
+/// 出力が途中で切れているため、入力待ちの上限と違い、失敗の終了コードになる。
+#[test]
+fn test_stalled_output_does_not_block_the_idle_timeout() -> TestResult {
+    let target = EntryVault::new(&[])?;
+    let mut session = Stalled::start(&target, "1")?;
+    assert_eq!(session.status()?, Some(1));
+    session.assert_output_was_stalled()?;
+    session.errors.expect(OUTPUT_IDLE_FAILED)
+}
+
+/// 結果の出力先の読み手が止まって書き込みが進まなくても、中断のシグナルで終了すること。
+///
+/// 書き込みが詰まる前に受けた場合も同じ結果になるため、待つ時間は結果を左右しない。
+#[test]
+fn test_stalled_output_does_not_block_an_interrupt() -> TestResult {
+    let target = EntryVault::new(&[])?;
+    let mut session = Stalled::start(&target, "3600")?;
+    thread::sleep(Duration::from_millis(500));
+    let child = i32::try_from(session.child.id())?;
+    // SAFETY: 起動した子へシグナルを送るだけで、メモリを参照しない。
+    if unsafe { libc::kill(child, libc::SIGINT) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    assert_eq!(session.status()?, Some(130));
+    session.assert_output_was_stalled()?;
+    session.errors.expect("中断")
 }
 
 #[test]

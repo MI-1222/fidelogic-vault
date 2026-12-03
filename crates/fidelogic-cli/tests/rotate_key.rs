@@ -678,5 +678,9 @@ fn test_missing_vault_and_existing_kit_are_rejected_before_input() -> TestResult
         assert!(!outcome.screen.contains(CURRENT_PASSWORD_PROMPT));
     }
     assert!(!missing.exists());
+    assert!(
+        !setup.dir.path("missing.fvl.lock").exists(),
+        "ロックファイルを作らないことの確認に失敗。"
+    );
     setup.assert_unchanged()
 }

@@ -28,13 +28,16 @@
 //! | 無操作の時間が上限に達した | 施錠して終了する | 0 |
 //! | 中断のシグナル (`Ctrl+C` など) | 施錠して終了する | 130 |
 //! | 世代の巻き戻し、対応していないバージョン、出力の失敗 | 施錠して終了する | 1 |
+//! | 結果の出力中に無操作の時間が上限に達した | 出力を中止し、施錠して終了する | 1 |
 //! | 保持する DEK で復号できない | 施錠して終了する | 3 |
 //!
 //! 施錠は、[`fidelogic_core::VaultEngine::zeroize_key`] で DEK を消去することである。
 //!
 //! ## 無操作の時間
 //!
-//! コマンドの入力、項目の入力、同意の入力を待つ時間が上限に達すると終了する。入力が進むたびに測り直す。
+//! コマンドの入力、項目の入力、同意の入力、結果の出力を待つ時間が上限に達すると終了する。入力と出力が進むたびに測り直す。
+//! 結果の出力は、標準出力が書き込める状態になるのを待ち、512 バイト以下に分けて書く。読み手が止まった出力先でも、上限は働く。
+//! 出力の途中で上限に達した場合は、結果が途中で終わっているため、入力待ちの場合と違い、失敗 ([`CliError::OutputIdleTimeout`]) として終了する。
 //! 標準入力が端末の場合、コマンドは改行を押すまで届かないため、打ち込みの途中も無操作に数える。
 //! スリープしていた時間も数える。上限は既定で [`DEFAULT_IDLE_TIMEOUT_SECONDS`] 秒である。
 //!
@@ -42,7 +45,9 @@
 //!
 //! - DEK は `mlock` せず、対話モードの間、通常のメモリに保持する。
 //! - プロセスが停止 (`Ctrl+Z`) している間は、DEK を消去できない。再開した時点で上限を超えていれば終了する。
-//! - 結果の出力先の読み手が止まっている間は、無操作の時間を数えない。中断のシグナルでは終了する。
+//! - 標準エラー出力 (入力の案内、警告、案内) の読み手が止まって書き込みが戻らない間は、無操作の時間を数えず、中断のシグナルでも終了しない。
+//! - 標準出力の書き込みは、書き込める状態と報告された後に始める。端末で空きがわずかな場合や、他のプロセスが同じ出力先へ同時に書く場合は、
+//!   書き込みが待つことがあり、その間は上限が働かない。
 
 use std::io::Write;
 use std::path::Path;
@@ -56,7 +61,8 @@ use crate::entry_session::{EntryKey, load_locked, open_vault, require_vault};
 use crate::error::CliError;
 use crate::get;
 use crate::interaction::{
-    ensure_not_interrupted, warn_if_directory_not_synced, write_output, write_warning,
+    WaitingOutput, ensure_not_interrupted, warn_if_directory_not_synced, write_output,
+    write_warning,
 };
 use crate::repl_command::{ReplCommand, parse_command};
 use crate::secret_input::{PasswordSource, SecretInputError};
@@ -64,7 +70,7 @@ use crate::set::{self, NotesSource, SetOutcome};
 use crate::sys::clipboard::{HISTORY_WARNING, copy_with_auto_clear, reap_finished_workers};
 use crate::sys::signal::InterruptWatcher;
 use crate::sys::storage::{VaultLock, VaultPath};
-use crate::sys::tty::{InputStream, ReadOutcome, TtyError};
+use crate::sys::tty::{InputStream, ReadOutcome, TtyError, WaitableOutput};
 use crate::vault_file::LoadedVault;
 
 /// 対話モードで受け付ける、1 行の最大のバイト数 (行の終端を除く)。
@@ -127,15 +133,16 @@ enum LockReason {
 /// - 誤ったパスワード、改ざんされた Vault、読み直した Vault を復号できない場合は [`CliError::AuthenticationFailed`]。
 /// - 読み直した Vault の世代が戻っている場合は [`CliError::RollbackDetected`]。
 /// - 中断のシグナルを受けた場合は、[`CliError::Interrupted`] または中断を示す入力のエラー。
-/// - 結果を書き込めない場合は [`CliError::OutputFailed`]。
+/// - 結果を書き込めない場合は [`CliError::OutputFailed`]。結果の出力中に無操作の時間が上限に達した場合は [`CliError::OutputIdleTimeout`]。
+///   `set` と `delete` では、どちらの場合も、このとき Vault は更新済みである。
 /// - 標準入力を読めない場合は [`CliError::Terminal`]。
 /// - その他の読み込みとロックの失敗は、対応する [`CliError`]。
 ///
 /// コマンドの失敗のうち、対話モードを続けられるものは `stderr` に書き、戻り値にしない。
-/// 無操作の時間の上限による終了は、成功とする。
+/// 入力を待っている間の、無操作の時間の上限による終了は、成功とする。
 pub fn run(
     request: UnlockRequest<'_>,
-    stdout: &mut impl Write,
+    stdout: &mut impl WaitableOutput,
     stderr: &mut impl Write,
 ) -> Result<(), CliError> {
     let vault = require_vault(request.vault)?;
@@ -202,7 +209,7 @@ impl<'a> Session<'a> {
     fn serve(
         &mut self,
         commands: &mut CommandReader,
-        stdout: &mut impl Write,
+        stdout: &mut impl WaitableOutput,
         stderr: &mut impl Write,
     ) -> Result<LockReason, CliError> {
         let interactive = commands.is_terminal();
@@ -248,7 +255,22 @@ impl<'a> Session<'a> {
     }
 
     /// コマンドを 1 つ実行する。ロックは、戻るときに解放する。
+    ///
+    /// 結果の出力先が書き込めない間も、中断のシグナルと無操作の上限が働く。
     fn execute(
+        &mut self,
+        command: ReplCommand<'_>,
+        stdout: &mut impl WaitableOutput,
+        stderr: &mut impl Write,
+    ) -> Result<(), CliError> {
+        let watcher = self.watcher;
+        let mut output = WaitingOutput::new(stdout, watcher);
+        let result = self.run_command(command, &mut output, stderr);
+        classify_output_failure(result, watcher.is_interrupted(), output.is_idle_timed_out())
+    }
+
+    /// `stdout` へ結果を書きながら、コマンドを 1 つ実行する。
+    fn run_command(
         &mut self,
         command: ReplCommand<'_>,
         stdout: &mut impl Write,
@@ -316,6 +338,24 @@ impl<'a> Session<'a> {
         let credentials = self.key.credentials(&loaded)?;
         self.last_epoch = epoch;
         Ok((lock, loaded, credentials))
+    }
+}
+
+/// 結果を書き込めなかった失敗を、書き込みをやめた理由に応じた失敗にする。
+///
+/// `write_output` を通らない書き込み (`set` と `delete` の結果の報告) は、理由によらず
+/// [`CliError::OutputFailed`] になる。このため、書き込み先が記録した理由で振り分け直す。
+/// 中断を優先する。無操作の上限は、出力が途中で終わっているため、入力待ちの上限と違い、正常終了にしない。
+/// 書き込み以外の失敗は、そのまま返す。
+fn classify_output_failure(
+    result: Result<(), CliError>,
+    interrupted: bool,
+    idle_timed_out: bool,
+) -> Result<(), CliError> {
+    match result {
+        Err(CliError::OutputFailed) if interrupted => Err(CliError::Interrupted),
+        Err(CliError::OutputFailed) if idle_timed_out => Err(CliError::OutputIdleTimeout),
+        other => other,
     }
 }
 
@@ -397,7 +437,8 @@ pub(crate) const fn after_error(error: CliError) -> AfterError {
         | CliError::RollbackDetected
         | CliError::UnsupportedVersion
         | CliError::InvalidState
-        | CliError::OutputFailed => AfterError::Abort,
+        | CliError::OutputFailed
+        | CliError::OutputIdleTimeout => AfterError::Abort,
         CliError::SecretInput(_)
         | CliError::Terminal(_)
         | CliError::Hardening(_)
@@ -525,7 +566,8 @@ fn classify(line: &[u8], discarded: bool) -> InputLine {
 #[cfg(test)]
 mod tests {
     use super::{
-        AfterError, InputLine, LineBuffer, MAX_COMMAND_LEN, after_error, ensure_epoch_not_rewound,
+        AfterError, InputLine, LineBuffer, MAX_COMMAND_LEN, after_error, classify_output_failure,
+        ensure_epoch_not_rewound,
     };
     use crate::entry_ops::EntryField;
     use crate::error::CliError;
@@ -581,6 +623,29 @@ mod tests {
     }
 
     #[test]
+    fn test_output_failure_is_classified_by_its_cause() {
+        use CliError::{Interrupted, OutputFailed, OutputIdleTimeout, VaultSaveFailed};
+
+        let cases = [
+            (Err(OutputFailed), false, false, Err(OutputFailed)),
+            (Err(OutputFailed), true, false, Err(Interrupted)),
+            (Err(OutputFailed), false, true, Err(OutputIdleTimeout)),
+            // 両方が起きた場合は、中断を優先する。
+            (Err(OutputFailed), true, true, Err(Interrupted)),
+            // 書き込み以外の失敗と成功は、理由によらず変えない。
+            (Err(VaultSaveFailed), true, true, Err(VaultSaveFailed)),
+            (Ok(()), true, true, Ok(())),
+        ];
+        for (result, interrupted, idle_timed_out, expected) in cases {
+            assert_eq!(
+                classify_output_failure(result, interrupted, idle_timed_out),
+                expected,
+                "{result:?} (中断: {interrupted}、上限: {idle_timed_out}) の分類に失敗。"
+            );
+        }
+    }
+
+    #[test]
     fn test_errors_that_abort_the_session() {
         for error in [
             CliError::Interrupted,
@@ -590,6 +655,7 @@ mod tests {
             CliError::UnsupportedVersion,
             CliError::InvalidState,
             CliError::OutputFailed,
+            CliError::OutputIdleTimeout,
         ] {
             assert_eq!(
                 after_error(error),

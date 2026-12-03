@@ -19,13 +19,16 @@ use crate::interaction::{ensure_not_interrupted, read_canonical_password};
 use crate::secret_input::PasswordSource;
 use crate::sys::random::fill_random;
 use crate::sys::signal::InterruptWatcher;
-use crate::sys::storage::{VaultLock, VaultPath};
+use crate::sys::storage::{VaultLock, VaultPath, vault_path_exists};
 use crate::vault_file::{LoadedVault, SavedVault, save_vault};
 
 /// 端末からマスターパスワードを読み込むときのプロンプト。
 const PASSWORD_PROMPT: &str = "マスターパスワード: ";
 
-/// サイドカーロックを待たずに取得して、Vault を読み込む。
+/// Vault の有無を確かめてから、サイドカーロックを待たずに取得して、Vault を読み込む。
+///
+/// Vault が無い場合は、ロックファイルを作らずに中止する。
+/// 確認とロックの間に Vault が削除された場合は、ロックファイルが残る。
 ///
 /// # Errors
 ///
@@ -34,6 +37,9 @@ const PASSWORD_PROMPT: &str = "マスターパスワード: ";
 ///   その他の理由で解析できない場合は [`CliError::AuthenticationFailed`]。
 /// - ロックの取得と読み込みの失敗は、対応する [`CliError`]。
 pub(crate) fn load_locked(path: VaultPath) -> Result<(VaultLock, LoadedVault), CliError> {
+    if !vault_path_exists(&path)? {
+        return Err(CliError::VaultNotFound);
+    }
     let lock = VaultLock::try_acquire(path)?;
     let loaded = LoadedVault::read(&lock)
         .map_err(CliError::from_load_error)?

@@ -454,6 +454,40 @@ fn test_save_failures_before_writing_keep_vault() -> TestResult {
     Ok(())
 }
 
+/// レコード数が直列化できる上限を超える保存は、暗号処理の失敗と区別して拒否し、Vault を変更しないこと。
+#[test]
+fn test_save_rejects_record_count_over_format_limit() -> TestResult {
+    let dir = TempDir::new()?;
+    let (lock, loaded) = setup(&dir)?;
+    let original = fs::read(dir.join("vault.fvl"))?;
+
+    let entry_count = usize::from(u16::MAX);
+    let entries: Vec<EntrySource<'_>> = (0..entry_count)
+        .map(|index| {
+            let mut entry_id: EntryId = [0; 16];
+            entry_id[..4].copy_from_slice(&(index as u32 + 1).to_be_bytes());
+            EntrySource {
+                entry_id,
+                data: b"",
+            }
+        })
+        .collect();
+    let failure = save_vault(
+        &lock,
+        &loaded,
+        &cipher(),
+        loaded.slots().to_vec(),
+        &entries,
+        counter_rng(3),
+    )
+    .err();
+    assert_eq!(failure, Some(VaultFileError::CapacityExceeded));
+
+    assert_eq!(fs::read(dir.join("vault.fvl"))?, original);
+    assert_eq!(dir.names()?, ["vault.fvl", "vault.fvl.lock"]);
+    Ok(())
+}
+
 #[test]
 fn test_save_rejects_exhausted_epoch() -> TestResult {
     let dir = TempDir::new()?;

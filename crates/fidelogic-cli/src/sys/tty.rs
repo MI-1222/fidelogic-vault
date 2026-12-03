@@ -8,7 +8,7 @@
 //! - 制御端末 ([`Terminal`])。標準入力ではなく `/dev/tty` を開き、エコーと行入力モードを止めて読み込む ([`HiddenInput`])。
 //! - 非対話の入力元 ([`InputStream`])。引き継いだファイル記述子、権限を検査したパスワードファイル、メモのファイル。
 //! - 対話モードのコマンドの入力元 ([`InputStream::commands`])。
-//! - 入出力の中断と無操作の上限。入力の読み込みと端末への書き込みは、[`InterruptWatcher`] と合わせて待機する。
+//! - 入出力の中断と無操作の上限。入力の読み込み、端末への書き込み、待てる出力先への書き込み ([`WaitableOutput`]) は、[`InterruptWatcher`] と合わせて待機する。
 //! - バッファを持たない標準出力 ([`standard_output`])。
 //!
 //! ## 行入力モードを止める理由
@@ -20,8 +20,10 @@
 //!
 //! ## 端末属性の復元
 //!
-//! [`HiddenInput`] は、破棄するときに属性を元に戻す。戻す前に、読み残した入力を捨てる。
+//! [`HiddenInput`] は、破棄するときに属性を元に戻す。戻す前と戻した後に、読み残した入力を捨てる。
 //! 入力途中の秘密が、後続のシェルに渡らないようにするためである。
+//! 戻す前の破棄から属性の復元までの間に届いた入力も、戻した後の破棄で捨てる。
+//! 戻した後の破棄より後に届いた入力は、後続のプログラムへの入力として残る。
 //! 対象のシグナルは [`InterruptWatcher`] が記録するだけにするため、中断した場合も通常の経路で復元する。
 //! `SIGKILL` などでプロセスが終了した場合は復元できない。
 //!
@@ -38,7 +40,7 @@
 
 use core::fmt;
 use std::fs::{File, Metadata, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -390,6 +392,39 @@ impl InputStream {
             result
         }
     }
+
+    /// `buffer` が埋まるか、入力が終わるまで、繰り返し読み込む。
+    ///
+    /// 秘密の入力の上限検査で使う。上限より 1 バイト大きい `buffer` を渡し、埋まるまで読めた場合に超過とみなす。
+    /// 読み込み先を呼び出し側が確保するため、このメソッドは読み込んだ内容の複写を作らない。
+    ///
+    /// # Args
+    ///
+    /// - `buffer`: 読み込み先。先頭から詰める。
+    ///
+    /// # Returns
+    ///
+    /// - 読み込んだバイト数。入力が終わった場合は、`buffer` の長さ未満になる。
+    /// - 中断のシグナルを受けた場合は `None`。読み込み済みの内容は `buffer` に残るため、呼び出し側が消去する。
+    ///
+    /// # Errors
+    ///
+    /// [`InputStream::read`] の失敗。
+    pub fn read_to_fill(
+        &mut self,
+        buffer: &mut [u8],
+        watcher: &InterruptWatcher,
+    ) -> Result<Option<usize>, TtyError> {
+        let mut filled = 0usize;
+        while let Some(rest) = buffer.get_mut(filled..).filter(|rest| !rest.is_empty()) {
+            match self.read(rest, watcher)? {
+                ReadOutcome::Data(count) => filled = filled.saturating_add(count),
+                ReadOutcome::EndOfInput => break,
+                ReadOutcome::Interrupted => return Ok(None),
+            }
+        }
+        Ok(Some(filled))
+    }
 }
 
 /// 入力元のファイルを、待たずに開いて属性を取得する。
@@ -414,6 +449,81 @@ fn open_input_file(path: &Path, step: TtyStep) -> Result<(File, Metadata), TtyEr
 /// 記述子を複製できない場合。
 pub fn standard_output() -> io::Result<File> {
     io::stdout().as_fd().try_clone_to_owned().map(File::from)
+}
+
+/// 待ってから出力先へ書く 1 回の書き込みの、最大のバイト数。
+///
+/// POSIX が保証する `PIPE_BUF` の最小値である。パイプは、書き込める状態と報告した後、
+/// この大きさまでの書き込みを待たずに受け付ける。
+const MAX_WAITED_WRITE_LEN: usize = 512;
+
+/// 待った書き込みの結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputProgress {
+    /// 書き込んだバイト数。
+    Written(usize),
+    /// 書き込む前に、中断のシグナルを受けた。
+    Interrupted,
+    /// 書き込める状態になる前に、無操作の時間が上限に達した。
+    IdleTimeout,
+}
+
+/// 書き込める状態になるまで、中断と無操作の上限を見ながら待てる出力先。
+///
+/// 読み手が止まった出力先への書き込みは、既定では戻らなくなり、中断のシグナルと無操作の上限が働かない。
+/// 待てる出力先は、書き込みの前に [`InterruptWatcher`] と合わせて待つ。
+pub trait WaitableOutput: Write {
+    /// 書き込める状態になるまで待ち、`buffer` の先頭から 1 回に限って書く。
+    ///
+    /// 書き込むのは、512 バイトまでである。呼び出し側は、書き込んだ分を除いて呼び直す。
+    /// 既定の実装は待たずに書く。メモリなど、読み手を持たない出力先に使う。
+    ///
+    /// # Errors
+    ///
+    /// 待機または書き込みに失敗した場合。
+    fn write_waiting(
+        &mut self,
+        buffer: &[u8],
+        _watcher: &InterruptWatcher,
+    ) -> io::Result<OutputProgress> {
+        self.write(buffer).map(OutputProgress::Written)
+    }
+}
+
+impl WaitableOutput for Vec<u8> {}
+
+impl WaitableOutput for File {
+    /// 記述子の設定は変えない。標準出力の記述子は、シェルなどと開いたファイルを共有するためである。
+    ///
+    /// 待つ前に空きを確かめ、1 回の書き込みを 512 バイトまでに分けて、書き込みが戻らなくなることを避ける。
+    /// 端末は空きの大きさを保証しないため、空きがわずかな状態では、書き込みが待つことがある。
+    fn write_waiting(
+        &mut self,
+        buffer: &[u8],
+        watcher: &InterruptWatcher,
+    ) -> io::Result<OutputProgress> {
+        let descriptor = self.as_raw_fd();
+        let chunk = buffer
+            .get(..buffer.len().min(MAX_WAITED_WRITE_LEN))
+            .unwrap_or_default();
+        loop {
+            match watcher.wait(descriptor, Interest::Writable)? {
+                Wakeup::Ready => {}
+                Wakeup::Interrupted => return Ok(OutputProgress::Interrupted),
+                Wakeup::TimedOut => return Ok(OutputProgress::IdleTimeout),
+            }
+            match self.write(chunk) {
+                Ok(written) => return Ok(OutputProgress::Written(written)),
+                // 中断と、空きがまだ無い場合 (非ブロッキングの記述子) は、待機からやり直す。
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }
 
 /// 制御端末。
@@ -602,7 +712,8 @@ impl HiddenInput<'_> {
     ///
     /// # Errors
     ///
-    /// 戻せなかった場合は [`TtyError::Os`]。このとき、値の破棄でもう一度試みる。
+    /// 入力の破棄と属性の適用のいずれかに失敗した場合は [`TtyError::Os`]。
+    /// 属性の適用に成功して、2 回目の破棄だけに失敗した場合も含む。このとき、値の破棄でもう一度試みる。
     pub fn restore(mut self) -> Result<(), TtyError> {
         self.restore_attributes()
     }
@@ -638,22 +749,46 @@ fn read_attributes(descriptor: RawFd) -> Result<libc::termios, TtyError> {
 ///
 /// `TCSAFLUSH` は出力の完了を待つため、出力が停止した端末では戻らなくなる。
 /// そのため、入力の破棄 (`tcflush`) と適用 (`TCSANOW`) を分けて行う。
-/// 破棄を先にし、その間に届いた入力がエコーされない順にする。
+/// 端末属性を変更する側 ([`Terminal::hide_input`]) の適用でも、同じ順序で行う。
+/// 破棄を適用の前に行うのは、適用までの間に届いた入力がエコーされないようにするためである。
+/// 適用までの間に届いた入力は、この破棄では捨てられない。
+/// そのため、適用の後にもう一度破棄し、後続のプログラムに渡らないようにする。
+/// 適用から 2 回目の破棄までの間に届いた入力は、復元後の属性でエコーされた後に捨てられる。
+/// 2 回目の破棄より後に届いた入力は、後続のプログラムへの入力であり、捨てない。
 /// 属性の復元を優先するため、破棄に失敗しても適用は試みる。
 ///
 /// # Errors
 ///
 /// 破棄と適用のいずれかに失敗した場合は [`TtyError::Os`]。
 fn apply_attributes(descriptor: RawFd, attributes: &libc::termios) -> Result<(), TtyError> {
-    let flushed = retry_on_interrupt(|| {
-        // SAFETY: `tcflush` は整数引数だけを取る。
-        unsafe { libc::tcflush(descriptor, libc::TCIFLUSH) }
-    });
-    let applied = retry_on_interrupt(|| {
-        // SAFETY: `attributes` は有効な `termios` への参照で、呼び出しの間は生存している。
-        unsafe { libc::tcsetattr(descriptor, libc::TCSANOW, attributes) }
-    });
-    flushed.and(applied)
+    flush_and_apply(
+        || {
+            retry_on_interrupt(|| {
+                // SAFETY: `tcflush` は整数引数だけを取る。
+                unsafe { libc::tcflush(descriptor, libc::TCIFLUSH) }
+            })
+        },
+        || {
+            retry_on_interrupt(|| {
+                // SAFETY: `attributes` は有効な `termios` への参照で、呼び出しの間は生存している。
+                unsafe { libc::tcsetattr(descriptor, libc::TCSANOW, attributes) }
+            })
+        },
+    )
+}
+
+/// 入力の破棄、属性の適用、入力の破棄の順に呼ぶ。`apply_attributes` の本体。
+///
+/// 前の破棄に失敗しても適用は試み、適用に失敗しても後の破棄は行う。
+/// 結果は、最初に失敗したものを返す。
+fn flush_and_apply(
+    mut flush: impl FnMut() -> Result<(), TtyError>,
+    mut apply: impl FnMut() -> Result<(), TtyError>,
+) -> Result<(), TtyError> {
+    let flushed_before = flush();
+    let applied = apply();
+    let flushed_after = flush();
+    flushed_before.and(applied).and(flushed_after)
 }
 
 /// 端末属性を操作するシステムコールを、`EINTR` の間は再試行する。
@@ -673,7 +808,7 @@ fn retry_on_interrupt(mut call: impl FnMut() -> libc::c_int) -> Result<(), TtyEr
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadOutcome, TtyError, TtyStep, end_of_input_on_hangup};
+    use super::{ReadOutcome, TtyError, TtyStep, end_of_input_on_hangup, flush_and_apply};
 
     /// OS の API の失敗を表す結果。
     fn os_error(step: TtyStep, errno: i32) -> Result<ReadOutcome, TtyError> {
@@ -701,5 +836,109 @@ mod tests {
                 "{unchanged:?} を変えないことの確認に失敗。"
             );
         }
+    }
+
+    /// 呼び出しの記録。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Call {
+        Flush,
+        Apply,
+    }
+
+    /// 呼び出しの順序を記録しながら `flush_and_apply` を実行し、記録と結果を返す。
+    fn run_recording(
+        flush_result: Result<(), TtyError>,
+        apply_result: Result<(), TtyError>,
+    ) -> (Vec<Call>, Result<(), TtyError>) {
+        let calls = core::cell::RefCell::new(Vec::new());
+        let result = flush_and_apply(
+            || {
+                calls.borrow_mut().push(Call::Flush);
+                flush_result
+            },
+            || {
+                calls.borrow_mut().push(Call::Apply);
+                apply_result
+            },
+        );
+        (calls.into_inner(), result)
+    }
+
+    #[test]
+    fn test_input_is_flushed_again_after_attributes_are_applied() {
+        let (calls, result) = run_recording(Ok(()), Ok(()));
+        assert_eq!(result, Ok(()), "成功する呼び出しの結果の確認に失敗。");
+        assert_eq!(
+            calls,
+            [Call::Flush, Call::Apply, Call::Flush],
+            "適用の後にも入力を破棄することの確認に失敗。"
+        );
+    }
+
+    #[test]
+    fn test_attributes_are_applied_and_input_flushed_after_flush_failure() {
+        let failure = TtyError::Os {
+            step: TtyStep::WriteAttributes,
+            errno: libc::EIO,
+        };
+        let (calls, result) = run_recording(Err(failure), Ok(()));
+        assert_eq!(
+            calls,
+            [Call::Flush, Call::Apply, Call::Flush],
+            "破棄の失敗の後も適用と再度の破棄を試みることの確認に失敗。"
+        );
+        assert_eq!(result, Err(failure), "破棄の失敗の報告に失敗。");
+    }
+
+    #[test]
+    fn test_first_failure_is_reported_when_several_calls_fail() {
+        let error = |errno: i32| TtyError::Os {
+            step: TtyStep::WriteAttributes,
+            errno,
+        };
+        let cases = [
+            (Err(error(1)), Err(error(2)), Err(error(3)), error(1)),
+            (Ok(()), Err(error(2)), Err(error(3)), error(2)),
+            (Ok(()), Ok(()), Err(error(3)), error(3)),
+        ];
+        for (before, apply, after, expected) in cases {
+            let mut flush_results = [before, after].into_iter();
+            let calls = core::cell::Cell::new(0);
+            let result = flush_and_apply(
+                || {
+                    calls.set(calls.get() + 1);
+                    flush_results.next().unwrap_or(Ok(()))
+                },
+                || {
+                    calls.set(calls.get() + 1);
+                    apply
+                },
+            );
+            assert_eq!(
+                result,
+                Err(expected),
+                "最初に失敗した呼び出しの報告に失敗。"
+            );
+            assert_eq!(
+                calls.get(),
+                3,
+                "失敗の後も全ての呼び出しを行うことの確認に失敗。"
+            );
+        }
+    }
+
+    #[test]
+    fn test_input_is_flushed_after_apply_failure() {
+        let failure = TtyError::Os {
+            step: TtyStep::WriteAttributes,
+            errno: libc::EINVAL,
+        };
+        let (calls, result) = run_recording(Ok(()), Err(failure));
+        assert_eq!(
+            calls,
+            [Call::Flush, Call::Apply, Call::Flush],
+            "適用の失敗の後も入力を破棄することの確認に失敗。"
+        );
+        assert_eq!(result, Err(failure), "適用の失敗の報告に失敗。");
     }
 }

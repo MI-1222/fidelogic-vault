@@ -429,7 +429,18 @@ impl Drop for VaultLock {
 ///
 /// 有無を確認できない (権限が無いなど) 場合は [`StorageError::Os`]。
 pub fn vault_file_exists(lock: &VaultLock) -> Result<bool, StorageError> {
-    match fs::symlink_metadata(lock.vault_path().file()) {
+    vault_path_exists(lock.vault_path())
+}
+
+/// Vault のパスに、ファイルなどが存在するかを返す。ロックを取得する前に、ロックファイルを作らずに確かめるための関数。
+///
+/// シンボリックリンクはたどらない。確認とその後のロックの取得の間に起きた作成や削除は、反映しない。
+///
+/// # Errors
+///
+/// 有無を確認できない (権限が無いなど) 場合は [`StorageError::Os`]。
+pub fn vault_path_exists(path: &VaultPath) -> Result<bool, StorageError> {
+    match fs::symlink_metadata(path.file()) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(StorageError::os(StorageStep::InspectVault, &error)),

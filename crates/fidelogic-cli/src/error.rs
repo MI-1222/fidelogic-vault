@@ -58,6 +58,8 @@ pub enum CliError {
     SecretInput(SecretInputError),
     /// 標準出力への書き込みに失敗した。
     OutputFailed,
+    /// 結果を出力している間に、無操作の時間が上限に達した。出力は途中で終わっている。
+    OutputIdleTimeout,
     /// クリップボードへのコピーに失敗した。
     Clipboard(ClipboardError),
     /// 処理の途中で、中断のシグナルを受けた。
@@ -92,7 +94,7 @@ pub enum CliError {
     VaultCreationFailed,
     /// 読み込む Vault のパスに、ファイルが無い。
     VaultNotFound,
-    /// Vault の保存を中止した (外部の変更、世代の上限など)。
+    /// Vault の保存を中止した (外部の変更、世代の上限、容量の上限の超過など)。
     VaultFile(VaultFileError),
     /// Vault の保存に必要な暗号処理に失敗した。
     VaultSaveFailed,
@@ -196,7 +198,8 @@ impl CliError {
             VaultFileError::Vault(error) => Self::from_unlock_error(error),
             VaultFileError::ModifiedExternally
             | VaultFileError::PathMismatch
-            | VaultFileError::EpochExhausted => Self::VaultFile(error),
+            | VaultFileError::EpochExhausted
+            | VaultFileError::CapacityExceeded => Self::VaultFile(error),
         }
     }
 
@@ -206,7 +209,8 @@ impl CliError {
     ///
     /// ファイルの操作の失敗は [`CliError::Storage`]、世代の巻き戻しは [`CliError::RollbackDetected`]、
     /// 乱数の取得の失敗は [`CliError::EntropySourceFailed`]、
-    /// その他の暗号処理と直列化の失敗は [`CliError::VaultSaveFailed`]、それ以外は [`CliError::VaultFile`]。
+    /// その他の暗号処理と直列化の失敗は [`CliError::VaultSaveFailed`]、
+    /// 容量の上限の超過を含むそれ以外は [`CliError::VaultFile`]。
     #[must_use]
     pub const fn from_save_error(error: VaultFileError) -> Self {
         match error {
@@ -218,7 +222,8 @@ impl CliError {
             VaultFileError::Vault(_) => Self::VaultSaveFailed,
             VaultFileError::ModifiedExternally
             | VaultFileError::PathMismatch
-            | VaultFileError::EpochExhausted => Self::VaultFile(error),
+            | VaultFileError::EpochExhausted
+            | VaultFileError::CapacityExceeded => Self::VaultFile(error),
         }
     }
 
@@ -244,6 +249,7 @@ impl CliError {
             | Self::UnsupportedVersion
             | Self::InvalidState
             | Self::OutputFailed
+            | Self::OutputIdleTimeout
             | Self::Clipboard(_)
             | Self::Signal(_)
             | Self::Terminal(_)
@@ -342,6 +348,9 @@ impl fmt::Display for CliError {
             Self::InvalidState => formatter.write_str("内部状態が不正なため、処理を中止しました。"),
             Self::SecretInput(error) => write!(formatter, "{error}"),
             Self::OutputFailed => formatter.write_str("標準出力への書き込みに失敗しました。"),
+            Self::OutputIdleTimeout => formatter.write_str(
+                "無操作の時間が上限に達したため、結果の出力を中止し、施錠しました。",
+            ),
             Self::Clipboard(error) => write!(formatter, "{error}"),
             Self::Interrupted => formatter.write_str("処理を中断しました。"),
             Self::Signal(error) => write!(formatter, "{error}"),
@@ -560,6 +569,7 @@ mod tests {
             CliError::InvalidState,
             CliError::SecretInput(SecretInputError::Interrupted),
             CliError::OutputFailed,
+            CliError::OutputIdleTimeout,
             CliError::Clipboard(ClipboardError::Unavailable),
             CliError::Interrupted,
             CliError::Signal(SignalError::AlreadyActive),
@@ -650,10 +660,11 @@ mod tests {
     }
 
     /// 保存を中止する理由のうち、`CliError` に固有の分類を持たないもの。
-    const VAULT_FILE_ERRORS: [VaultFileError; 3] = [
+    const VAULT_FILE_ERRORS: [VaultFileError; 4] = [
         VaultFileError::ModifiedExternally,
         VaultFileError::PathMismatch,
         VaultFileError::EpochExhausted,
+        VaultFileError::CapacityExceeded,
     ];
 
     /// 読み込みの解析の失敗は、対応していないバージョンを除き、解錠の失敗と同じ出力にすること。

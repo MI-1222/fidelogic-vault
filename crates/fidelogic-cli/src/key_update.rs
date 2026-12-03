@@ -6,7 +6,8 @@
 //! ## 手順
 //!
 //! 1. 準備 ([`UpdateTarget::open`]): 制御端末を開き、中断の捕捉を始める。
-//!    サイドカーロックを待たずに取得して Vault を読み込み、HTML の出力先が空いていることを確かめる。
+//!    Vault が無い場合は、ロックファイルを作らずに中止する。
+//!    Vault がある場合は、サイドカーロックを待たずに取得して Vault を読み込み、HTML の出力先が空いていることを確かめる。
 //! 2. 解錠 ([`UnlockedVault::unlock`]): 資格情報で解錠し、全エントリを復号できることを確かめる。
 //! 3. 更新と保存 ([`update_and_save`]): 新しいリカバリーコードを発行する場合は、
 //!    HTML を書き出し、代替画面に表示して末尾の再入力を確認する。その後、世代を 1 つ進めて、アトミックに保存する。
@@ -33,6 +34,7 @@ use fidelogic_core::{
 };
 
 use crate::args::RecoveryCodePlan;
+use crate::entry_session::load_locked;
 use crate::error::CliError;
 use crate::interaction::{
     PendingKit, confirm_recovery_kit, ensure_kit_destination_is_free, ensure_not_interrupted,
@@ -82,10 +84,7 @@ impl UpdateTarget {
         let terminal = Terminal::open().map_err(|_| CliError::TerminalRequired)?;
         // 秘密を保持している間は、中断のシグナルでプロセスを終了させない。
         let watcher = InterruptWatcher::install()?;
-        let lock = VaultLock::try_acquire(VaultPath::resolve(vault)?)?;
-        let loaded = LoadedVault::read(&lock)
-            .map_err(CliError::from_load_error)?
-            .ok_or(CliError::VaultNotFound)?;
+        let (lock, loaded) = load_locked(VaultPath::resolve(vault)?)?;
         ensure_kit_destination_is_free(kit_html)?;
         Ok((
             Self {
