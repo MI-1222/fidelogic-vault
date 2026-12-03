@@ -1268,7 +1268,8 @@ Qed.
 (** [SPEC]
     補題 13: 最小未知タグレコードに対する構造保存 (raw_bytes の不変性) 補題。
     後続データのない単一未知タグバイト列をパースした場合、
-    tag および raw_bytes が完全に復元され、空の残余スライスが返される。 *)
+    tag および raw_bytes が完全に復元され、空の残余スライスが返される。
+    結論のうち、最大長 255 バイト以下と tag <> TAG_ENTRY は、前提の関係に含まれる条件を取り出したものである。 *)
 Lemma tlv_unknown_tag_structure_preservation_minimal :
   forall (tag : u8) (raw_bytes : alloc_vec_Vec u8) (bytes : slice u8)
          (Hser : tlv_is_serialized_unknown tag raw_bytes bytes),
@@ -1291,7 +1292,7 @@ Fixpoint extract_unknown_records (records : list tlv_TlvRecord_t) : list (u8 * a
   end.
 
 (** [SPEC]
-    補題 14: 混在レコード列に対する未知フィールド保存 (脱落・破損防止) 定理。
+    補題 14: 混在レコード列に対する未知フィールド保存 (脱落・破損防止) 補題。
     未知レコードを含むシリアライズ関係を満たすバイト列をパースした結果では、
     レコード列中に含まれるすべての未知フィールド (tag および raw_bytes) は、
     1 つも脱落せず、順序や内容が破損することなく保存される。

@@ -176,7 +176,10 @@ Proof.
 Qed.
 
 (** [MODEL]
-    単一コードポイントに対する Case Folding (小文字化) 写像関数。
+    単一コードポイントに対する小文字化写像関数。
+    RFC 8265 は、大文字とタイトルケースの文字を小文字へ写像することを求め、`toLowerCase()` の使用を勧める。
+    ここでは次の範囲だけを写像する簡易版である。
+    名前の fold は、Unicode の Case Folding を実装するという意味ではない。
     - ASCII 英大文字 (0x41 'A' .. 0x5A 'Z') -> cp + 32 ('a' .. 'z')
     - Latin-1 拡張大文字 (0xC0 .. 0xD6, 0xD8 .. 0xDE) -> cp + 32
     - ギリシャ文字大文字 (0x0391 .. 0x03A1, 0x03A3 .. 0x03AB) -> cp + 32
@@ -207,7 +210,7 @@ Ltac simplify_folded cp H :=
   reflexivity.
 
 (** [SPEC]
-    単一コードポイントに対する Case Folding 写像関数の不動点性 (冪等性) 補題。 *)
+    単一コードポイントに対する 小文字化写像関数の不動点性 (冪等性) 補題。 *)
 Lemma case_fold_idempotent : forall (cp : CodePoint),
   precis_fold_cp (precis_fold_cp cp) = precis_fold_cp cp.
 Proof.
@@ -253,7 +256,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    Case Folding 写像後の小文字領域コードポイントに対する許可性 (非禁止性) 補題。 *)
+    小文字化写像後の小文字領域コードポイントに対する許可性 (非禁止性) 補題。 *)
 Lemma folded_code_point_allowed : forall (cp : CodePoint),
   (97 <= cp <= 122 \/
    224 <= cp <= 246 \/
@@ -292,7 +295,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    許可コードポイントに対する Case Folding 写像の許可性保存補題。 *)
+    許可コードポイントに対する 小文字化写像の許可性保存補題。 *)
 Lemma case_fold_preserves_allowed : forall (cp : CodePoint),
   is_disallowed_cp cp = false ->
   is_disallowed_cp (precis_fold_cp cp) = false.
@@ -315,7 +318,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    許可コードポイント命題に対する Case Folding 写像の不変性補題。 *)
+    許可コードポイント命題に対する 小文字化写像の不変性補題。 *)
 Lemma case_fold_preserves_allowed_prop : forall (cp : CodePoint),
   ~ disallowed_cp cp ->
   ~ disallowed_cp (precis_fold_cp cp).
@@ -332,12 +335,12 @@ Proof.
 Qed.
 
 (** [MODEL]
-    文字列全体に対する Case Folding 写像関数。 *)
+    文字列全体に対する 小文字化写像関数。 *)
 Definition precis_fold_string (s : PrecisString) : PrecisString :=
   map precis_fold_cp s.
 
 (** [SPEC]
-    文字列に対する Case Folding 写像適用時の長さ不変補題。 *)
+    文字列に対する 小文字化写像適用時の長さ不変補題。 *)
 Lemma case_fold_string_length : forall (s : PrecisString),
   length (precis_fold_string s) = length s.
 Proof.
@@ -345,7 +348,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    文字列に対する Case Folding 写像の不動点性 (冪等性) 補題。 *)
+    文字列に対する 小文字化写像の不動点性 (冪等性) 補題。 *)
 Lemma case_fold_string_idempotent : forall (s : PrecisString),
   precis_fold_string (precis_fold_string s) = precis_fold_string s.
 Proof.
@@ -362,7 +365,7 @@ Definition all_allowed (s : PrecisString) : bool :=
   forallb (fun cp => negb (is_disallowed_cp cp)) s.
 
 (** [SPEC]
-    文字列中の全文字許可性に対する Case Folding 写像適用後の許可性保存補題。 *)
+    文字列中の全文字許可性に対する 小文字化写像適用後の許可性保存補題。 *)
 Lemma all_allowed_folded : forall (s : PrecisString),
   all_allowed s = true ->
   all_allowed (precis_fold_string s) = true.
@@ -1019,7 +1022,7 @@ Proof.
 Qed.
 
 (** [MODEL]
-    Unicode 正規化形式 NFC (Normalization Form C) を適用する純粋関数。
+    モデルの有界な正準合成 (Unicode 正規化形式 NFC の一部) を適用する純粋関数。
     リストを走査し、隣接する正準合成可能ペアを決定論的に縮約する。
     対象となる合成ペアは `compose_pair` に定義されたもののみに限定され、
     連続結合文字の正準結合クラス (CCC) 順の並べ替えや NFD 再分解は有界モデルの対象外とする。
@@ -1541,7 +1544,7 @@ Qed.
 (** [MODEL]
     UsernameCaseMapped 正準化関数 (RFC 8265 Section 3.3 の一部)。
     1. 空文字列は拒絶 (None)。
-    2. 大文字小文字マッピング (Case Folding) を適用。
+    2. 大文字小文字マッピング (モデルの小文字化 precis_fold_string) を適用。
     3. モデルの有界な正準合成 (NFC の一部) を適用。
     4. 正規化後の文字列に対して禁止コードポイント検査を実施。
     5. 禁止文字が含まれていれば拒絶 (None)、全文字合法であれば正準化結果 (Some) を返却する。
@@ -1604,7 +1607,7 @@ Proof.
 Qed.
 
 (** [SPEC]
-    正準化成功時における出力文字列の全文字非禁止性保証定理。 *)
+    正準化成功時における出力文字列の全文字非禁止性補題。 *)
 Lemma username_case_mapped_no_disallowed : forall (s s' : PrecisString),
   precis_username_case_mapped s = Some s' ->
   Forall (fun cp => ~ disallowed_cp cp) s'.
