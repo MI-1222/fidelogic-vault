@@ -8,7 +8,7 @@
   ],
   "formal_model": "proofs/Theories/PrecisProfile.v",
   "rust_implementation": "crates/fidelogic-core/src/precis.rs",
-  "vector_count": 143,
+  "vector_count": 144,
   "vectors": [
     {
       "id": "rocq_golden_00_ascii_mixed",
@@ -3424,6 +3424,31 @@
         "utf8": "\u039f\u0394\u03a5\u03a3\u03a3\u0395\u03a5\u03a3",
         "error": null
       }
+    },
+    {
+      "id": "non_ascii_space_nbsp",
+      "category": "disallowed_space",
+      "source": "RFC 8265 Section 4.2.2",
+      "description": "Non-breaking space U+00A0 between 'pass' and 'word': rejected in UsernameCaseMapped, mapped to U+0020 in OpaqueString.",
+      "input": {
+        "codepoints": [112, 97, 115, 115, 160, 119, 111, 114, 100],
+        "utf8": "pass\u00a0word"
+      },
+      "username_case_mapped": {
+        "status": "err",
+        "codepoints": null,
+        "utf8": null,
+        "error": {
+          "kind": "DisallowedCodePoint",
+          "codepoint": 160
+        }
+      },
+      "opaque_string": {
+        "status": "ok",
+        "codepoints": [112, 97, 115, 115, 32, 119, 111, 114, 100],
+        "utf8": "pass word",
+        "error": null
+      }
     }
   ],
   "rfc_extended_reference_vectors": [
@@ -3456,21 +3481,6 @@
         "reason": "U+221E (Sm) is disallowed in IdentifierClass (RFC 7564 Section 4.2.3)."
       },
       "current_model_scope": "out_of_scope_unicode_category_table"
-    },
-    {
-      "id": "rfc8265_sec4_2_non_ascii_space_nbsp",
-      "source": "RFC 8265 Section 4.2.2",
-      "description": "Non-breaking space U+00A0 in 'pass\\u00A0word': mapped to U+0020 in full OpaqueString, disallowed in full UsernameCaseMapped.",
-      "input": {
-        "codepoints": [112, 97, 115, 115, 160, 119, 111, 114, 100],
-        "utf8": "pass\u00a0word"
-      },
-      "rfc_full_expected": {
-        "username_case_mapped": "err",
-        "opaque_string": "ok:pass word",
-        "reason": "RFC 8265 Section 4.2.2 maps Unicode Zs spaces to ASCII U+0020."
-      },
-      "current_model_scope": "out_of_scope_zs_space_mapping"
     }
   ]
 }

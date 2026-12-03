@@ -821,9 +821,9 @@ fn test_json_golden_suite_all_vectors() {
         suite.rust_implementation,
         "crates/fidelogic-core/src/precis.rs"
     );
-    assert_eq!(suite.vector_count, 143);
+    assert_eq!(suite.vector_count, 144);
     assert_eq!(suite.vectors.len(), suite.vector_count);
-    assert_eq!(suite.rfc_extended_count, 3);
+    assert_eq!(suite.rfc_extended_count, 2);
 
     let mut seen_ids = BTreeSet::new();
     let mut category_counts: BTreeMap<String, usize> = BTreeMap::new();
