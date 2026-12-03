@@ -1,7 +1,7 @@
 //! # PRECIS プロファイル正準化エンジン (RFC 7564 / RFC 8265)。
 //!
 //! 形式仕様 `proofs/Theories/PrecisProfile.v` に対応し、
-//! 禁止コードポイント判定、純粋関数型 Case Folding、正準合成 (NFC)、
+//! 禁止コードポイント判定、純粋関数型の小文字化 (一部の範囲だけを写像する簡易版)、正準合成 (NFC)、
 //! `UsernameCaseMapped` および `OpaqueString` プロファイル正準化を提供する。
 //!
 //! ## Normalization
@@ -210,7 +210,10 @@ pub fn find_opaque_disallowed_cp(cps: &[u32]) -> Option<u32> {
     PrecisProfile::OpaqueString.find_disallowed_cp(cps)
 }
 
-/// 単一コードポイントに対する純粋関数型 Case Folding (大文字小文字マッピング) を適用する。
+/// 単一コードポイントに対する純粋関数型の小文字化 (大文字小文字マッピング) を適用する。
+///
+/// RFC 8265 は、大文字とタイトルケースの文字を小文字へ写像することを求め、`toLowerCase()` の使用を勧める。
+/// 本関数は、そのうち次の範囲だけを写像する簡易版である。関数名の `fold` は、Unicode の Case Folding を実装するという意味ではない。
 ///
 /// `PrecisProfile.v` (`precis_fold_cp`) に一致し、以下の大文字領域を小文字 (`+ 32`) へ写像する。
 /// - ASCII 英大文字 (`0x0041..=0x005A`)。
@@ -233,7 +236,7 @@ pub const fn precis_fold_cp(cp: u32) -> u32 {
     }
 }
 
-/// 単一の Unicode スカラー値 (`char`) に対して Case Folding を適用する。
+/// 単一の Unicode スカラー値 (`char`) に対して、[`precis_fold_cp`] の小文字化を適用する。
 #[inline]
 #[must_use]
 pub const fn precis_fold_char(ch: char) -> char {
@@ -244,7 +247,7 @@ pub const fn precis_fold_char(ch: char) -> char {
     }
 }
 
-/// コードポイント列全体に対して Case Folding を適用する。
+/// コードポイント列全体に対して、[`precis_fold_cp`] の小文字化を適用する。
 #[cfg(feature = "alloc")]
 #[must_use]
 pub fn precis_fold_string(cps: &[u32]) -> Vec<u32> {
@@ -674,11 +677,11 @@ fn enforce_cps_to_vec(profile: PrecisProfile, cps: &[u32]) -> Result<Vec<u32>, P
 /// コードポイント列に対して `UsernameCaseMapped` プロファイル正準化 (RFC 8265 Section 3.3 形式モデル) を適用する。
 ///
 /// `proofs/Theories/PrecisProfile.v` の仕様に一致する範囲
-/// (限定 Case Folding、NFC 部分合成、および禁止文字検査; 幅マッピングおよび Bidi 規則は対象外) を実装する。
+/// (限定した範囲の小文字化、NFC 部分合成、および禁止文字検査; 幅マッピングおよび Bidi 規則は対象外) を実装する。
 ///
 /// 処理手順を以下に示す。
 /// 1. 空入力を拒絶 ([`PrecisError::EmptyInput`])。
-/// 2. Case Folding (`precis_fold_cp`) を適用。
+/// 2. 小文字化 (`precis_fold_cp`) を適用。
 /// 3. 有界な正準合成 (`PrecisNfcIter`。完全な NFC ではない) を適用。
 /// 4. 禁止コードポイント検査 (`is_disallowed_cp`) を実施し、違反時は [`PrecisError::DisallowedCodePoint`] を返却。
 ///
@@ -727,7 +730,7 @@ pub fn username_case_mapped_secret(input: &str) -> Result<SecretVec, PrecisError
 /// 処理手順を以下に示す。
 /// 1. 空入力を拒絶 ([`PrecisError::EmptyInput`])。
 /// 2. RFC 8265 Section 4.2.2 に従い、Unicode `Zs` カテゴリ文字を ASCII 空白 (`0x0020`) にマッピング (`map_zs_to_space`)。
-/// 3. Case Folding を行わずに、[`crate::nfc`] の完全な NFC を適用。
+/// 3. 小文字化を行わずに、[`crate::nfc`] の完全な NFC を適用。
 /// 4. `FreeformClass` 禁止コードポイント検査 (`is_opaque_disallowed_cp`) を実施し、
 ///    ASCII 空白 (`0x20`) を許可しつつ制御文字・サロゲート・私用領域・非文字等を
 ///    [`PrecisError::DisallowedCodePoint`] として拒絶する。
@@ -786,7 +789,7 @@ pub fn opaque_string_secret(input: &str) -> Result<SecretVec, PrecisError> {
 /// flowchart LR
 ///   Input["入力 （文字列またはコードポイント列）"] --> Profile{"プロファイル選択"}
 ///   Input -->|空| Empty["PrecisError::EmptyInput"]
-///   Profile -->|UsernameCaseMapped| Map1["Case Folding （小文字化）"]
+///   Profile -->|UsernameCaseMapped| Map1["小文字化 （一部の範囲）"]
 ///   Profile -->|OpaqueString| Map2["Zs空白マッピング （U+0020統一）"]
 ///   Map1 --> Bounded["PrecisNfcIter （有界な正準合成）"]
 ///   Map2 --> Full["nfc （完全なNFC）"]
@@ -799,7 +802,7 @@ pub fn opaque_string_secret(input: &str) -> Result<SecretVec, PrecisError> {
 #[cfg_attr(doc, aquamarine::aquamarine)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PrecisProfile {
-    /// ユーザー名用プロファイル (`IdentifierClass` + Case Folding + 有界な正準合成)。
+    /// ユーザー名用プロファイル (`IdentifierClass` + 小文字化 + 有界な正準合成)。
     UsernameCaseMapped,
     /// パスワード・暗号シークレット用プロファイル (`FreeformClass` + 大小文字維持 + 完全な NFC)。
     OpaqueString,
@@ -826,7 +829,7 @@ impl PrecisProfile {
         }
     }
 
-    /// 対象プロファイルの前処理(Case Folding または空白マッピング)をコードポイントに適用する。
+    /// 対象プロファイルの前処理(小文字化または空白マッピング)をコードポイントに適用する。
     #[inline]
     #[must_use]
     pub const fn map_cp(self, cp: u32) -> u32 {
