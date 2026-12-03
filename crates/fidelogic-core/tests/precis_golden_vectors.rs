@@ -812,7 +812,7 @@ fn test_json_parser_roundtrip_and_escapes() {
 }
 
 #[test]
-fn test_json_golden_suite_all_124_vectors() {
+fn test_json_golden_suite_all_vectors() {
     let suite = load_golden_suite().expect("ゴールデンテストベクタの読み込みと解析に成功。");
 
     assert_eq!(suite.schema_version, "1.0.0");
@@ -821,9 +821,9 @@ fn test_json_golden_suite_all_124_vectors() {
         suite.rust_implementation,
         "crates/fidelogic-core/src/precis.rs"
     );
-    assert_eq!(suite.vector_count, 124);
+    assert_eq!(suite.vector_count, 143);
     assert_eq!(suite.vectors.len(), suite.vector_count);
-    assert_eq!(suite.rfc_extended_count, 4);
+    assert_eq!(suite.rfc_extended_count, 3);
 
     let mut seen_ids = BTreeSet::new();
     let mut category_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -888,6 +888,9 @@ fn test_json_golden_suite_all_124_vectors() {
         "disallowed_space",
         "disallowed_out_of_bounds",
         "mutation_rejection",
+        "width_mapping",
+        "full_nfc",
+        "lowercase_table",
     ] {
         assert!(
             category_counts.get(required_category).copied().unwrap_or(0) >= 1,
