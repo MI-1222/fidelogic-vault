@@ -643,8 +643,7 @@ pub const SLOT_HEADER_BINDING_LEN: usize = 6;
 /// どの世代でも解錠できないスロットが黙って作られる。
 /// ヘッダーが手元にある場合は、結合を内部で行う `*_for_header` 版 ([`wrap_dek_slot0_for_header`] など) を使うと、渡し間違いを避けられる。
 /// ペッパー併用の Slot 0 には [`wrap_dek_slot0_with_secret_for_header`] と [`unwrap_dek_slot0_with_secret_for_header`] がある。
-/// `*_for_header` 版が無い `VaultEngine` のメソッド ([`VaultEngine::wrap_slot0`] など) には、
-/// `&slot_header_binding(&vault.header)` を渡す。
+/// `VaultEngine` のメソッド ([`VaultEngine::wrap_slot0`] など) にも、[`VaultEngine::wrap_slot0_for_header`] などの `*_for_header` 版がある。
 #[inline]
 #[must_use]
 pub const fn slot_header_binding(header: &VaultHeader) -> [u8; SLOT_HEADER_BINDING_LEN] {
@@ -2517,7 +2516,8 @@ impl VaultEngine {
     /// 初期パスワード設定やマスターパスワード変更時のスロット再生成に使用する。
     ///
     /// `vault_aad` には `&slot_header_binding(&vault.header)` を渡す。
-    /// `*_for_header` 版は無く、[`VaultHeader::associated_data`] を渡すと、解錠できないスロットが黙って作られる。
+    /// [`VaultHeader::associated_data`] を渡すと、解錠できないスロットが黙って作られる。
+    /// ヘッダーが手元にある場合は、結合を内部で行う [`Self::wrap_slot0_for_header`] を使うと、渡し間違いを避けられる。
     /// 詳細は [`slot_header_binding`] を参照。
     ///
     /// # Errors
@@ -2538,6 +2538,7 @@ impl VaultEngine {
     /// ペッパー (`secret`) を併用し、解錠状態の DEK から新しい Slot 0 エントリを生成する。
     ///
     /// `vault_aad` の渡し方は [`Self::wrap_slot0`] と同じである。
+    /// ヘッダーが手元にある場合は [`Self::wrap_slot0_with_secret_for_header`] が結合を内部で行う。
     ///
     /// # Errors
     ///
@@ -2558,6 +2559,7 @@ impl VaultEngine {
     /// 解錠状態の DEK を用いて新しい Slot 1 (WebAuthn PRF / HKDF-SHA256) エントリを生成する。
     ///
     /// `vault_aad` の渡し方は [`Self::wrap_slot0`] と同じである。
+    /// ヘッダーが手元にある場合は [`Self::wrap_slot1_for_header`] が結合を内部で行う。
     ///
     /// # Errors
     ///
@@ -2577,6 +2579,7 @@ impl VaultEngine {
     /// 解錠状態の DEK を用いて新しい Slot 2 (生リカバリーシークレット) エントリを生成する。
     ///
     /// `vault_aad` の渡し方は [`Self::wrap_slot0`] と同じである。
+    /// ヘッダーが手元にある場合は [`Self::wrap_slot2_for_header`] が結合を内部で行う。
     ///
     /// # Errors
     ///
@@ -2596,6 +2599,7 @@ impl VaultEngine {
     /// 解錠状態の DEK を用いて新しい Slot 2 (整形済み英数字リカバリーコード) エントリを生成する。
     ///
     /// `vault_aad` の渡し方は [`Self::wrap_slot0`] と同じである。
+    /// ヘッダーが手元にある場合は [`Self::wrap_slot2_code_for_header`] が結合を内部で行う。
     /// 正準化した複写は、ロックしていない通常のヒープに置かれる (詳細は [`normalize_recovery_code`])。
     ///
     /// # Errors
@@ -2611,6 +2615,103 @@ impl VaultEngine {
     ) -> Result<KekSlotEntry, VaultError> {
         let dek = self.dek()?;
         wrap_dek_slot2_code(dek, recovery_code, salt, nonce, vault_aad)
+    }
+
+    /// 解錠状態の DEK を用いて新しい Slot 0 (Argon2id) エントリを生成する。
+    ///
+    /// [`VaultHeader`] の不変部 ([`slot_header_binding`]) を関連データとしてバインドする。
+    /// 保存のたびに進む `epoch_id` は含めないため、世代が進んでもスロットを解錠できる。
+    ///
+    /// # Errors
+    ///
+    /// [`Self::wrap_slot0`] と同じエラー条件に従う。
+    pub fn wrap_slot0_for_header(
+        &self,
+        password: &[u8],
+        salt: &[u8; SLOT0_SALT_LEN],
+        nonce: &[u8; SLOT0_NONCE_LEN],
+        params: &Argon2Params,
+        header: &VaultHeader,
+    ) -> Result<KekSlotEntry, VaultError> {
+        self.wrap_slot0(password, salt, nonce, params, &slot_header_binding(header))
+    }
+
+    /// ペッパー (`secret`) を併用し、解錠状態の DEK から新しい Slot 0 エントリを生成する。
+    ///
+    /// 関連データの結合は [`Self::wrap_slot0_for_header`] と同じである。
+    ///
+    /// # Errors
+    ///
+    /// [`Self::wrap_slot0`] と同じエラー条件に従う。
+    pub fn wrap_slot0_with_secret_for_header(
+        &self,
+        password: &[u8],
+        salt: &[u8; SLOT0_SALT_LEN],
+        nonce: &[u8; SLOT0_NONCE_LEN],
+        params: &Argon2Params,
+        secret: &[u8],
+        header: &VaultHeader,
+    ) -> Result<KekSlotEntry, VaultError> {
+        self.wrap_slot0_with_secret(
+            password,
+            salt,
+            nonce,
+            params,
+            secret,
+            &slot_header_binding(header),
+        )
+    }
+
+    /// 解錠状態の DEK を用いて新しい Slot 1 (WebAuthn PRF / HKDF-SHA256) エントリを生成する。
+    ///
+    /// 関連データの結合は [`Self::wrap_slot0_for_header`] と同じである。
+    ///
+    /// # Errors
+    ///
+    /// [`Self::wrap_slot1`] と同じエラー条件に従う。
+    pub fn wrap_slot1_for_header(
+        &self,
+        prf_secret: &[u8],
+        salt: &[u8; SLOT1_SALT_LEN],
+        nonce: &[u8; SLOT1_NONCE_LEN],
+        header: &VaultHeader,
+    ) -> Result<KekSlotEntry, VaultError> {
+        self.wrap_slot1(prf_secret, salt, nonce, &slot_header_binding(header))
+    }
+
+    /// 解錠状態の DEK を用いて新しい Slot 2 (生リカバリーシークレット) エントリを生成する。
+    ///
+    /// 関連データの結合は [`Self::wrap_slot0_for_header`] と同じである。
+    ///
+    /// # Errors
+    ///
+    /// [`Self::wrap_slot2`] と同じエラー条件に従う。
+    pub fn wrap_slot2_for_header(
+        &self,
+        recovery_secret: &[u8],
+        salt: &[u8; SLOT2_SALT_LEN],
+        nonce: &[u8; SLOT2_NONCE_LEN],
+        header: &VaultHeader,
+    ) -> Result<KekSlotEntry, VaultError> {
+        self.wrap_slot2(recovery_secret, salt, nonce, &slot_header_binding(header))
+    }
+
+    /// 解錠状態の DEK を用いて新しい Slot 2 (整形済み英数字リカバリーコード) エントリを生成する。
+    ///
+    /// 関連データの結合は [`Self::wrap_slot0_for_header`] と同じである。
+    /// 正準化した複写は、ロックしていない通常のヒープに置かれる (詳細は [`normalize_recovery_code`])。
+    ///
+    /// # Errors
+    ///
+    /// [`Self::wrap_slot2_code`] と同じエラー条件に従う。
+    pub fn wrap_slot2_code_for_header(
+        &self,
+        recovery_code: &[u8],
+        salt: &[u8; SLOT2_SALT_LEN],
+        nonce: &[u8; SLOT2_NONCE_LEN],
+        header: &VaultHeader,
+    ) -> Result<KekSlotEntry, VaultError> {
+        self.wrap_slot2_code(recovery_code, salt, nonce, &slot_header_binding(header))
     }
 }
 
@@ -3029,6 +3130,160 @@ mod tests {
             unwrap_dek_slot0_with_secret_for_header(&misuse, password, pepper, &header).err(),
             Some(VaultError::Crypto(CryptoError::AeadDecryptionFailed)),
             "`epoch_id` を含む関連データで作ったスロットの拒否に失敗。"
+        );
+    }
+
+    /// Slot 0 だけを持つ Vault をパスワードで解錠したエンジンを返す。
+    fn unlocked_engine_for_wrap_tests(header: VaultHeader) -> VaultEngine {
+        let dek = test_dek();
+        let slot0 = wrap_dek_slot0_for_header(
+            &dek,
+            b"initial-master-password",
+            &test_salt(),
+            &test_nonce(),
+            &test_params(),
+            &header,
+        )
+        .unwrap();
+        let vault = Vault::new(header, vec![slot0], vec![]);
+        let mut engine = VaultEngine::from_slot_entries(&vault.slots);
+        engine
+            .unlock_vault_with_password(&vault, b"initial-master-password")
+            .unwrap();
+        engine
+    }
+
+    #[test]
+    fn test_vault_engine_wrap_slot_for_header_matches_header_binding() {
+        let header = test_header();
+        let binding = slot_header_binding(&header);
+        let engine = unlocked_engine_for_wrap_tests(header);
+        let password = b"rotated-master-password";
+        let pepper = b"app-secret-pepper-v1";
+        let (salt24, nonce) = (test_salt(), test_nonce());
+        let salt32 = test_salt32();
+        let prf = test_prf_secret();
+        let recovery = test_recovery_secret();
+        let params = test_params();
+
+        // 不変部を渡す版と同じエントリが作れる。
+        let slot0 = engine
+            .wrap_slot0_for_header(password, &salt24, &nonce, &params, &header)
+            .unwrap();
+        assert!(
+            slot0
+                == engine
+                    .wrap_slot0(password, &salt24, &nonce, &params, &binding)
+                    .unwrap(),
+            "Slot 0 で不変部を渡す版と同じエントリの生成に失敗。"
+        );
+        let slot0_pepper = engine
+            .wrap_slot0_with_secret_for_header(password, &salt24, &nonce, &params, pepper, &header)
+            .unwrap();
+        assert!(
+            slot0_pepper
+                == engine
+                    .wrap_slot0_with_secret(password, &salt24, &nonce, &params, pepper, &binding)
+                    .unwrap(),
+            "ペッパー併用の Slot 0 で不変部を渡す版と同じエントリの生成に失敗。"
+        );
+        let slot1 = engine
+            .wrap_slot1_for_header(&prf, &salt32, &nonce, &header)
+            .unwrap();
+        assert!(
+            slot1 == engine.wrap_slot1(&prf, &salt32, &nonce, &binding).unwrap(),
+            "Slot 1 で不変部を渡す版と同じエントリの生成に失敗。"
+        );
+        let slot2 = engine
+            .wrap_slot2_for_header(&recovery, &salt32, &nonce, &header)
+            .unwrap();
+        assert!(
+            slot2
+                == engine
+                    .wrap_slot2(&recovery, &salt32, &nonce, &binding)
+                    .unwrap(),
+            "Slot 2 で不変部を渡す版と同じエントリの生成に失敗。"
+        );
+        let slot2_code = engine
+            .wrap_slot2_code_for_header(TEST_RECOVERY_CODE, &salt32, &nonce, &header)
+            .unwrap();
+        assert!(
+            slot2_code
+                == engine
+                    .wrap_slot2_code(TEST_RECOVERY_CODE, &salt32, &nonce, &binding)
+                    .unwrap(),
+            "整形済みコードの Slot 2 で不変部を渡す版と同じエントリの生成に失敗。"
+        );
+
+        // 世代が進んだヘッダーの Vault でも、Vault 全体からの解錠 API で解錠できる。
+        let mut next_epoch = header;
+        next_epoch.epoch_id += 1;
+        let dek = test_dek();
+        let unlock_with = |entry: &KekSlotEntry, credential: SlotCredential<'_>| {
+            let vault = Vault::new(next_epoch, vec![entry.clone()], vec![]);
+            let mut engine = VaultEngine::from_slot_entries(&vault.slots);
+            engine
+                .unlock_vault_with_credential(&vault, credential)
+                .unwrap();
+            assert_eq!(engine.dek().unwrap().as_bytes(), dek.as_bytes());
+        };
+        unlock_with(&slot0, SlotCredential::password(password));
+        unlock_with(
+            &slot0_pepper,
+            SlotCredential::password_with_secret(password, pepper),
+        );
+        unlock_with(&slot1, SlotCredential::prf(&prf));
+        unlock_with(&slot2, SlotCredential::recovery(&recovery));
+        unlock_with(
+            &slot2_code,
+            SlotCredential::recovery_code(TEST_RECOVERY_CODE),
+        );
+    }
+
+    #[test]
+    fn test_vault_engine_wrap_slot_for_header_requires_unlocked_state() {
+        let header = test_header();
+        let engine = VaultEngine::from_slot_entries(&[]);
+        let (salt24, nonce, salt32) = (test_salt(), test_nonce(), test_salt32());
+        let params = test_params();
+        let expected = Some(VaultError::InvalidState);
+
+        assert_eq!(
+            engine
+                .wrap_slot0_for_header(b"password", &salt24, &nonce, &params, &header)
+                .err(),
+            expected
+        );
+        assert_eq!(
+            engine
+                .wrap_slot0_with_secret_for_header(
+                    b"password",
+                    &salt24,
+                    &nonce,
+                    &params,
+                    b"pepper",
+                    &header
+                )
+                .err(),
+            expected
+        );
+        assert_eq!(
+            engine
+                .wrap_slot1_for_header(&test_prf_secret(), &salt32, &nonce, &header)
+                .err(),
+            expected
+        );
+        assert_eq!(
+            engine
+                .wrap_slot2_for_header(&test_recovery_secret(), &salt32, &nonce, &header)
+                .err(),
+            expected
+        );
+        assert_eq!(
+            engine
+                .wrap_slot2_code_for_header(TEST_RECOVERY_CODE, &salt32, &nonce, &header)
+                .err(),
+            expected
         );
     }
 
