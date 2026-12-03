@@ -15,7 +15,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::TempDir;
+use common::{TempDir, open_pty};
 use fidelogic_cli::error::CliError;
 use fidelogic_cli::secret_input::{
     MAX_PASSWORD_LEN, PasswordSource, SecretInput, SecretInputError, read_password,
@@ -286,20 +286,7 @@ fn verify_descriptors(watcher: &InterruptWatcher) -> TestResult {
         );
     }
 
-    let (mut master, mut slave) = (-1, -1);
-    // SAFETY: 2 つの出力先は有効で、名前、端末属性、窓の大きさには null を渡す。
-    let opened = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        )
-    };
-    assert_eq!(opened, 0, "疑似端末の作成に失敗。");
-    // SAFETY: `openpty` が成功した直後の記述子で、所有者は他に無い。
-    let (_master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let (_master, slave) = open_pty().map_err(|error| format!("疑似端末の作成に失敗: {error}"))?;
     assert_eq!(
         read(slave.as_raw_fd()),
         Err(SecretInputError::Tty(TtyError::DescriptorIsTerminal))

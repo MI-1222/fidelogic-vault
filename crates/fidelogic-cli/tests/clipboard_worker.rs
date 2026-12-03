@@ -13,7 +13,6 @@
 mod common;
 
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -21,7 +20,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use common::TempDir;
+use common::{TempDir, open_pty};
 use fidelogic_cli::sys::clipboard::{
     CLEAR_DELAY, ClipboardError, HistoryPolicy, MAX_TEXT_LEN, WORKER_SUBCOMMAND, copy_via_worker,
     reap_finished_workers,
@@ -90,26 +89,6 @@ fn test_invalid_input_fails_with_one_status_byte() -> TestResult {
         assert_eq!(stderr.lines().count(), 1, "{stderr}");
     }
     Ok(())
-}
-
-/// 疑似端末のプログラム側の記述子を開く。利用者側は呼び出し側が保持する。
-fn open_pty() -> Result<(OwnedFd, OwnedFd), Box<dyn std::error::Error>> {
-    let (mut master, mut slave) = (-1, -1);
-    // SAFETY: 2 つの出力先は有効で、名前、端末属性、窓の大きさには null を渡す。
-    let result = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        )
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: `openpty` が成功した直後の記述子で、所有者は他に無い。
-    Ok(unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) })
 }
 
 /// 利用者が端末から直接起動した場合 (標準入力が端末) は、入力を読まずに拒否する。

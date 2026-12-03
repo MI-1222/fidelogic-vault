@@ -220,6 +220,49 @@ fn open_pty_descriptors() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) })
 }
 
+/// 疑似端末を作り、`(マスター側, スレーブ側)` の記述子を返す。
+///
+/// 一時的な失敗 ([`TRANSIENT_OPENPTY_ERRNO`]) は、やり直したことを標準エラー出力に残して続ける。
+/// 記述子の属性は `openpty` が返したままで、`FD_CLOEXEC` は付かない。
+/// 疑似端末を作るテストは、`openpty` を直接呼ばずに、この関数か [`open_parent_pty`] を使う。
+///
+/// # Errors
+///
+/// 疑似端末の作成に失敗した場合。
+pub fn open_pty() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    retry_transient_openpty(open_pty_descriptors, |attempt| {
+        // 標準エラー出力に直接書き、テストの出力の捕捉を受けずに残す。書けない場合も続ける。
+        let _ = writeln!(
+            std::io::stderr(),
+            "openpty が errno {TRANSIENT_OPENPTY_ERRNO} で失敗したため、やり直します ({attempt} 回目の失敗)。"
+        );
+    })
+}
+
+/// [`open_pty`] で作った両端に `FD_CLOEXEC` を付け、マスター側を非ブロッキングにして返す。
+///
+/// 親が疑似端末を保持して子を起動するテスト向けである。子には、起動の指定でスレーブ側を渡す。
+/// `openpty` の後に `FD_CLOEXEC` を付けるため、その間に別のスレッドが子を起動すると、記述子が子へ引き継がれる。
+/// 並行して子を起動するテストは、[`spawn_lock`] を保持して呼ぶ。
+///
+/// # Errors
+///
+/// 疑似端末の作成、または記述子の設定に失敗した場合。
+pub fn open_parent_pty() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let (master, slave) = open_pty()?;
+    for descriptor in [master.as_raw_fd(), slave.as_raw_fd()] {
+        // SAFETY: 整数引数だけで、記述子の属性を変更する。
+        if unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    // SAFETY: 同上。
+    if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((master, slave))
+}
+
 /// 疑似端末の両端。
 pub struct Pty {
     /// 利用者の側。読み込みは非ブロッキングである。
@@ -232,23 +275,7 @@ pub struct Pty {
 
 impl Pty {
     pub fn open() -> Result<Self, Box<dyn Error>> {
-        let (master, slave) = retry_transient_openpty(open_pty_descriptors, |attempt| {
-            // 標準エラー出力に直接書き、テストの出力の捕捉を受けずに残す。書けない場合も続ける。
-            let _ = writeln!(
-                std::io::stderr(),
-                "openpty が errno {TRANSIENT_OPENPTY_ERRNO} で失敗したため、やり直します ({attempt} 回目の失敗)。"
-            );
-        })?;
-        for descriptor in [master.as_raw_fd(), slave.as_raw_fd()] {
-            // SAFETY: 整数引数だけで、記述子の属性を変更する。
-            if unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-        }
-        // SAFETY: 同上。
-        if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        let (master, slave) = open_parent_pty()?;
         Ok(Self {
             master,
             slave,
