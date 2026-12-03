@@ -192,6 +192,7 @@ jobs:
           cat "${RUNNER_TEMP}/release-notes.md"
 
       # `--target` により、公開の時に作られるタグは、検査したコミットを指す。
+      # 版に pre-release の部分 (`-beta.1` など) がある場合は `--prerelease` を付け、公開しても「Latest」にならないようにする。
       - name: Create the draft release
         working-directory: ${{ runner.temp }}/release
         env:
@@ -199,9 +200,14 @@ jobs:
           TARBALL: ${{ needs.build.outputs.tarball }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
+          prerelease_args=()
+          if [[ "${VERSION}" == *-* ]]; then
+            prerelease_args=(--prerelease)
+          fi
           gh release create "v${VERSION}" \
             --repo "${GITHUB_REPOSITORY}" \
             --draft \
+            "${prerelease_args[@]}" \
             --target "${GITHUB_SHA}" \
             --title "v${VERSION}" \
             --notes-file "${RUNNER_TEMP}/release-notes.md" \
