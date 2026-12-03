@@ -899,6 +899,28 @@ mod tests {
         Ok(())
     }
 
+    /// ヘルプの警告が、語の途中の位置で折り返されないこと。
+    ///
+    /// `bpaf` は ASCII の空白の位置で折り返すため、警告に空白が含まれると、その直後で改行される。
+    #[test]
+    fn test_help_history_warning_is_not_wrapped_mid_sentence() -> TestResult {
+        for name in ["get", "unlock"] {
+            let help = match parse_strs(&[name, "--help"]) {
+                Err(ParseExit::Help(text)) => text,
+                other => return Err(format!("{name} --help の解析に失敗: {other:?}").into()),
+            };
+            let first_line = help
+                .lines()
+                .find(|line| line.starts_with("コピーした内容は"))
+                .ok_or_else(|| format!("{name} のヘルプの警告の行の確認に失敗: {help}"))?;
+            assert!(
+                first_line.contains("消去の前に内容を保存します。"),
+                "{name} のヘルプの警告が途中で折り返されていました: {first_line}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_set_notes_sources() -> TestResult {
         for (args, expected) in [
