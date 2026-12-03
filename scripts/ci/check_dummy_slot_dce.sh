@@ -216,6 +216,58 @@ def decode_data(text):
 data_re = re.compile(r'^\s*\(data\s+(?:\(;\d+;\)\s+)?\(i32\.const\s+(\d+)\)\s+"(.*)"\)', re.MULTILINE)
 segments = [(int(m.group(1)), decode_data(m.group(2))) for m in data_re.finditer(content)]
 
+# 値が置かれたデータ区画の範囲 [開始, 終了) を、重ならない出現ごとにすべて返す.
+def data_ranges(marker):
+    ranges = []
+    for start, data in segments:
+        pos = data.find(marker)
+        while pos != -1:
+            ranges.append((start + pos, start + pos + len(marker)))
+            pos = data.find(marker, pos + len(marker))
+    return ranges
+
+# 定数の参照の形. wasm2wat は 1 行 1 命令で出力するため、`i32.const` は直後の命令と合わせて読む.
+#   (1) `i32.const <アドレス>`: 定数へのポインタとして渡す形. 定数の範囲の内側を指すものも含む.
+#   (2) `i32.const <基底>` の直後の `*.load*  offset=<差分>`: コンパイラが差分をオフセットに畳んだ形. 基底 + 差分が範囲に入るものを参照とみなす.
+#   (3) `i32.const` 以外が基底の `*.load*  offset=<差分>` (`local.get <添字>` など): 基底の値は追跡できないため、差分だけが範囲に入るものを参照とみなす.
+# 定数の値は、実効アドレスの計算に合わせて 32 ビットの符号なしとして扱う.
+# 直後の命令が比較や論理演算など数値として使う命令の場合は、同じ数値でもアドレスの参照とみなさない.
+const_re = re.compile(r'^i32\.const\s+(-?\d+)$')
+load_re = re.compile(r'^[if](?:32|64)\.load\w*(?:\s+offset=(\d+))?')
+numeric_ops = {
+    "i32.eqz", "i32.eq", "i32.ne", "i32.lt_s", "i32.lt_u", "i32.gt_s", "i32.gt_u", "i32.le_s", "i32.le_u", "i32.ge_s", "i32.ge_u",
+    "i32.and", "i32.or", "i32.xor", "i32.shl", "i32.shr_s", "i32.shr_u", "i32.rotl", "i32.rotr",
+    "i32.sub", "i32.mul", "i32.div_s", "i32.div_u", "i32.rem_s", "i32.rem_u", "i32.clz", "i32.ctz", "i32.popcnt",
+}
+
+# 関数 1 つの中で、範囲を参照する命令の形を、出現順にすべて返す.
+def reference_forms(fid, ranges):
+    body = [line.strip() for line in funcs[fid][1]]
+    forms = []
+    for idx, line in enumerate(body):
+        const = const_re.match(line)
+        loaded = load_re.match(line)
+        if const:
+            base = int(const.group(1)) & 0xFFFFFFFF
+            following = body[idx + 1] if idx + 1 < len(body) else ""
+            folded = load_re.match(following)
+            if folded:
+                address = base + int(folded.group(1) or 0)
+                form = f"{line}; {following}"
+            elif following.split(" ")[0] in numeric_ops:
+                continue
+            else:
+                address = base
+                form = line
+        elif loaded and not (idx > 0 and const_re.match(body[idx - 1])):
+            address = int(loaded.group(1) or 0)
+            form = f"{body[idx - 1] if idx > 0 else ''}; {line}"
+        else:
+            continue
+        if any(start <= address < end for start, end in ranges):
+            forms.append(form)
+    return forms
+
 for unlock_sym, dummy_markers in unlock_markers.items():
     unlock_fid = resolve_export(unlock_sym)
     if not unlock_fid:
@@ -223,16 +275,18 @@ for unlock_sym, dummy_markers in unlock_markers.items():
         sys.exit(1)
     unlock_chain = trace_reachable(unlock_fid)
     for label, marker in dummy_markers:
-        loads = {f"i32.const {start + data.find(marker)}" for start, data in segments if marker in data}
-        if not loads:
+        ranges = data_ranges(marker)
+        if not ranges:
             print(f"Error: [{profile}] {label}の定数がデータ区画に見つかりません。", file=sys.stderr)
             sys.exit(1)
-        refs = sorted(fid for fid in unlock_chain if fid in funcs and any(line.strip() in loads for line in funcs[fid][1]))
+        refs = {fid: reference_forms(fid, ranges) for fid in sorted(unlock_chain) if fid in funcs}
+        refs = {fid: forms for fid, forms in refs.items() if forms}
         if not refs:
             print(f"Error: [{profile}] '{unlock_sym}' から{label}を参照する処理に到達できません！", file=sys.stderr)
             print("ダミー演算の呼び出しが、改修またはコンパイラ最適化 (DCE) により除去された可能性があります。", file=sys.stderr)
             sys.exit(1)
-        print(f"==> [{profile}] [SUCCESS] Verified '{unlock_sym}' reaches dummy constant ({label}) -> funcs {refs}")
+        forms = sorted({form for fs in refs.values() for form in fs})
+        print(f"==> [{profile}] [SUCCESS] Verified '{unlock_sym}' reaches dummy constant ({label}) -> funcs {sorted(refs)} via {forms}")
 EOF
 
 echo "==> [profile-vault (production)] Disassembling Wasm to WAT via wasm2wat..."
@@ -317,14 +371,68 @@ def decode_data(text):
 data_re = re.compile(r'^\s*\(data\s+(?:\(;\d+;\)\s+)?\(i32\.const\s+(\d+)\)\s+"(.*)"\)', re.MULTILINE)
 segments = [(int(m.group(1)), decode_data(m.group(2))) for m in data_re.finditer(content)]
 
-def load_instructions(marker):
-    return {f"i32.const {start + data.find(marker)}" for start, data in segments if marker in data}
+# 値が置かれたデータ区画の範囲 [開始, 終了) を、重ならない出現ごとにすべて返す.
+def data_ranges(marker):
+    ranges = []
+    for start, data in segments:
+        pos = data.find(marker)
+        while pos != -1:
+            ranges.append((start + pos, start + pos + len(marker)))
+            pos = data.find(marker, pos + len(marker))
+    return ranges
+
+# 定数の参照の形. wasm2wat は 1 行 1 命令で出力するため、`i32.const` は直後の命令と合わせて読む.
+#   (1) `i32.const <アドレス>`: 定数へのポインタとして渡す形. 定数の範囲の内側を指すものも含む.
+#   (2) `i32.const <基底>` の直後の `*.load*  offset=<差分>`: コンパイラが差分をオフセットに畳んだ形. 基底 + 差分が範囲に入るものを参照とみなす.
+#   (3) `i32.const` 以外が基底の `*.load*  offset=<差分>` (`local.get <添字>` など): 基底の値は追跡できないため、差分だけが範囲に入るものを参照とみなす.
+# 定数の値は、実効アドレスの計算に合わせて 32 ビットの符号なしとして扱う.
+# 直後の命令が比較や論理演算など数値として使う命令の場合は、同じ数値でもアドレスの参照とみなさない.
+const_re = re.compile(r'^i32\.const\s+(-?\d+)$')
+load_re = re.compile(r'^[if](?:32|64)\.load\w*(?:\s+offset=(\d+))?')
+numeric_ops = {
+    "i32.eqz", "i32.eq", "i32.ne", "i32.lt_s", "i32.lt_u", "i32.gt_s", "i32.gt_u", "i32.le_s", "i32.le_u", "i32.ge_s", "i32.ge_u",
+    "i32.and", "i32.or", "i32.xor", "i32.shl", "i32.shr_s", "i32.shr_u", "i32.rotl", "i32.rotr",
+    "i32.sub", "i32.mul", "i32.div_s", "i32.div_u", "i32.rem_s", "i32.rem_u", "i32.clz", "i32.ctz", "i32.popcnt",
+}
+
+# 関数 1 つの中で、範囲を参照する命令の形を、出現順にすべて返す.
+def reference_forms(fid, ranges):
+    body = [line.strip() for line in funcs[fid][1]]
+    forms = []
+    for idx, line in enumerate(body):
+        const = const_re.match(line)
+        loaded = load_re.match(line)
+        if const:
+            base = int(const.group(1)) & 0xFFFFFFFF
+            following = body[idx + 1] if idx + 1 < len(body) else ""
+            folded = load_re.match(following)
+            if folded:
+                address = base + int(folded.group(1) or 0)
+                form = f"{line}; {following}"
+            elif following.split(" ")[0] in numeric_ops:
+                continue
+            else:
+                address = base
+                form = line
+        elif loaded and not (idx > 0 and const_re.match(body[idx - 1])):
+            address = int(loaded.group(1) or 0)
+            form = f"{body[idx - 1] if idx > 0 else ''}; {line}"
+        else:
+            continue
+        if any(start <= address < end for start, end in ranges):
+            forms.append(form)
+    return forms
 
 def funcs_matching(chain, predicate):
     return sorted((fid for fid in chain if fid in funcs and predicate("\n".join(funcs[fid][1]))), key=lambda x: (len(x), x))
 
-def funcs_loading(chain, loads):
-    return sorted((fid for fid in chain if fid in funcs and any(line.strip() in loads for line in funcs[fid][1])), key=lambda x: (len(x), x))
+# 範囲を参照する関数を、番号の順に {関数: 命令の形の一覧} で返す.
+def funcs_referencing(chain, ranges):
+    refs = {fid: reference_forms(fid, ranges) for fid in chain if fid in funcs}
+    return {fid: forms for fid, forms in sorted(refs.items(), key=lambda x: (len(x[0]), x[0])) if forms}
+
+def distinct_forms(refs):
+    return sorted({form for forms in refs.values() for form in forms})
 
 # ゼロ書き込みのループ、または memory.fill によるゼロ埋めを持つ関数.
 zero_loop_funcs = set()
@@ -348,8 +456,8 @@ if len(zeroize_candidates) != 1:
 zeroize_fid = zeroize_candidates[0]
 
 # XChaCha20 の定数 (データ区画の "expand 32-byte k") を参照する命令.
-chacha_loads = load_instructions(b"expand 32-byte k")
-if not chacha_loads:
+chacha_ranges = data_ranges(b"expand 32-byte k")
+if not chacha_ranges:
     print(f"Error: [{profile}] XChaCha20 の定数 'expand 32-byte k' がデータ区画に見つかりません。", file=sys.stderr)
     sys.exit(1)
 
@@ -379,7 +487,8 @@ for unlock_sym, dummy_markers in unlock_markers.items():
     # (B) Argon2id の Blake2b 初期化定数、または 64bit の回転と排他的論理和.
     argon_funcs = funcs_matching(chain, lambda b: "7640891576956012808" in b or ("i64.rotr" in b and "i64.xor" in b))
     # (C) XChaCha20 の定数の参照と、Poly1305 の 26bit のマスク (0x3ffffff). 検査用ビルドの復号との共通関数の数は、本番では使えない.
-    chacha_funcs = funcs_loading(chain, chacha_loads)
+    chacha_refs = funcs_referencing(chain, chacha_ranges)
+    chacha_funcs = list(chacha_refs)
     poly_funcs = funcs_matching(chain, lambda b: "67108863" in b)
     # (D) 消去の関数 (`dealloc` から特定したもの).
     zero_funcs = [zeroize_fid] if zeroize_fid in chain else []
@@ -395,20 +504,21 @@ for unlock_sym, dummy_markers in unlock_markers.items():
             print(f"Error: [{profile}] '{unlock_sym}' から{label}に到達できません！", file=sys.stderr)
             print(f"{hint}の演算が、改修またはコンパイラ最適化 (DCE) により除去された可能性があります。", file=sys.stderr)
             sys.exit(1)
-        print(f"==> [{profile}] [SUCCESS] Verified '{unlock_sym}' reaches {label} -> funcs {found}")
+        via = f" via {distinct_forms(chacha_refs)}" if found is chacha_funcs else ""
+        print(f"==> [{profile}] [SUCCESS] Verified '{unlock_sym}' reaches {label} -> funcs {found}{via}")
 
     # (E) ダミー演算だけが使う定数を参照する命令への到達.
     for label, marker in dummy_markers:
-        loads = load_instructions(marker)
-        if not loads:
+        ranges = data_ranges(marker)
+        if not ranges:
             print(f"Error: [{profile}] {label}の定数がデータ区画に見つかりません。", file=sys.stderr)
             sys.exit(1)
-        refs = funcs_loading(chain, loads)
+        refs = funcs_referencing(chain, ranges)
         if not refs:
             print(f"Error: [{profile}] '{unlock_sym}' から{label}を参照する処理に到達できません！", file=sys.stderr)
             print("ダミー演算の呼び出しが、改修またはコンパイラ最適化 (DCE) により除去された可能性があります。", file=sys.stderr)
             sys.exit(1)
-        print(f"==> [{profile}] [SUCCESS] Verified '{unlock_sym}' reaches dummy constant ({label}) -> funcs {refs}")
+        print(f"==> [{profile}] [SUCCESS] Verified '{unlock_sym}' reaches dummy constant ({label}) -> funcs {list(refs)} via {distinct_forms(refs)}")
 EOF
 
 # GitHub Actions Step Summary の出力
