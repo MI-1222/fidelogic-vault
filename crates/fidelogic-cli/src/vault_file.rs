@@ -28,6 +28,14 @@
 //! | 世代が読み込み時より古い (古いスナップショットでの上書き) | [`VaultError::RollbackDetected`] |
 //! | 世代が進んでいる、世代以外のヘッダーが異なる、ヘッダーが壊れている、ファイルが無い | [`VaultFileError::ModifiedExternally`] |
 //!
+//! 表は次の順に判定する。複数の行に当てはまる場合は、先に当てはまった行の結果になる。
+//!
+//! 1. ヘッダーを読めない (壊れている、ファイルが無い) 場合は [`VaultFileError::ModifiedExternally`]。
+//! 2. 世代が読み込み時より古い場合は [`VaultError::RollbackDetected`]。`version` や `suite_id` など世代以外のヘッダーも異なっていても、この結果になる。
+//! 3. 世代以外のヘッダーが異なる、または世代が進んでいる場合は [`VaultFileError::ModifiedExternally`]。
+//!
+//! どちらの結果でも保存は中止し、ディスク上の Vault は変更しない。違いは、利用者に示す原因だけである。
+//!
 //! 読み込みから保存までロックを保持する処理どうしは、ロックによって直列化されるため、この検証に掛からない。
 //! 読み込みと保存の間でロックを手放す場合は、他の処理の更新がこの検証に掛かる。
 //! 検証が見つけるのは、ロックを取得しない外部のツールによる、ヘッダーの変更を伴う更新との競合である。
@@ -43,9 +51,9 @@
 use core::fmt;
 
 use fidelogic_core::{
-    EntrySource, KEK_SLOT_HEADER_LEN, KekSlotEntry, SystemError, TLV_HEADER_LEN, TlvRecord,
-    VAULT_HEADER_LEN, Vault, VaultCipher, VaultError, VaultHeader, deserialize_header, load_vault,
-    seal_vault, serialize,
+    EntrySource, KEK_SLOT_HEADER_LEN, KekSlotEntry, SystemError, TLV_HEADER_LEN, TlvParseError,
+    TlvRecord, VAULT_HEADER_LEN, Vault, VaultCipher, VaultError, VaultHeader, deserialize_header,
+    load_vault, seal_vault, serialize,
 };
 
 use crate::sys::storage::{
@@ -70,7 +78,8 @@ pub const MAX_VAULT_FILE_LEN: u64 = VAULT_HEADER_LEN as u64
 pub enum VaultFileError {
     /// ファイルの読み書きに失敗した。
     Storage(StorageError),
-    /// Vault の解析、再暗号化、直列化に失敗した。世代の巻き戻し ([`VaultError::RollbackDetected`]) もここに含む。
+    /// Vault の解析と再暗号化に失敗した。世代の巻き戻し ([`VaultError::RollbackDetected`]) もここに含む。
+    /// 直列化が容量の上限で失敗した場合は、[`VaultFileError::CapacityExceeded`] になる。
     Vault(VaultError),
     /// 読み込んだ後に、ディスク上の Vault がロックを取得しない処理によって変更された。
     ModifiedExternally,
@@ -78,6 +87,8 @@ pub enum VaultFileError {
     PathMismatch,
     /// 世代 (`epoch_id`) が上限に達しており、これ以上進められない。
     EpochExhausted,
+    /// 保存後の Vault が、フォーマットの上限 (レコード数が 65,535 件など) を超えており、直列化できない。
+    CapacityExceeded,
 }
 
 impl From<StorageError> for VaultFileError {
@@ -106,6 +117,9 @@ impl fmt::Display for VaultFileError {
             Self::EpochExhausted => {
                 f.write_str("Vault の世代が上限に達したため、保存を中止しました。")
             }
+            Self::CapacityExceeded => f.write_str(
+                "保存後の Vault が容量の上限を超えるため、保存を中止しました。エントリを減らすか、メモを短くしてください。",
+            ),
         }
     }
 }
@@ -218,8 +232,10 @@ pub struct SavedVault {
 /// - ディスク上の Vault の世代が読み込み時より古い場合は [`VaultFileError::Vault`] (`VaultError::RollbackDetected`)。
 /// - ディスク上の Vault のヘッダー (世代以外) が読み込み時から変更されている、または存在しない場合は [`VaultFileError::ModifiedExternally`]。
 /// - 世代が `u64::MAX` に達している場合は [`VaultFileError::EpochExhausted`]。
-/// - 再暗号化に失敗した場合 (暗号スイートの不一致、`entry_id` の重複、乱数源の失敗など) と、
-///   直列化に失敗した場合 (レコード数の超過など) は [`VaultFileError::Vault`]。
+/// - 再暗号化に失敗した場合 (暗号スイートの不一致、`entry_id` の重複、乱数源の失敗など) は [`VaultFileError::Vault`]。
+///   1 件のエントリのチャンク数が `u16` を超える場合と、スロットが 255 個を超える場合も、再暗号化の失敗として [`VaultFileError::Vault`] になる。
+///   CLI のエントリは、チャンク数の上限 (約 12.6 MB) よりはるかに小さい上限で入力を拒否するため、通常は到達しない。
+/// - 保存後の Vault の直列化が、フォーマットの上限 (レコード数が 65,535 件を超えるなど) で失敗した場合は [`VaultFileError::CapacityExceeded`]。
 /// - 読み書きに失敗した場合は [`VaultFileError::Storage`]。
 ///
 /// いずれの失敗でも、ディスク上の Vault は変更しない。
@@ -248,7 +264,10 @@ where
         entries,
         fill_random,
     )?;
-    let contents = serialize(&vault).map_err(VaultError::Parse)?;
+    let contents = serialize(&vault).map_err(|error| match error {
+        TlvParseError::InvalidLength => VaultFileError::CapacityExceeded,
+        other => VaultFileError::Vault(VaultError::Parse(other)),
+    })?;
 
     let directory_sync = write_vault_file_atomically(lock, &contents)?;
     Ok(SavedVault {
@@ -274,7 +293,8 @@ fn parse_vault(contents: &[u8]) -> Result<Vault, VaultError> {
 ///
 /// # Errors
 ///
-/// モジュール doc の「検証で検知するもの」の表のとおり。世代が上限の場合は [`VaultFileError::EpochExhausted`]。
+/// モジュール doc の「検証で検知するもの」の表のとおり。表の判定の順序もモジュール doc に従う。
+/// 世代が上限の場合は [`VaultFileError::EpochExhausted`]。
 fn next_header_after_check(
     loaded: &VaultHeader,
     on_disk: Option<&[u8]>,
@@ -351,6 +371,26 @@ mod tests {
             check(&header(7), Some(&disk)),
             Err(VaultFileError::Vault(VaultError::RollbackDetected)),
         );
+    }
+
+    /// 世代が古い場合は、世代以外のヘッダーが異なっていても、外部の変更ではなく巻き戻しとして扱うこと。
+    #[test]
+    fn test_next_header_prefers_rollback_over_other_header_differences() {
+        let loaded = header(7);
+        let mut other_suite = header(6);
+        other_suite.suite_id = 2;
+        let mut other_version = header(6);
+        other_version.version = 2;
+        for (label, disk) in [
+            ("暗号スイートが異なる", serialize_header(&other_suite)),
+            ("バージョンが異なる", serialize_header(&other_version)),
+        ] {
+            assert_eq!(
+                check(&loaded, Some(&disk)),
+                Err(VaultFileError::Vault(VaultError::RollbackDetected)),
+                "世代が古く{label}場合の分類に失敗。"
+            );
+        }
     }
 
     #[test]
@@ -436,6 +476,7 @@ mod tests {
             VaultFileError::ModifiedExternally,
             VaultFileError::PathMismatch,
             VaultFileError::EpochExhausted,
+            VaultFileError::CapacityExceeded,
         ];
         for error in errors {
             assert!(

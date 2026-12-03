@@ -92,7 +92,7 @@ pub enum CliError {
     VaultCreationFailed,
     /// 読み込む Vault のパスに、ファイルが無い。
     VaultNotFound,
-    /// Vault の保存を中止した (外部の変更、世代の上限など)。
+    /// Vault の保存を中止した (外部の変更、世代の上限、容量の上限の超過など)。
     VaultFile(VaultFileError),
     /// Vault の保存に必要な暗号処理に失敗した。
     VaultSaveFailed,
@@ -196,7 +196,8 @@ impl CliError {
             VaultFileError::Vault(error) => Self::from_unlock_error(error),
             VaultFileError::ModifiedExternally
             | VaultFileError::PathMismatch
-            | VaultFileError::EpochExhausted => Self::VaultFile(error),
+            | VaultFileError::EpochExhausted
+            | VaultFileError::CapacityExceeded => Self::VaultFile(error),
         }
     }
 
@@ -206,7 +207,8 @@ impl CliError {
     ///
     /// ファイルの操作の失敗は [`CliError::Storage`]、世代の巻き戻しは [`CliError::RollbackDetected`]、
     /// 乱数の取得の失敗は [`CliError::EntropySourceFailed`]、
-    /// その他の暗号処理と直列化の失敗は [`CliError::VaultSaveFailed`]、それ以外は [`CliError::VaultFile`]。
+    /// その他の暗号処理と直列化の失敗は [`CliError::VaultSaveFailed`]、
+    /// 容量の上限の超過を含むそれ以外は [`CliError::VaultFile`]。
     #[must_use]
     pub const fn from_save_error(error: VaultFileError) -> Self {
         match error {
@@ -218,7 +220,8 @@ impl CliError {
             VaultFileError::Vault(_) => Self::VaultSaveFailed,
             VaultFileError::ModifiedExternally
             | VaultFileError::PathMismatch
-            | VaultFileError::EpochExhausted => Self::VaultFile(error),
+            | VaultFileError::EpochExhausted
+            | VaultFileError::CapacityExceeded => Self::VaultFile(error),
         }
     }
 
@@ -650,10 +653,11 @@ mod tests {
     }
 
     /// 保存を中止する理由のうち、`CliError` に固有の分類を持たないもの。
-    const VAULT_FILE_ERRORS: [VaultFileError; 3] = [
+    const VAULT_FILE_ERRORS: [VaultFileError; 4] = [
         VaultFileError::ModifiedExternally,
         VaultFileError::PathMismatch,
         VaultFileError::EpochExhausted,
+        VaultFileError::CapacityExceeded,
     ];
 
     /// 読み込みの解析の失敗は、対応していないバージョンを除き、解錠の失敗と同じ出力にすること。
