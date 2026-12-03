@@ -642,8 +642,9 @@ pub const SLOT_HEADER_BINDING_LEN: usize = 6;
 /// ラップは成功するが、Vault 全体から解錠する [`VaultEngine::unlock_vault_with_password`] などでは、
 /// どの世代でも解錠できないスロットが黙って作られる。
 /// ヘッダーが手元にある場合は、結合を内部で行う `*_for_header` 版 ([`wrap_dek_slot0_for_header`] など) を使うと、渡し間違いを避けられる。
-/// ペッパー併用の Slot 0 (`*_with_secret`) と `VaultEngine` のメソッド ([`VaultEngine::wrap_slot0`] など) には、
-/// `*_for_header` 版が無いため、`&slot_header_binding(&vault.header)` を渡す。
+/// ペッパー併用の Slot 0 には [`wrap_dek_slot0_with_secret_for_header`] と [`unwrap_dek_slot0_with_secret_for_header`] がある。
+/// `*_for_header` 版が無い `VaultEngine` のメソッド ([`VaultEngine::wrap_slot0`] など) には、
+/// `&slot_header_binding(&vault.header)` を渡す。
 #[inline]
 #[must_use]
 pub const fn slot_header_binding(header: &VaultHeader) -> [u8; SLOT_HEADER_BINDING_LEN] {
@@ -891,8 +892,8 @@ fn unwrap_dek_with_kek(
 /// 正常終了時とエラー終了時の両方でゼロ消去される。
 ///
 /// `vault_aad` には `&slot_header_binding(&vault.header)` を渡す。
-/// ペッパー併用の `*_for_header` 版は無い。
 /// [`VaultHeader::associated_data`] を渡してはならない (詳細は [`slot_header_binding`])。
+/// ヘッダーが手元にある場合は [`wrap_dek_slot0_with_secret_for_header`] が結合を内部で行う。
 ///
 /// # Errors
 ///
@@ -921,6 +922,33 @@ pub fn wrap_dek_slot0_with_secret(
     };
 
     payload.to_slot_entry()
+}
+
+/// ペッパー (`secret`) を併用し、[`VaultHeader`] の不変部 ([`slot_header_binding`]) を関連データとしてバインドして、
+/// Slot 0 により 256-bit DEK を暗号化ラップする。
+///
+/// # Errors
+///
+/// ラップ処理に失敗した場合は対応する [`VaultError`] を返す。
+#[inline]
+pub fn wrap_dek_slot0_with_secret_for_header(
+    dek: &SecretBytes<DEK_LEN>,
+    password: &[u8],
+    salt: &[u8; SLOT0_SALT_LEN],
+    nonce: &[u8; SLOT0_NONCE_LEN],
+    params: &Argon2Params,
+    secret: &[u8],
+    header: &VaultHeader,
+) -> Result<KekSlotEntry, VaultError> {
+    wrap_dek_slot0_with_secret(
+        dek,
+        password,
+        salt,
+        nonce,
+        params,
+        secret,
+        &slot_header_binding(header),
+    )
 }
 
 /// [`VaultHeader`] の不変部 ([`slot_header_binding`]) を関連データとしてバインドし、Slot 0 により 256-bit DEK を暗号化ラップする。
@@ -970,7 +998,7 @@ pub fn unwrap_dek_slot0(
 /// ペッパー (`secret`) を併用し、Slot 0 の暗号化エントリから 256-bit DEK を復号する。
 ///
 /// `vault_aad` にはラップのときと同じ値を渡す。[`slot_header_binding`] の戻り値で作ったスロットには、
-/// その値を渡す。ペッパー併用の `*_for_header` 版は無い。
+/// その値を渡す。ヘッダーが手元にある場合は [`unwrap_dek_slot0_with_secret_for_header`] が結合を内部で行う。
 ///
 /// # Errors
 ///
@@ -994,6 +1022,22 @@ pub fn unwrap_dek_slot0_with_secret(
         &payload.ciphertext,
         &payload.auth_tag,
     )
+}
+
+/// ペッパー (`secret`) を併用し、[`VaultHeader`] の不変部 ([`slot_header_binding`]) を関連データとしてバインドして、
+/// Slot 0 の暗号化エントリから 256-bit DEK を復号する。
+///
+/// # Errors
+///
+/// 復号処理に失敗した場合は対応する [`VaultError`] を返す。
+#[inline]
+pub fn unwrap_dek_slot0_with_secret_for_header(
+    entry: &KekSlotEntry,
+    password: &[u8],
+    secret: &[u8],
+    header: &VaultHeader,
+) -> Result<SecretBytes<DEK_LEN>, VaultError> {
+    unwrap_dek_slot0_with_secret(entry, password, secret, &slot_header_binding(header))
 }
 
 /// [`VaultHeader`] の不変部 ([`slot_header_binding`]) を関連データとしてバインドし、Slot 0 の暗号化エントリから 256-bit DEK を復号する。
@@ -2883,6 +2927,108 @@ mod tests {
         assert_eq!(
             unwrap_dek_slot0_with_secret(&entry, password, b"wrong-pepper", &aad).err(),
             Some(VaultError::Crypto(CryptoError::AeadDecryptionFailed))
+        );
+    }
+
+    #[test]
+    fn test_slot0_with_secret_for_header_matches_header_binding() {
+        let dek = test_dek();
+        let password = b"user-master-password";
+        let pepper = b"app-secret-pepper-v1";
+        let header = test_header();
+        let binding = slot_header_binding(&header);
+
+        let entry = wrap_dek_slot0_with_secret_for_header(
+            &dek,
+            password,
+            &test_salt(),
+            &test_nonce(),
+            &test_params(),
+            pepper,
+            &header,
+        )
+        .unwrap();
+
+        // ヘッダーの不変部を渡す版と、同じエントリになる。
+        let expected = wrap_dek_slot0_with_secret(
+            &dek,
+            password,
+            &test_salt(),
+            &test_nonce(),
+            &test_params(),
+            pepper,
+            &binding,
+        )
+        .unwrap();
+        assert!(
+            entry == expected,
+            "不変部を渡す版と同じエントリの生成に失敗。"
+        );
+
+        // ヘッダー版と不変部を渡す版のどちらでも復号でき、世代が進んでも復号できる。
+        let mut next_epoch = header;
+        next_epoch.epoch_id += 1;
+        for dek_result in [
+            unwrap_dek_slot0_with_secret_for_header(&entry, password, pepper, &header),
+            unwrap_dek_slot0_with_secret_for_header(&entry, password, pepper, &next_epoch),
+            unwrap_dek_slot0_with_secret(&entry, password, pepper, &binding),
+        ] {
+            assert_eq!(dek_result.unwrap().as_bytes(), dek.as_bytes());
+        }
+    }
+
+    #[test]
+    fn test_slot0_with_secret_for_header_rejects_mismatch() {
+        let dek = test_dek();
+        let password = b"user-master-password";
+        let pepper = b"app-secret-pepper-v1";
+        let header = test_header();
+
+        let entry = wrap_dek_slot0_with_secret_for_header(
+            &dek,
+            password,
+            &test_salt(),
+            &test_nonce(),
+            &test_params(),
+            pepper,
+            &header,
+        )
+        .unwrap();
+
+        assert_eq!(
+            unwrap_dek_slot0_with_secret_for_header(&entry, password, b"wrong-pepper", &header)
+                .err(),
+            Some(VaultError::Crypto(CryptoError::AeadDecryptionFailed)),
+            "誤ったペッパーの拒否に失敗。"
+        );
+        assert_eq!(
+            unwrap_dek_slot0_with_secret_for_header(&entry, password, &[], &header).err(),
+            Some(VaultError::Crypto(CryptoError::AeadDecryptionFailed)),
+            "ペッパーの未指定の拒否に失敗。"
+        );
+        for tampered in tampered_invariant_headers(header) {
+            assert_eq!(
+                unwrap_dek_slot0_with_secret_for_header(&entry, password, pepper, &tampered).err(),
+                Some(VaultError::Crypto(CryptoError::AeadDecryptionFailed)),
+                "ヘッダーの不変部の改ざんの拒否に失敗。"
+            );
+        }
+
+        // `epoch_id` を含む関連データで作ったスロットは、ヘッダー版では復号できない。
+        let misuse = wrap_dek_slot0_with_secret(
+            &dek,
+            password,
+            &test_salt(),
+            &test_nonce(),
+            &test_params(),
+            pepper,
+            &header.associated_data(),
+        )
+        .unwrap();
+        assert_eq!(
+            unwrap_dek_slot0_with_secret_for_header(&misuse, password, pepper, &header).err(),
+            Some(VaultError::Crypto(CryptoError::AeadDecryptionFailed)),
+            "`epoch_id` を含む関連データで作ったスロットの拒否に失敗。"
         );
     }
 
