@@ -353,7 +353,7 @@ impl Argon2idSlotPayload {
     ///
     /// # Errors
     ///
-    /// スロットエントリ長制限を超過する場合は [`VaultError::Parse`] を返す。
+    /// 固定長のバイト列を変換するため、実際には失敗しない。型の上では、エントリ長の制限を超えた場合に [`VaultError::Parse`] を返す。
     pub fn to_slot_entry(&self) -> Result<KekSlotEntry, VaultError> {
         let bytes = self.to_bytes();
         KekSlotEntry::new(SLOT_ID_ARGON2ID, KDF_KIND_ARGON2ID, bytes.to_vec())
@@ -517,7 +517,7 @@ impl PrfSlotPayload {
     /// TLV の [`KekSlotEntry`] へ変換する。
     ///
     /// # Errors
-    /// スロットエントリ長制限を超過する場合は [`VaultError::Parse`] を返す。
+    /// 固定長のバイト列を変換するため、実際には失敗しない。型の上では、エントリ長の制限を超えた場合に [`VaultError::Parse`] を返す。
     pub fn to_slot_entry(&self) -> Result<KekSlotEntry, VaultError> {
         self.as_fields().to_slot_entry(&SLOT1_SPEC)
     }
@@ -594,7 +594,7 @@ impl RecoverySlotPayload {
     ///
     /// # Errors
     ///
-    /// スロットエントリ長制限を超過する場合は [`VaultError::Parse`] を返す。
+    /// 固定長のバイト列を変換するため、実際には失敗しない。型の上では、エントリ長の制限を超えた場合に [`VaultError::Parse`] を返す。
     pub fn to_slot_entry(&self) -> Result<KekSlotEntry, VaultError> {
         self.as_fields().to_slot_entry(&SLOT2_SPEC)
     }
@@ -2378,7 +2378,7 @@ impl VaultEngine {
         let mut seen_kinds = [false; SlotKind::COUNT];
 
         // 先行スロットの成否や対象スロットの有無に関わらず、全候補に対して実演算またはダミー演算を1回実行する。
-        // 同一 SlotKind の複数候補(旧・新パスワード等)も順次評価し、後続の正しい候補による解錠を保証する。
+        // 同一 SlotKind の複数候補(旧・新パスワード等)も順次評価する。先行の候補が失敗しても、後続の候補で解錠を試みる。
         for &credential in credentials {
             let kind_idx = credential.slot_kind().as_slot_id() as usize;
             seen_kinds[kind_idx] = true;
@@ -3433,7 +3433,7 @@ mod tests {
         let shared_secret = [0x77; 32];
         let header = test_header();
 
-        // 同一の ソルト, ノンス, 鍵素材, ヘッダー であっても Slot 1 と Slot 2 が完全に分離されることを確認。
+        // 同一の ソルト, ノンス, 鍵素材, ヘッダー であっても、Slot 1 と Slot 2 の包装結果が異なることを確認。
         let slot1 =
             wrap_dek_slot1_for_header(&dek, &shared_secret, &test_salt32(), &test_nonce(), &header)
                 .unwrap();

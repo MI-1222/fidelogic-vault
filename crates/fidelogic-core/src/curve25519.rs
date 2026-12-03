@@ -1,10 +1,10 @@
 //! # 楕円曲線暗号モジュール (Curve25519 / Ristretto255)
 //!
-//! `curve25519-dalek` クレートを用いた、フットプリント最小化楕円曲線演算エンジンを提供する。
+//! `curve25519-dalek` クレートを用いた、サイズを抑えた楕円曲線演算を提供する。
 //! `precomputed-tables` フィーチャーを明示的に除外 (`default-features = false`) し、
-//! 約400KBの静的ルックアップテーブルをデータセクションから完全に排除した構成をとる。
+//! 約400KBの静的ルックアップテーブルをデータセクションに含めない構成をとる。
 //! これにより、ベースポイント乗算は可変ベースポイント乗算アルゴリズムへ動的にフォールバックし、
-//! 極小のバイナリフットプリントを維持しつつ、楕円曲線演算を行う。
+//! バイナリのサイズを抑えて、楕円曲線演算を行う。
 
 pub use curve25519_dalek::constants::{ED25519_BASEPOINT_POINT, RISTRETTO_BASEPOINT_POINT};
 pub use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};

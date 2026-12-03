@@ -51,14 +51,17 @@ pub const VAULT_HEADER_LEN: usize = 14;
 #[cfg_attr(doc, aquamarine::aquamarine)]
 /// Vault バイナリフォーマットの固定長ヘッダー。
 ///
-/// マジックバイト、フォーマットバージョン、暗号スイート ID、および単調増加世代カウンター (`epoch_id`) を保持する。
+/// マジックバイト、フォーマットバージョン、暗号スイート ID、および世代カウンター (`epoch_id`) を保持する。
+///
+/// 世代は、保存のたびに [`VaultHeader::checked_increment_epoch`] で進め、[`VaultHeader::verify_epoch_progression`] で進んだことを確かめる。
+/// 型自体は、値が増えることを強制しない。
 ///
 /// ```mermaid
 /// stateDiagram-v2
 ///   state "VaultHeader （14バイト固定長）" as Header {
 ///     state "magic （4B: FVAU）" as Magic
 ///     state "version （1B） ＆ suite_id （1B）" as Meta
-///     state "epoch_id （8B, BE: 単調増加世代）" as Epoch
+///     state "epoch_id （8B, BE: 世代）" as Epoch
 ///   }
 ///   Header --> AAD: associated_data （14Bそのまま結合）
 ///   AAD --> VaultCipher: AEAD認証タグ計算にバインド （ヘッダー改変と世代の混在を検知）
@@ -72,7 +75,7 @@ pub struct VaultHeader {
     pub version: u8,
     /// 暗号スイート識別子。
     pub suite_id: u8,
-    /// 単調増加世代カウンター (8バイト)。
+    /// 世代カウンター (8バイト)。
     pub epoch_id: u64,
 }
 
@@ -125,8 +128,8 @@ impl VaultHeader {
         self.epoch_id > other.epoch_id
     }
 
-    /// 現行の世代カウンター (`current_epoch`) に対して、本ヘッダーの世代カウンターが
-    /// 単調増加しているかを検証する。
+    /// 現行の世代カウンター (`current_epoch`) より、本ヘッダーの世代カウンターが
+    /// 真に大きいかを検証する。
     ///
     /// # Errors
     /// 本ヘッダーの `epoch_id` が `current_epoch` 以下である場合、

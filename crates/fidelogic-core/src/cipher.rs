@@ -159,10 +159,10 @@ impl From<CipherSuiteId> for u8 {
 
 /// 暗号化コンテナで使用されるAEAD暗号スイートの静的ディスパッチ構造体。
 ///
-/// トレイトオブジェクト(`dyn AeadInPlace`)による間接呼び出しオーバーヘッドや
-/// vtableメタデータの保持を完全に排除し、静的インライン化およびゼロコストディスパッチを実現する。
-/// ヒープ確保(`Box`)を排して `no_std` 環境でのゼロアロケーション運用を維持するため、
-/// 内部列挙型のバリアント間サイズ差の警告を抑制している。
+/// トレイトオブジェクト (`dyn AeadInPlace`) を使わず、列挙型の `match` で呼び出し先を選ぶ。
+/// vtable は持たず、間接呼び出しも生じない。
+/// ヒープ確保 (`Box`) も使わず、振り分けのためのアロケーションを持たない。
+/// そのため、内部の列挙型のバリアント間のサイズ差の警告を抑制している。
 #[allow(clippy::large_enum_variant)]
 enum VaultCipherInner {
     /// XChaCha20-Poly1305 暗号インスタンス。
@@ -245,7 +245,8 @@ impl VaultCipher {
 
     /// [`SecretBytes<32>`] から暗号インスタンスを生成し、渡された秘密鍵バッファを即座にゼロ消去する。
     ///
-    /// 呼び出し側の鍵消費に伴うゼロ化漏れを構造的に防止する。
+    /// 鍵のバッファの消去を、この関数が行う。呼び出し側が消去を書き忘れることを避けられる。
+    /// 消去は [`SecretBytes::consume_with`] による。`panic = "abort"` のビルドでパニックした場合は消去されない。
     #[inline]
     #[must_use]
     pub fn from_consumed_secret(suite_id: CipherSuiteId, key: &mut SecretBytes<KEY_LEN>) -> Self {
