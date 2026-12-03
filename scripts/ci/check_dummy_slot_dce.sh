@@ -43,13 +43,12 @@ wasm2wat "${VAULT_WASM}" -o "${VAULT_WAT}"
 
 echo "==> [profile-vault] Inspecting WAT call graph for dummy slot KDF / AEAD / zeroize preservation in ${TARGET_SYMBOL}..."
 
-python3 - <<EOF
+python3 - "${VAULT_WAT}" "${TARGET_SYMBOL}" <<'EOF'
 import re
 import sys
 from collections import deque
 
-wat_path = "${VAULT_WAT}"
-target_sym = "${TARGET_SYMBOL}"
+wat_path, target_sym = sys.argv[1:3]
 profile = "profile-vault"
 
 with open(wat_path, "r", encoding="utf-8") as f:
