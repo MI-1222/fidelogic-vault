@@ -457,6 +457,52 @@ fn test_set_is_rejected_before_prompting() -> TestResult {
     Ok(())
 }
 
+/// Vault が無いパスを指定しても、ロックファイルを作らずに中止すること。
+#[test]
+fn test_missing_vault_is_rejected_without_creating_a_lock_file() -> TestResult {
+    let commands: [&[&str]; 6] = [
+        &["list"],
+        &["get", "site"],
+        &["set", "site"],
+        &["delete", "site"],
+        &["export", "--stdout", "--confirm-plaintext"],
+        &["unlock"],
+    ];
+    for command in commands {
+        let dir = TempDir::new()?;
+        let vault = dir.path("vault.fvl");
+        let mut args = vec![command[0], "--vault", text(&vault)?];
+        args.extend_from_slice(&command[1..]);
+        let outcome = Session::spawn(&args, &Options::default())?.finish()?;
+        assert_failure(&outcome, 1, "指定されたパスに Vault がありません");
+        assert!(
+            !outcome.screen.contains(PASSWORD_PROMPT),
+            "{command:?} の入力を求めないことの確認に失敗: {}",
+            outcome.screen
+        );
+        assert!(
+            dir.names()?.is_empty(),
+            "{command:?} が残したファイルの確認に失敗: {:?}",
+            dir.names()?
+        );
+    }
+    Ok(())
+}
+
+/// Vault が無いパスは、他の処理がロックを保持していても、使用中ではなく Vault が無いことを報告すること。
+#[test]
+fn test_missing_vault_is_reported_before_a_held_lock() -> TestResult {
+    let dir = TempDir::new()?;
+    let vault = dir.path("vault.fvl");
+    let lock = VaultLock::try_acquire(VaultPath::resolve(&vault)?)?;
+    let outcome =
+        Session::spawn(&["list", "--vault", text(&vault)?], &Options::default())?.finish()?;
+    drop(lock);
+    assert_failure(&outcome, 1, "指定されたパスに Vault がありません");
+    assert_eq!(dir.names()?, ["vault.fvl.lock"]);
+    Ok(())
+}
+
 #[test]
 fn test_list_shows_sorted_entries_without_secrets() -> TestResult {
     let mut hostile = credential(3, "zz\u{1b}]0;evil");

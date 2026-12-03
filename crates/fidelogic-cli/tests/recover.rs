@@ -503,7 +503,11 @@ fn test_missing_vault_is_rejected() -> TestResult {
         1,
         "指定されたパスに Vault がありません",
     )?;
-    assert_eq!(dir.names()?, ["vault.fvl.lock"]);
+    assert!(
+        dir.names()?.is_empty(),
+        "ロックファイルを作らないことの確認に失敗: {:?}",
+        dir.names()?
+    );
     Ok(())
 }
 
