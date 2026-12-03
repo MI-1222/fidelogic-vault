@@ -1,4 +1,9 @@
-//! 実行ファイルを疑似端末で動かす統合テストの共通部分。
+//! 統合テストの共通部分。
+//!
+//! 疑似端末で実行ファイルを動かす仕組み (`Pty`、`Session`)、プロンプトの文言 (`prompts`)、
+//! 一時ディレクトリ (`TempDir`)、Vault の読み込みと検査の関数を持つ。疑似端末を使わないテストも読み込む。
+//!
+//! 疑似端末の仕組みは、次のとおりである。
 //!
 //! 親が疑似端末を作成し、シェルを子の制御端末のセッションリーダーとして起動して、その下で実行ファイルを動かす。
 //! 親は疑似端末のマスター側から入力し、画面の内容と、作成されたファイルを確かめる。
@@ -84,14 +89,17 @@ pub const GROUPED_CODE_LEN: usize = 35;
 pub const PASSWORD: &str = "correct horse battery staple";
 
 /// テスト用の一時ディレクトリ。破棄するときに中身ごと削除する。
+///
+/// 保持するパスは、シンボリックリンクを解決したものである。
 pub struct TempDir(pub PathBuf);
 
 impl TempDir {
+    /// 一時ディレクトリを作成する。名前にはプロセス識別子、時刻、連番を含め、並行するテストと衝突しない。
     pub fn new() -> Result<Self, Box<dyn Error>> {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "fidelogic-cli-init-{}-{nanos}-{}",
+            "fidelogic-cli-test-{}-{nanos}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
@@ -99,8 +107,25 @@ impl TempDir {
         Ok(Self(fs::canonicalize(path)?))
     }
 
-    pub fn path(&self, name: &str) -> PathBuf {
+    /// ディレクトリの中にある `name` のパスを返す。
+    pub fn path(&self, name: impl AsRef<Path>) -> PathBuf {
         self.0.join(name)
+    }
+
+    /// 指定した内容と権限のファイルを作り、そのパスを返す。
+    ///
+    /// テストのプロセスが書き込み用の記述子を開くため、実行するファイルには使えない。
+    /// 並行するテストが起動した子に記述子が引き継がれ、実行が `ETXTBSY` で失敗することがある。
+    pub fn file(
+        &self,
+        name: impl AsRef<Path>,
+        contents: &[u8],
+        mode: u32,
+    ) -> Result<PathBuf, Box<dyn Error>> {
+        let path = self.path(name);
+        fs::write(&path, contents)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        Ok(path)
     }
 
     /// 中にあるファイルの名前を、整列して返す。

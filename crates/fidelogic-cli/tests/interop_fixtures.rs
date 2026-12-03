@@ -73,7 +73,7 @@ fn test_cli_export_writes_expected_plaintext() -> TestResult {
     for fixture in built()? {
         let spec = &fixture.spec;
         let directory = TempDir::new()?;
-        let vault = directory.path(&spec.vault_file());
+        let vault = directory.path(spec.vault_file());
         let committed = fs::read(source.join(spec.vault_file()))?;
         write_private(&vault, &committed)?;
         let password = directory.path("password");

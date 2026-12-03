@@ -3,18 +3,20 @@
 //! プロセス間の排他は、テストバイナリを子プロセスとして再実行して確認する。
 //! `umask` はプロセス全体の状態のため、変更は子プロセスに対してだけ行う。
 
+mod common;
+
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use common::TempDir;
 use fidelogic_cli::sys::storage::{StorageError, StorageStep, VaultLock, VaultPath};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -37,34 +39,6 @@ const MARKER_RESOLVED: &str = "lock-child:resolved=";
 const BLOCKED_OBSERVATION: Duration = Duration::from_millis(300);
 /// 解放後に取得待ちが戻るまでの許容時間。
 const RELEASE_DEADLINE: Duration = Duration::from_secs(30);
-
-/// テスト用の一時ディレクトリ。破棄するときに中身ごと削除する。
-struct TempDir(PathBuf);
-
-impl TempDir {
-    /// 一時ディレクトリを作成する。保持するパスはシンボリックリンクを解決したものである。
-    fn new() -> Result<Self, Box<dyn Error>> {
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "fidelogic-cli-lock-{}-{nanos}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path)?;
-        Ok(Self(fs::canonicalize(path)?))
-    }
-
-    fn join(&self, name: impl AsRef<Path>) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// パスを解決し、失敗することを前提にエラーを取り出す。
 fn resolve_error(path: &Path) -> Result<StorageError, Box<dyn Error>> {
@@ -106,9 +80,9 @@ fn test_resolve_relative_name_uses_current_directory() -> TestResult {
 #[test]
 fn test_resolve_relative_path_to_existing_vault() -> TestResult {
     let dir = TempDir::new()?;
-    fs::write(dir.join("vault.fvl"), b"")?;
-    symlink("vault.fvl", dir.join("alias"))?;
-    let expected = format!("{MARKER_RESOLVED}{}\n", dir.join("vault.fvl").display());
+    fs::write(dir.path("vault.fvl"), b"")?;
+    symlink("vault.fvl", dir.path("alias"))?;
+    let expected = format!("{MARKER_RESOLVED}{}\n", dir.path("vault.fvl").display());
 
     // カレントディレクトリはプロセス全体の状態のため、子プロセスに対してだけ変更する。
     for input in ["vault.fvl", "./vault.fvl", "alias"] {
@@ -148,16 +122,16 @@ fn test_resolve_rejects_lock_suffix_including_symlink_target() -> TestResult {
     let dir = TempDir::new()?;
     for name in ["vault.lock", "vault.LOCK", ".lock"] {
         assert_eq!(
-            resolve_error(&dir.join(name))?,
+            resolve_error(&dir.path(name))?,
             StorageError::ReservedName,
             "`{name}` の拒否に失敗。"
         );
     }
 
-    fs::write(dir.join("target.lock"), b"")?;
-    symlink("target.lock", dir.join("alias"))?;
+    fs::write(dir.path("target.lock"), b"")?;
+    symlink("target.lock", dir.path("alias"))?;
     assert_eq!(
-        resolve_error(&dir.join("alias"))?,
+        resolve_error(&dir.path("alias"))?,
         StorageError::ReservedName
     );
     Ok(())
@@ -166,28 +140,28 @@ fn test_resolve_rejects_lock_suffix_including_symlink_target() -> TestResult {
 #[test]
 fn test_resolve_follows_relative_symlink_to_existing_vault() -> TestResult {
     let dir = TempDir::new()?;
-    fs::create_dir(dir.join("real"))?;
-    fs::create_dir(dir.join("links"))?;
-    fs::write(dir.join("real/vault.fvl"), b"")?;
-    symlink("../real/vault.fvl", dir.join("links/alias"))?;
+    fs::create_dir(dir.path("real"))?;
+    fs::create_dir(dir.path("links"))?;
+    fs::write(dir.path("real/vault.fvl"), b"")?;
+    symlink("../real/vault.fvl", dir.path("links/alias"))?;
 
-    let path = VaultPath::resolve(&dir.join("links/alias"))?;
-    assert_eq!(path.directory(), dir.join("real"));
-    assert_eq!(path.file(), dir.join("real/vault.fvl"));
-    assert_eq!(path.lock_file(), dir.join("real/vault.fvl.lock"));
-    assert_eq!(path, VaultPath::resolve(&dir.join("real/vault.fvl"))?);
+    let path = VaultPath::resolve(&dir.path("links/alias"))?;
+    assert_eq!(path.directory(), dir.path("real"));
+    assert_eq!(path.file(), dir.path("real/vault.fvl"));
+    assert_eq!(path.lock_file(), dir.path("real/vault.fvl.lock"));
+    assert_eq!(path, VaultPath::resolve(&dir.path("real/vault.fvl"))?);
     Ok(())
 }
 
 #[test]
 fn test_resolve_follows_symlinked_parent_for_new_vault() -> TestResult {
     let dir = TempDir::new()?;
-    fs::create_dir(dir.join("real"))?;
-    symlink("real", dir.join("alias"))?;
+    fs::create_dir(dir.path("real"))?;
+    symlink("real", dir.path("alias"))?;
 
-    let path = VaultPath::resolve(&dir.join("alias/new.fvl"))?;
-    assert_eq!(path.directory(), dir.join("real"));
-    assert_eq!(path.file(), dir.join("real/new.fvl"));
+    let path = VaultPath::resolve(&dir.path("alias/new.fvl"))?;
+    assert_eq!(path.directory(), dir.path("real"));
+    assert_eq!(path.file(), dir.path("real/new.fvl"));
     assert!(
         !path.file().exists(),
         "解決だけでファイルが作成されたため失敗しました。"
@@ -198,10 +172,10 @@ fn test_resolve_follows_symlinked_parent_for_new_vault() -> TestResult {
 #[test]
 fn test_resolve_rejects_unresolvable_paths() -> TestResult {
     let dir = TempDir::new()?;
-    symlink("missing-target", dir.join("dangling"))?;
-    symlink("loop-b", dir.join("loop-a"))?;
-    symlink("loop-a", dir.join("loop-b"))?;
-    fs::write(dir.join("plain"), b"")?;
+    symlink("missing-target", dir.path("dangling"))?;
+    symlink("loop-b", dir.path("loop-a"))?;
+    symlink("loop-a", dir.path("loop-b"))?;
+    fs::write(dir.path("plain"), b"")?;
 
     let cases = [
         ("dangling", libc::ENOENT),
@@ -211,13 +185,13 @@ fn test_resolve_rejects_unresolvable_paths() -> TestResult {
     ];
     for (name, errno) in cases {
         assert_eq!(
-            resolve_error(&dir.join(name))?,
+            resolve_error(&dir.path(name))?,
             os_error(StorageStep::ResolvePath, errno),
             "`{name}` の拒否に失敗。"
         );
     }
     assert!(
-        !dir.join("missing-target").exists(),
+        !dir.path("missing-target").exists(),
         "参照先の無いリンクの解決でファイルが作成されたため失敗しました。"
     );
     Ok(())
@@ -226,13 +200,13 @@ fn test_resolve_rejects_unresolvable_paths() -> TestResult {
 #[test]
 fn test_resolve_rejects_non_regular_vault() -> TestResult {
     let dir = TempDir::new()?;
-    fs::create_dir(dir.join("directory"))?;
-    symlink("directory", dir.join("directory-link"))?;
-    make_fifo(&dir.join("fifo"))?;
+    fs::create_dir(dir.path("directory"))?;
+    symlink("directory", dir.path("directory-link"))?;
+    make_fifo(&dir.path("fifo"))?;
 
     for name in ["directory", "directory-link", "fifo"] {
         assert_eq!(
-            resolve_error(&dir.join(name))?,
+            resolve_error(&dir.path(name))?,
             StorageError::VaultNotRegularFile,
             "`{name}` の拒否に失敗。"
         );
@@ -253,7 +227,7 @@ fn make_fifo(path: &Path) -> TestResult {
 #[test]
 fn test_lock_keeps_existing_lock_file_content_and_inode() -> TestResult {
     let dir = TempDir::new()?;
-    let path = VaultPath::resolve(&dir.join("vault.fvl"))?;
+    let path = VaultPath::resolve(&dir.path("vault.fvl"))?;
     fs::write(path.lock_file(), b"keep")?;
     fs::set_permissions(path.lock_file(), fs::Permissions::from_mode(0o640))?;
     let before = fs::metadata(path.lock_file())?;
@@ -283,7 +257,7 @@ fn test_lock_keeps_existing_lock_file_content_and_inode() -> TestResult {
 #[test]
 fn test_lock_rejects_symlinked_lock_file() -> TestResult {
     let dir = TempDir::new()?;
-    let path = VaultPath::resolve(&dir.join("vault.fvl"))?;
+    let path = VaultPath::resolve(&dir.path("vault.fvl"))?;
     symlink("elsewhere", path.lock_file())?;
 
     let expected = os_error(StorageStep::OpenLockFile, libc::ELOOP);
@@ -294,7 +268,7 @@ fn test_lock_rejects_symlinked_lock_file() -> TestResult {
         "シンボリックリンクのロックファイルの拒否に失敗。"
     );
     assert!(
-        !dir.join("elsewhere").exists(),
+        !dir.path("elsewhere").exists(),
         "シンボリックリンクの参照先が作成されたため失敗しました。"
     );
     Ok(())
@@ -304,14 +278,14 @@ fn test_lock_rejects_symlinked_lock_file() -> TestResult {
 fn test_lock_rejects_non_regular_lock_file() -> TestResult {
     let dir = TempDir::new()?;
 
-    let directory_case = VaultPath::resolve(&dir.join("first"))?;
+    let directory_case = VaultPath::resolve(&dir.path("first"))?;
     fs::create_dir(directory_case.lock_file())?;
     assert_eq!(
         try_acquire_error(directory_case)?,
         os_error(StorageStep::OpenLockFile, libc::EISDIR)
     );
 
-    let fifo_case = VaultPath::resolve(&dir.join("second"))?;
+    let fifo_case = VaultPath::resolve(&dir.path("second"))?;
     make_fifo(fifo_case.lock_file())?;
     assert_eq!(
         try_acquire_error(fifo_case)?,
@@ -323,7 +297,7 @@ fn test_lock_rejects_non_regular_lock_file() -> TestResult {
 #[test]
 fn test_try_acquire_reports_locked_until_release() -> TestResult {
     let dir = TempDir::new()?;
-    let path = VaultPath::resolve(&dir.join("vault.fvl"))?;
+    let path = VaultPath::resolve(&dir.path("vault.fvl"))?;
 
     let held = VaultLock::acquire(path.clone())?;
     assert_eq!(try_acquire_error(path.clone())?, StorageError::Locked);
@@ -340,11 +314,11 @@ fn test_try_acquire_reports_locked_until_release() -> TestResult {
 #[test]
 fn test_lock_is_shared_between_symlink_and_real_path() -> TestResult {
     let dir = TempDir::new()?;
-    fs::write(dir.join("vault.fvl"), b"")?;
-    symlink("vault.fvl", dir.join("alias"))?;
+    fs::write(dir.path("vault.fvl"), b"")?;
+    symlink("vault.fvl", dir.path("alias"))?;
 
-    let held = VaultLock::try_acquire(VaultPath::resolve(&dir.join("alias"))?)?;
-    let real = VaultPath::resolve(&dir.join("vault.fvl"))?;
+    let held = VaultLock::try_acquire(VaultPath::resolve(&dir.path("alias"))?)?;
+    let real = VaultPath::resolve(&dir.path("vault.fvl"))?;
     assert_eq!(try_acquire_error(real)?, StorageError::Locked);
     drop(held);
     Ok(())
@@ -353,8 +327,8 @@ fn test_lock_is_shared_between_symlink_and_real_path() -> TestResult {
 #[test]
 fn test_locks_of_different_vaults_are_independent() -> TestResult {
     let dir = TempDir::new()?;
-    let first = VaultLock::try_acquire(VaultPath::resolve(&dir.join("first"))?)?;
-    let second = VaultLock::try_acquire(VaultPath::resolve(&dir.join("second"))?)?;
+    let first = VaultLock::try_acquire(VaultPath::resolve(&dir.path("first"))?)?;
+    let second = VaultLock::try_acquire(VaultPath::resolve(&dir.path("second"))?)?;
     drop(first);
     drop(second);
     Ok(())
@@ -373,7 +347,7 @@ fn spawn_waiter(path: VaultPath) -> Receiver<Result<(), StorageError>> {
 #[test]
 fn test_acquire_waits_until_holder_releases() -> TestResult {
     let dir = TempDir::new()?;
-    let path = VaultPath::resolve(&dir.join("vault.fvl"))?;
+    let path = VaultPath::resolve(&dir.path("vault.fvl"))?;
     let held = VaultLock::acquire(path.clone())?;
 
     let receiver = spawn_waiter(path);
@@ -406,8 +380,8 @@ fn test_updates_under_lock_are_not_lost() -> TestResult {
     const UPDATES: u32 = 50;
 
     let dir = TempDir::new()?;
-    fs::write(dir.join("counter"), "0")?;
-    let path = VaultPath::resolve(&dir.join("counter"))?;
+    fs::write(dir.path("counter"), "0")?;
+    let path = VaultPath::resolve(&dir.path("counter"))?;
 
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..THREADS)
@@ -494,7 +468,7 @@ fn assert_child_output(mut command: Command, expected: &str) -> TestResult {
 #[test]
 fn test_lock_excludes_other_process_until_release() -> TestResult {
     let dir = TempDir::new()?;
-    let vault = dir.join("vault.fvl");
+    let vault = dir.path("vault.fvl");
 
     let held = VaultLock::acquire(VaultPath::resolve(&vault)?)?;
     assert_child_output(child_command("try", &vault)?, MARKER_BUSY)?;
@@ -506,7 +480,7 @@ fn test_lock_excludes_other_process_until_release() -> TestResult {
 #[test]
 fn test_lock_file_is_created_with_owner_only_mode() -> TestResult {
     let dir = TempDir::new()?;
-    let path = VaultPath::resolve(&dir.join("vault.fvl"))?;
+    let path = VaultPath::resolve(&dir.path("vault.fvl"))?;
 
     // `umask` に頼らず権限を指定していることを確認するため、子の `umask` を 0 にする。
     let mut command = child_command("try", path.file())?;
@@ -533,7 +507,7 @@ fn test_lock_file_is_created_with_owner_only_mode() -> TestResult {
 #[test]
 fn test_lock_is_released_when_holder_process_is_killed() -> TestResult {
     let dir = TempDir::new()?;
-    let vault = dir.join("vault.fvl");
+    let vault = dir.path("vault.fvl");
     let path = VaultPath::resolve(&vault)?;
 
     let mut child = child_command("hold", &vault)?

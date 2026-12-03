@@ -3,15 +3,16 @@
 //! 暗号器と乱数源はテスト用の固定値を使う。乱数源は呼び出しごとに異なるバイト列を返し、ノンスが衝突しない。
 //! `umask`、ファイルサイズの上限、シグナルの扱いはプロセス全体の状態のため、変更は子プロセスに対してだけ行う。
 
+mod common;
+
 use std::error::Error;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use common::TempDir;
 use fidelogic_cli::sys::storage::{
     DirectorySync, StorageError, StorageStep, VaultLock, VaultPath, create_vault_file_atomically,
     read_vault_file, write_new_private_file, write_vault_file_atomically,
@@ -50,44 +51,6 @@ const UNKNOWN_TAG: u8 = 0x7F;
 
 const SHORT_ID: EntryId = [1; 16];
 const LONG_ID: EntryId = [2; 16];
-
-/// テスト用の一時ディレクトリ。破棄するときに中身ごと削除する。
-struct TempDir(PathBuf);
-
-impl TempDir {
-    /// 一時ディレクトリを作成する。保持するパスはシンボリックリンクを解決したものである。
-    fn new() -> Result<Self, Box<dyn Error>> {
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "fidelogic-cli-save-{}-{nanos}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path)?;
-        Ok(Self(fs::canonicalize(path)?))
-    }
-
-    fn join(&self, name: impl AsRef<Path>) -> PathBuf {
-        self.0.join(name)
-    }
-
-    /// ディレクトリの中身の名前を並べて返す。
-    fn names(&self) -> Result<Vec<String>, Box<dyn Error>> {
-        let mut names = Vec::new();
-        for entry in fs::read_dir(&self.0)? {
-            names.push(entry?.file_name().to_string_lossy().into_owned());
-        }
-        names.sort();
-        Ok(names)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// 呼び出しごとに異なるバイト列を返す乱数源。
 fn counter_rng(seed: u64) -> impl FnMut(&mut [u8]) -> Result<(), SystemError> {
@@ -141,8 +104,8 @@ fn vault_bytes(epoch_id: u64) -> Result<Vec<u8>, Box<dyn Error>> {
 
 /// 初期の Vault を書き込み、そのロックと読み込んだ Vault を返す。
 fn setup(dir: &TempDir) -> Result<(VaultLock, LoadedVault), Box<dyn Error>> {
-    fs::write(dir.join("vault.fvl"), vault_bytes(INITIAL_EPOCH)?)?;
-    let lock = VaultLock::acquire(VaultPath::resolve(&dir.join("vault.fvl"))?)?;
+    fs::write(dir.path("vault.fvl"), vault_bytes(INITIAL_EPOCH)?)?;
+    let lock = VaultLock::acquire(VaultPath::resolve(&dir.path("vault.fvl"))?)?;
     let loaded = LoadedVault::read(&lock)?.ok_or("Vault が見つからないため失敗しました。")?;
     Ok((lock, loaded))
 }
@@ -338,13 +301,13 @@ fn test_save_rejects_newer_vault_written_without_lock() -> TestResult {
     let (lock, loaded) = setup(&dir)?;
     // ロックを取得しない外部のツールが、読み込んだ後に更新した状況。
     let external = vault_bytes(INITIAL_EPOCH + 1)?;
-    fs::write(dir.join("vault.fvl"), &external)?;
+    fs::write(dir.path("vault.fvl"), &external)?;
 
     assert_eq!(
         save_error(&lock, &loaded, &cipher())?,
         VaultFileError::ModifiedExternally
     );
-    assert_eq!(fs::read(dir.join("vault.fvl"))?, external);
+    assert_eq!(fs::read(dir.path("vault.fvl"))?, external);
     assert_eq!(dir.names()?, ["vault.fvl", "vault.fvl.lock"]);
     Ok(())
 }
@@ -354,13 +317,13 @@ fn test_save_rejects_older_snapshot_as_rollback() -> TestResult {
     let dir = TempDir::new()?;
     let (lock, loaded) = setup(&dir)?;
     let snapshot = vault_bytes(INITIAL_EPOCH - 1)?;
-    fs::write(dir.join("vault.fvl"), &snapshot)?;
+    fs::write(dir.path("vault.fvl"), &snapshot)?;
 
     assert_eq!(
         save_error(&lock, &loaded, &cipher())?,
         VaultFileError::Vault(VaultError::RollbackDetected)
     );
-    assert_eq!(fs::read(dir.join("vault.fvl"))?, snapshot);
+    assert_eq!(fs::read(dir.path("vault.fvl"))?, snapshot);
     Ok(())
 }
 
@@ -368,7 +331,7 @@ fn test_save_rejects_older_snapshot_as_rollback() -> TestResult {
 fn test_save_rejects_vault_removed_after_reading() -> TestResult {
     let dir = TempDir::new()?;
     let (lock, loaded) = setup(&dir)?;
-    fs::remove_file(dir.join("vault.fvl"))?;
+    fs::remove_file(dir.path("vault.fvl"))?;
 
     assert_eq!(
         save_error(&lock, &loaded, &cipher())?,
@@ -383,15 +346,15 @@ fn test_save_rejects_lock_of_other_vault() -> TestResult {
     let dir = TempDir::new()?;
     let (lock, loaded) = setup(&dir)?;
     drop(lock);
-    fs::write(dir.join("other.fvl"), vault_bytes(INITIAL_EPOCH)?)?;
-    let other = VaultLock::acquire(VaultPath::resolve(&dir.join("other.fvl"))?)?;
+    fs::write(dir.path("other.fvl"), vault_bytes(INITIAL_EPOCH)?)?;
+    let other = VaultLock::acquire(VaultPath::resolve(&dir.path("other.fvl"))?)?;
 
     assert_eq!(
         save_error(&other, &loaded, &cipher())?,
         VaultFileError::PathMismatch
     );
     assert_eq!(
-        fs::read(dir.join("other.fvl"))?,
+        fs::read(dir.path("other.fvl"))?,
         vault_bytes(INITIAL_EPOCH)?
     );
     Ok(())
@@ -401,7 +364,7 @@ fn test_save_rejects_lock_of_other_vault() -> TestResult {
 fn test_save_failures_before_writing_keep_vault() -> TestResult {
     let dir = TempDir::new()?;
     let (lock, loaded) = setup(&dir)?;
-    let original = fs::read(dir.join("vault.fvl"))?;
+    let original = fs::read(dir.path("vault.fvl"))?;
 
     // 暗号スイートがヘッダーと異なる暗号器。
     let mismatched = VaultCipher::new(CipherSuiteId::Aes256GcmSiv, &DEK);
@@ -449,7 +412,7 @@ fn test_save_failures_before_writing_keep_vault() -> TestResult {
         )))
     );
 
-    assert_eq!(fs::read(dir.join("vault.fvl"))?, original);
+    assert_eq!(fs::read(dir.path("vault.fvl"))?, original);
     assert_eq!(dir.names()?, ["vault.fvl", "vault.fvl.lock"]);
     Ok(())
 }
@@ -459,7 +422,7 @@ fn test_save_failures_before_writing_keep_vault() -> TestResult {
 fn test_save_rejects_record_count_over_format_limit() -> TestResult {
     let dir = TempDir::new()?;
     let (lock, loaded) = setup(&dir)?;
-    let original = fs::read(dir.join("vault.fvl"))?;
+    let original = fs::read(dir.path("vault.fvl"))?;
 
     let entry_count = usize::from(u16::MAX);
     let entries: Vec<EntrySource<'_>> = (0..entry_count)
@@ -483,7 +446,7 @@ fn test_save_rejects_record_count_over_format_limit() -> TestResult {
     .err();
     assert_eq!(failure, Some(VaultFileError::CapacityExceeded));
 
-    assert_eq!(fs::read(dir.join("vault.fvl"))?, original);
+    assert_eq!(fs::read(dir.path("vault.fvl"))?, original);
     assert_eq!(dir.names()?, ["vault.fvl", "vault.fvl.lock"]);
     Ok(())
 }
@@ -491,22 +454,22 @@ fn test_save_rejects_record_count_over_format_limit() -> TestResult {
 #[test]
 fn test_save_rejects_exhausted_epoch() -> TestResult {
     let dir = TempDir::new()?;
-    fs::write(dir.join("vault.fvl"), vault_bytes(u64::MAX)?)?;
-    let lock = VaultLock::acquire(VaultPath::resolve(&dir.join("vault.fvl"))?)?;
+    fs::write(dir.path("vault.fvl"), vault_bytes(u64::MAX)?)?;
+    let lock = VaultLock::acquire(VaultPath::resolve(&dir.path("vault.fvl"))?)?;
     let loaded = LoadedVault::read(&lock)?.ok_or("Vault が見つからないため失敗しました。")?;
 
     assert_eq!(
         save_error(&lock, &loaded, &cipher())?,
         VaultFileError::EpochExhausted
     );
-    assert_eq!(fs::read(dir.join("vault.fvl"))?, vault_bytes(u64::MAX)?);
+    assert_eq!(fs::read(dir.path("vault.fvl"))?, vault_bytes(u64::MAX)?);
     Ok(())
 }
 
 #[test]
 fn test_read_returns_none_for_missing_vault_and_rejects_malformed() -> TestResult {
     let dir = TempDir::new()?;
-    let lock = VaultLock::acquire(VaultPath::resolve(&dir.join("vault.fvl"))?)?;
+    let lock = VaultLock::acquire(VaultPath::resolve(&dir.path("vault.fvl"))?)?;
     assert!(LoadedVault::read(&lock)?.is_none());
 
     let mut trailing = vault_bytes(INITIAL_EPOCH)?;
@@ -516,7 +479,7 @@ fn test_read_returns_none_for_missing_vault_and_rejects_malformed() -> TestResul
         ("マジックバイトの誤り", b"XXXX0123456789abcdef".to_vec()),
         ("末尾の余分なバイト", trailing),
     ] {
-        fs::write(dir.join("vault.fvl"), contents)?;
+        fs::write(dir.path("vault.fvl"), contents)?;
         assert!(
             matches!(
                 LoadedVault::read(&lock),
@@ -531,7 +494,7 @@ fn test_read_returns_none_for_missing_vault_and_rejects_malformed() -> TestResul
 #[test]
 fn test_read_vault_file_limits_size_and_rejects_non_regular_files() -> TestResult {
     let dir = TempDir::new()?;
-    let vault = dir.join("vault.fvl");
+    let vault = dir.path("vault.fvl");
     fs::write(&vault, b"0123456789")?;
     let lock = VaultLock::acquire(VaultPath::resolve(&vault)?)?;
 
@@ -539,9 +502,9 @@ fn test_read_vault_file_limits_size_and_rejects_non_regular_files() -> TestResul
     assert_eq!(read_vault_file(&lock, 9), Err(StorageError::VaultTooLarge));
 
     // 解決した後に、パスをシンボリックリンクに置き換えた場合。
-    fs::write(dir.join("elsewhere"), b"other")?;
+    fs::write(dir.path("elsewhere"), b"other")?;
     fs::remove_file(&vault)?;
-    symlink(dir.join("elsewhere"), &vault)?;
+    symlink(dir.path("elsewhere"), &vault)?;
     assert_eq!(
         read_vault_file(&lock, 1024),
         Err(StorageError::Os {
@@ -571,11 +534,11 @@ fn test_read_vault_file_limits_size_and_rejects_non_regular_files() -> TestResul
 #[test]
 fn test_atomic_write_replaces_vault_inode_and_keeps_lock_file() -> TestResult {
     let dir = TempDir::new()?;
-    let vault = dir.join("vault.fvl");
+    let vault = dir.path("vault.fvl");
     fs::write(&vault, b"old")?;
     let lock = VaultLock::acquire(VaultPath::resolve(&vault)?)?;
     let vault_inode = fs::metadata(&vault)?.ino();
-    let lock_inode = fs::metadata(dir.join("vault.fvl.lock"))?.ino();
+    let lock_inode = fs::metadata(dir.path("vault.fvl.lock"))?.ino();
 
     assert_eq!(
         write_vault_file_atomically(&lock, b"new")?,
@@ -587,7 +550,7 @@ fn test_atomic_write_replaces_vault_inode_and_keeps_lock_file() -> TestResult {
         vault_inode,
         "`rename` による置換の確認に失敗。"
     );
-    assert_eq!(fs::metadata(dir.join("vault.fvl.lock"))?.ino(), lock_inode);
+    assert_eq!(fs::metadata(dir.path("vault.fvl.lock"))?.ino(), lock_inode);
     assert_eq!(dir.names()?, ["vault.fvl", "vault.fvl.lock"]);
 
     // 保持しているロックは、置換の後も有効である。
@@ -601,7 +564,7 @@ fn test_atomic_write_replaces_vault_inode_and_keeps_lock_file() -> TestResult {
 #[test]
 fn test_atomic_write_removes_temp_file_when_rename_fails() -> TestResult {
     let dir = TempDir::new()?;
-    let vault = dir.join("vault.fvl");
+    let vault = dir.path("vault.fvl");
     fs::write(&vault, b"old")?;
     let lock = VaultLock::acquire(VaultPath::resolve(&vault)?)?;
     // 解決した後に、Vault のパスを空でないディレクトリに置き換え、`rename` を失敗させる。
@@ -630,11 +593,11 @@ fn test_atomic_write_removes_temp_file_when_rename_fails() -> TestResult {
 #[test]
 fn test_atomic_write_reports_errno_when_temp_file_cannot_be_created() -> TestResult {
     let dir = TempDir::new()?;
-    fs::create_dir(dir.join("store"))?;
-    let lock = VaultLock::acquire(VaultPath::resolve(&dir.join("store/vault.fvl"))?)?;
+    fs::create_dir(dir.path("store"))?;
+    let lock = VaultLock::acquire(VaultPath::resolve(&dir.path("store/vault.fvl"))?)?;
     // 解決した後にディレクトリを移し、一時ファイルを作成できない状態にする。
     // 権限の変更は、`root` で実行する環境では失敗を再現できないため使わない。
-    fs::rename(dir.join("store"), dir.join("moved"))?;
+    fs::rename(dir.path("store"), dir.path("moved"))?;
 
     assert_eq!(
         write_vault_file_atomically(&lock, b"new"),
@@ -682,7 +645,7 @@ fn assert_child_output(mut command: Command, expected: &str) -> TestResult {
 #[test]
 fn test_atomic_write_creates_owner_only_file_regardless_of_umask() -> TestResult {
     let dir = TempDir::new()?;
-    let vault = dir.join("vault.fvl");
+    let vault = dir.path("vault.fvl");
 
     // `umask` に頼らず権限を指定していることを確認するため、子の `umask` を 0 にする。
     let mut command = child_command("child_save_action", CHILD_VAULT, &vault)?;
@@ -731,7 +694,7 @@ fn child_create_action() -> TestResult {
 #[test]
 fn test_new_files_are_owner_only_regardless_of_umask() -> TestResult {
     let dir = TempDir::new()?;
-    let vault = dir.join("vault.fvl");
+    let vault = dir.path("vault.fvl");
 
     // `umask` に頼らず権限を指定していることを確認するため、子の `umask` を 0 にする。
     let mut command = child_command("child_create_action", CHILD_CREATED_VAULT, &vault)?;
@@ -747,7 +710,7 @@ fn test_new_files_are_owner_only_regardless_of_umask() -> TestResult {
 
     for name in ["vault.fvl", "vault.html"] {
         assert_eq!(
-            fs::metadata(dir.join(name))?.mode() & 0o7777,
+            fs::metadata(dir.path(name))?.mode() & 0o7777,
             0o600,
             "{name} の権限が 0600 でないため失敗しました。"
         );
@@ -778,7 +741,7 @@ fn child_write_failure_action() -> TestResult {
 #[test]
 fn test_atomic_write_keeps_vault_when_writing_temp_file_fails() -> TestResult {
     let dir = TempDir::new()?;
-    let vault = dir.join("vault.fvl");
+    let vault = dir.path("vault.fvl");
     fs::write(&vault, b"old")?;
 
     // 一時ファイルへの書き込みを途中で失敗させるため、子のファイルサイズの上限を小さくする。

@@ -10,16 +10,18 @@
 //! cargo test -p fidelogic-cli --test clipboard_worker -- --ignored --test-threads=1
 //! ```
 
+mod common;
+
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use common::TempDir;
 use fidelogic_cli::sys::clipboard::{
     CLEAR_DELAY, ClipboardError, HistoryPolicy, MAX_TEXT_LEN, WORKER_SUBCOMMAND, copy_via_worker,
     reap_finished_workers,
@@ -164,34 +166,12 @@ fn test_copy_reports_spawn_failure() {
     ));
 }
 
-/// テスト用の一時ディレクトリ。破棄時に削除する。
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> std::io::Result<Self> {
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "fidelogic-cli-clipboard-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// ワーカーの代わりに起動するシェルスクリプトを作り、パスを返す。
 ///
 /// ファイルの書き込みは別のプロセスに任せる。テストのプロセスが書き込み用の記述子を持つと、
 /// 並行するテストが起動した子に記述子が引き継がれ、実行が `ETXTBSY` で失敗することがある。
 fn write_script(directory: &TempDir, body: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let path = directory.0.join("fake-worker.sh");
+    let path = directory.path("fake-worker.sh");
     let mut writer = Command::new("/bin/sh")
         .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
         .arg(&path)
@@ -247,7 +227,7 @@ fn test_parent_starts_worker_with_expected_arguments_and_input() -> TestResult {
 
     copy_within_timeout(&script, &secret, HistoryPolicy::Exclude)??;
 
-    let pid: libc::pid_t = std::fs::read_to_string(directory.0.join("pid"))?
+    let pid: libc::pid_t = std::fs::read_to_string(directory.path("pid"))?
         .trim()
         .parse()?;
     // SAFETY: 整数引数だけで、プロセスグループの ID を読み取る。
@@ -259,11 +239,11 @@ fn test_parent_starts_worker_with_expected_arguments_and_input() -> TestResult {
     }
     assert_eq!(group, pid, "新しいプロセスグループでの起動の確認に失敗。");
     assert_eq!(
-        std::fs::read_to_string(directory.0.join("args"))?,
+        std::fs::read_to_string(directory.path("args"))?,
         "__clipboard-worker\n--exclude-from-history\n"
     );
-    assert_eq!(std::fs::read_to_string(directory.0.join("cwd"))?, "/\n");
-    assert_eq!(std::fs::read_to_string(directory.0.join("input"))?, secret);
+    assert_eq!(std::fs::read_to_string(directory.path("cwd"))?, "/\n");
+    assert_eq!(std::fs::read_to_string(directory.path("input"))?, secret);
     Ok(())
 }
 
@@ -284,7 +264,7 @@ fn start_fake_worker(
         &format!("cat > /dev/null\necho $$ > '{output}/pid'\nprintf '\\001'\n{after_reply}"),
     )?;
     copy_within_timeout(&script, "s3cret", HistoryPolicy::Allow)??;
-    Ok(std::fs::read_to_string(directory.0.join("pid"))?
+    Ok(std::fs::read_to_string(directory.path("pid"))?
         .trim()
         .parse()?)
 }
