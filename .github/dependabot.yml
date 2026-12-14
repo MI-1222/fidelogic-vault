@@ -1,0 +1,49 @@
+# 依存パッケージと GitHub Actions の更新の PR を、週に 1 回作る。
+# 公開から 7 日未満の版は提案しない (cooldown)。脆弱性の修正の PR は、この期間の対象外である。
+# Docker のイメージは、`rust-toolchain.toml` や `ci.yml` の版と手動でそろえる運用なので、対象にしない。
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      # 暗号のクレートの minor 以上は、Wasm のサイズや命令列を変えうる。1 本ずつ確認できるよう、まとめるのは patch だけにする。
+      cargo-patch:
+        patterns: ['*']
+        update-types: ['patch']
+
+  - package-ecosystem: npm
+    directory: /packages/vault
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      npm-minor-and-patch:
+        patterns: ['*']
+        update-types: ['minor', 'patch']
+    ignore:
+      # typescript-eslint などとの対応を確かめるまで、メジャーは上げない。
+      - dependency-name: typescript
+        update-types: ['version-update:semver-major']
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+    groups:
+      github-actions:
+        patterns: ['*']
